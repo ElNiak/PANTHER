@@ -1,8 +1,102 @@
 """Fixtures for webapp tests."""
 
+import asyncio
 import json
+from contextlib import AbstractContextManager, contextmanager
+from typing import Any, Callable, Iterator
+from urllib.parse import urlsplit
 
 import pytest
+
+
+@pytest.fixture
+def render_client(monkeypatch) -> Callable[..., AbstractContextManager[Any]]:
+    """Return a factory whose context renders into a fresh NiceGUI client.
+
+    ``with render_client("/path") as client:`` enters a ``Client`` for a page
+    at ``/path``, with a request for that address, a ``?query`` included.  On
+    leaving, even on a failure, it deletes the client and drops every startup
+    handler registered during the render: before the app
+    starts, the client's outbox and each ``ui.timer`` (``ui.code`` starts
+    one) register through ``app.on_startup``, and nothing else removes them.
+    The handlers are dropped even when building the client or deleting it
+    raises.  ``app.reset()`` would remove them too, but it also clears
+    ``app.storage``.
+
+    A factory rather than a yield fixture, so that a test can leave the
+    context and check what it left behind.
+
+    ``render_client("/path", tab_id="a")`` stands for a page whose browser tab
+    has connected: it reads and writes that tab's ``app.storage.tab``, which
+    every client of the same tab id shares until the test ends.
+
+    Returns:
+        A function that takes a page path, and a tab id when the browser is
+        to count as connected, and returns the context manager.
+    """
+    # Imported here: NiceGUI is the optional "web" extra, and the fixtures
+    # below this one do not need it.
+    from nicegui import Client, app
+    from nicegui.observables import ObservableDict
+    from nicegui.page import page
+    from starlette.requests import Request
+
+    @contextmanager
+    def render(path: str, tab_id: str | None = None) -> Iterator[Client]:
+        handlers = app._startup_handlers
+        before = len(handlers)
+        try:
+            address = urlsplit(path)
+            request = Request(
+                {
+                    "type": "http",
+                    "method": "GET",
+                    "scheme": "http",
+                    "server": ("test", 80),
+                    "path": address.path,
+                    "query_string": address.query.encode(),
+                    "headers": [],
+                }
+            )
+            client = Client(page(address.path), request=request)
+            client.tab_id = tab_id
+            if tab_id is not None and tab_id not in app.storage._tabs:
+                monkeypatch.setitem(app.storage._tabs, tab_id, ObservableDict())
+            try:
+                with client:
+                    yield client
+            finally:
+                client.delete()
+        finally:
+            del handlers[before:]
+
+    return render
+
+
+@pytest.fixture
+def connect_browser() -> Callable[..., None]:
+    """Return a function that runs a page's connect handlers, as NiceGUI does.
+
+    ``connect_browser(client)`` runs the coroutine handlers that the page gave
+    to ``client.on_connect``, inside the client, to their end;
+    ``connect_browser(client, handler)`` runs only that one, for a client that
+    is a mock.  They run on an event loop of their own, which leaves the
+    thread's current loop alone.
+    """
+
+    def connect(client, *handlers):
+        async def run():
+            with client:
+                for handler in handlers or client.connect_handlers:
+                    await handler()
+
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(run())
+        finally:
+            loop.close()
+
+    return connect
 
 
 @pytest.fixture
@@ -16,7 +110,6 @@ def output_dir(tmp_path):
     exp_dir = tmp_path / "2026-01-15_10-00-00"
     exp_dir.mkdir()
 
-    # experiment.log
     (exp_dir / "experiment.log").write_text(
         "INFO: Experiment started\nINFO: Test passed\n"
     )
@@ -50,7 +143,6 @@ def output_dir(tmp_path):
     }
     (exp_dir / "experiment_summary.json").write_text(json.dumps(summary))
 
-    # EXPERIMENT_REPORT.md
     (exp_dir / "EXPERIMENT_REPORT.md").write_text("# Experiment Report\nAll done.\n")
 
     # Test subdirectory with test.log and events
@@ -73,7 +165,6 @@ def output_dir(tmp_path):
     (compile_dir / "stdout.log").write_text("Compiling...\nDone.")
     (compile_dir / "stderr.log").write_text("")
 
-    # Analysis directory
     analysis_dir = test_dir / "analysis"
     analysis_dir.mkdir()
     (analysis_dir / "analysis_results.json").write_text(

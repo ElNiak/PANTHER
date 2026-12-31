@@ -7,21 +7,53 @@ This template implements a network environment for the {{ plugin_name }} environ
 
 from typing import Any, Dict, List, Optional
 
-from panther.plugins.environments.network_environment.network_environment_interface import (
-    NetworkEnvironmentInterface,
+from panther.config.core.models import EnvironmentConfig, GlobalConfig, TestConfig
+from panther.core.events.base.event_base import BaseEvent
+from panther.core.observer.management.event_manager import EventManager
+from panther.plugins.environments.network_environment import (
+    network_environment_interface,
 )
+from panther.plugins.services.services_interface import IServiceManager
 
 
-class {{ class_name }}(NetworkEnvironmentInterface):
+class {{ class_name }}(
+    network_environment_interface.INetworkEnvironment,
+):
     """
     Network environment implementation for {{ plugin_name }}.
 
     This class provides network configuration and management functionality.
     """
 
-    def __init__(self):
-        """Initialize the network environment plugin."""
-        super().__init__()
+    def __init__(
+        self,
+        env_config_to_test: EnvironmentConfig,
+        output_dir: str,
+        env_type: str,
+        env_sub_type: str,
+        event_manager: EventManager,
+        target_platform: Optional[str] = None,
+    ):
+        """
+        Initialize the network environment plugin.
+
+        Args:
+            env_config_to_test: Configuration of the environment in the test
+            output_dir: Directory the environment's output files go to
+            env_type: Type of the environment ("network_environment")
+            env_sub_type: Name of the environment plugin
+            event_manager: Event manager the environment's events go to
+            target_platform: Docker platform of the images, such as
+                "linux/amd64"
+        """
+        self.target_platform = target_platform
+        super().__init__(
+            env_config_to_test=env_config_to_test,
+            output_dir=output_dir,
+            env_type=env_type,
+            env_sub_type=env_sub_type,
+            event_manager=event_manager,
+        )
         self.name = "{{ plugin_name }}_network_env"
         self.description = "Network environment for {{ plugin_name.title() }}"
         self.is_running = False
@@ -122,7 +154,8 @@ class {{ class_name }}(NetworkEnvironmentInterface):
         Inject a network event into the environment.
 
         Args:
-            event_type: Type of event to inject (e.g., "packet_loss", "latency", "partition")
+            event_type: Type of event to inject (e.g., "packet_loss", "latency",
+                "partition")
             params: Event-specific parameters
 
         Returns:
@@ -151,6 +184,101 @@ class {{ class_name }}(NetworkEnvironmentInterface):
             List[Dict[str, Any]]: List of device information
         """
         return self.network_devices
+
+    def handle_event(self, event: BaseEvent) -> None:
+        """
+        Handle an event sent to this plugin.
+
+        Args:
+            event: The event to handle
+        """
+        # TODO: React to the events your plugin needs
+        pass
+
+    def initialize(
+        self,
+        test_config: TestConfig,
+        output_dir: str,
+        event_manager: EventManager,
+        global_config: GlobalConfig,
+    ) -> bool:
+        """
+        Prepare the environment before setup_environment is called.
+
+        Args:
+            test_config: Test configuration
+            output_dir: Directory the environment's output files go to
+            event_manager: Event manager the environment's events go to
+            global_config: Framework-wide configuration
+
+        Returns:
+            bool: True if the environment is ready
+        """
+        raise NotImplementedError("initialize is not implemented yet")
+
+    def setup_environment(
+        self,
+        services_managers: List[IServiceManager],
+        test_config: TestConfig,
+        global_config: GlobalConfig,
+        timestamp: str,
+        plugin_manager: Optional[Any],
+        execution_environment: List[Any],
+    ) -> None:
+        """
+        Set up the network environment for a test.
+
+        Args:
+            services_managers: Service managers of the test
+            test_config: Test configuration
+            global_config: Framework-wide configuration
+            timestamp: Timestamp of the test run, for output file names
+            plugin_manager: Plugin manager
+            execution_environment: Execution environments the test declares
+        """
+        raise NotImplementedError("setup_environment is not implemented yet")
+
+    def generate_environment_services(
+        self, paths: Dict[str, str], timestamp: str
+    ) -> None:
+        """
+        Write the environment's service configuration files.
+
+        Args:
+            paths: Path mappings between the host and the containers
+            timestamp: Timestamp of the test run, for output file names
+        """
+        raise NotImplementedError(
+            "generate_environment_services is not implemented yet"
+        )
+
+    def prepare_environment(self) -> None:
+        """Create the network and the resources the services need."""
+        raise NotImplementedError("prepare_environment is not implemented yet")
+
+    def launch_environment_services(self) -> None:
+        """Launch the services in this environment."""
+        raise NotImplementedError("launch_environment_services is not implemented yet")
+
+    def deploy_services(self) -> None:
+        """Run the deployment commands of the launched services."""
+        raise NotImplementedError("deploy_services is not implemented yet")
+
+    def run(self) -> None:
+        """Run the environment until its services are done."""
+        raise NotImplementedError("run is not implemented yet")
+
+    def teardown_environment(self) -> None:
+        """Stop the services and release the environment's resources."""
+        raise NotImplementedError("teardown_environment is not implemented yet")
+
+    def _do_deploy_services(self) -> None:
+        """Deploy the services in this environment."""
+        raise NotImplementedError("_do_deploy_services is not implemented yet")
+
+    def _do_teardown_environment(self) -> None:
+        """Release what this environment set up."""
+        raise NotImplementedError("_do_teardown_environment is not implemented yet")
 
     def cleanup(self) -> bool:
         """

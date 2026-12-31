@@ -9,7 +9,8 @@ Key features:
     - Core dump generation for offline analysis
     - AddressSanitizer (ASan) integration for memory error detection
     - Configurable signal breakpoints and C++ exception catching
-    - Debug symbol compilation flags (`-g`, `-O0`, `-fno-omit-frame-pointer`)
+    - Debug-symbol compile flags (`-g`, and `-O<level>` when set) for the
+      IUT images whose build files take them
 
 See `GdbConfig` for all configuration options.
 """

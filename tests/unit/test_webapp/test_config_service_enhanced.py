@@ -1,8 +1,5 @@
 """Tests for ConfigService file I/O, merge, and field-level validation."""
 
-import os
-from pathlib import Path
-
 import pytest
 import yaml
 
@@ -16,7 +13,6 @@ def _patch_project_root(tmp_path, monkeypatch):
     return tmp_path
 
 
-@pytest.mark.unit
 class TestConfigServiceFileIO:
     def test_load_config_returns_dict(self, tmp_path, _patch_project_root):
         from panther.webapp.services.config_service import ConfigService
@@ -68,6 +64,40 @@ class TestConfigServiceFileIO:
         assert "b.yml" in names
         assert "c.txt" not in names
 
+    def test_list_configs_leaves_out_hidden_files(self, tmp_path):
+        from panther.webapp.services.config_service import ConfigService
+
+        for name in (".draft.yaml", ".b.yml", "a.yaml"):
+            (tmp_path / name).write_text("x: 1")
+
+        results = ConfigService().list_configs(tmp_path)
+
+        assert [r["name"] for r in results] == ["a.yaml"]
+
+    def test_list_configs_leaves_out_a_file_that_vanishes_meanwhile(
+        self, tmp_path, monkeypatch
+    ):
+        """The file goes right after the listing saw that it is one."""
+        from pathlib import Path
+
+        from panther.webapp.services.config_service import ConfigService
+
+        for name in ("a.yaml", "b.yaml", "c.yaml"):
+            (tmp_path / name).write_text("x: 1")
+        is_file = Path.is_file
+
+        def is_file_then_gone(path):
+            answer = is_file(path)
+            if path.name == "b.yaml":
+                path.unlink()
+            return answer
+
+        monkeypatch.setattr(Path, "is_file", is_file_then_gone)
+
+        results = ConfigService().list_configs(tmp_path)
+
+        assert [r["name"] for r in results] == ["a.yaml", "c.yaml"]
+
     def test_list_configs_nonexistent_dir(self):
         from panther.webapp.services.config_service import ConfigService
 
@@ -86,7 +116,6 @@ class TestConfigServiceFileIO:
         assert isinstance(results[0]["modified"], datetime)
 
 
-@pytest.mark.unit
 class TestConfigServiceMerge:
     def test_merge_overlay_takes_precedence(self):
         from panther.webapp.services.config_service import ConfigService
@@ -98,25 +127,7 @@ class TestConfigServiceMerge:
         assert merged["logging"]["level"] == "DEBUG"
         assert merged["extra"] is True
 
-    def test_resolve_interpolations_basic(self):
-        from panther.webapp.services.config_service import ConfigService
 
-        svc = ConfigService()
-        data = {"a": "hello", "b": "${a}_world"}
-        resolved = svc.resolve_interpolations(data)
-        assert resolved["b"] == "hello_world"
-
-    def test_resolve_interpolations_unresolvable_returns_something(self):
-        from panther.webapp.services.config_service import ConfigService
-
-        svc = ConfigService()
-        data = {"b": "${nonexistent}"}
-        # Should not raise
-        result = svc.resolve_interpolations(data)
-        assert isinstance(result, dict)
-
-
-@pytest.mark.unit
 class TestFieldLevelValidation:
     def test_valid_config_returns_empty(self):
         from panther.webapp.services.config_service import ConfigService
@@ -154,7 +165,94 @@ class TestFieldLevelValidation:
         assert err.severity == "error"
 
 
-@pytest.mark.unit
+class TestAnUnknownSectionIsNamed:
+    """Validate names the top-level keys that are no section in one warning."""
+
+    @pytest.fixture(autouse=True)
+    def _home_in_tmp_path(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HOME", str(tmp_path))
+
+    @staticmethod
+    def _config(**sections):
+        def service(**protocol):
+            return {
+                "implementation": {"name": "picoquic", "type": "iut"},
+                "protocol": {"name": "quic", **protocol},
+            }
+
+        return {
+            **sections,
+            "tests": [
+                {
+                    "name": "pair",
+                    "network_environment": {"type": "docker_compose"},
+                    "services": {
+                        "server": service(role="server"),
+                        "client": service(role="client", target="server"),
+                    },
+                }
+            ],
+        }
+
+    @staticmethod
+    def _findings(data):
+        """Return the findings' severities and messages, in the page's order."""
+        from panther.webapp.services.config_service import ConfigService
+
+        findings = ConfigService().validate_config_detailed(data)
+        return [(finding.severity, finding.message) for finding in findings]
+
+    @staticmethod
+    def _naming(findings, *names):
+        """Return the places of the findings that name exactly these keys."""
+        start = f"Unknown field(s) in experiment config: {list(names)}. "
+        return [
+            place
+            for place, (severity, message) in enumerate(findings)
+            if severity == "warning" and message.startswith(start)
+        ]
+
+    def test_one_warning_names_them_all_before_the_other_warnings(self):
+        data = self._config(observerz={}, logging={"level": "INFO"}, pathz={})
+        # A key the build warns about, beside the business rules' warnings
+        data["tests"][0]["iterationz"] = 2
+
+        findings = self._findings(data)
+
+        assert self._naming(findings, "observerz", "pathz") == [0], findings
+        assert "'observers', 'paths'" in findings[0][1]
+        assert [severity for severity, _ in findings].count("error") == 0
+        assert any("iterationz" in message for _, message in findings[1:])
+
+    def test_the_warning_adds_to_the_findings_and_changes_none(self):
+        without = self._findings(self._config())
+
+        findings = self._findings(self._config(observerz={}))
+
+        assert self._naming(findings, "observerz") == [0]
+        assert findings[1:] == without
+
+    def test_a_misspelt_tests_section_is_named(self):
+        data = self._config()
+        data["testz"] = data.pop("tests")
+
+        findings = self._findings(data)
+
+        assert findings[0] == ("error", "'tests' section is required")
+        assert self._naming(findings, "testz") == [1]
+        assert len(findings) == 2
+
+    def test_it_is_named_after_the_errors_of_a_refused_test(self):
+        findings = self._findings({"observerz": {}, "tests": [{"name": "t1"}]})
+
+        assert findings[0][0] == "error"
+        assert self._naming(findings, "observerz") == [len(findings) - 1], findings
+
+    @pytest.mark.parametrize("data", [["observerz"], "observerz"], ids=["list", "text"])
+    def test_a_document_that_is_no_mapping_has_no_section_to_name(self, data):
+        assert self._findings(data) == [("error", "'tests' section is required")]
+
+
 class TestConfigServiceSecurity:
     def test_load_config_rejects_non_yaml(self):
         from panther.webapp.services.config_service import ConfigService

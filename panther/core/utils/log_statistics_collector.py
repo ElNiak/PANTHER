@@ -1,34 +1,88 @@
-"""
-Log Statistics Collector
+"""Log Statistics Collector.
 
 This module provides comprehensive collection and analysis of logging statistics
 across PANTHER's granular feature logging system.
 """
 
 import logging
+import os
 import threading
 import time
 from collections import defaultdict, deque
-from datetime import datetime, timedelta
+from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional
 
 import psutil
 
+import panther
+
 from .feature_registry import feature_registry
+
+logger = logging.getLogger(__name__)
+
+# The package's folder as it was imported and with its links resolved: a module
+# keeps the spelling it was imported by, and the plugin factory resolves a plugin's
+_PACKAGE_FOLDERS = (
+    os.path.normpath(os.path.dirname(panther.__file__)),
+    os.path.realpath(os.path.dirname(panther.__file__)),
+)
+
+
+@lru_cache(maxsize=1024)
+def _path_in_package(pathname: str) -> Optional[str]:
+    """Return a file's path relative to the panther package.
+
+    The answers are kept, because a record comes with one of a few paths and
+    following links reads the disk.
+
+    Args:
+        pathname: The path a log record carries
+
+    Returns:
+        The path below the package's folder, or None for a path outside it and
+        for one that does not say where it starts: a relative path, or a name
+        such as ``<stdin>``
+    """
+    if not os.path.isabs(pathname):
+        return None
+    for spell in (os.path.normpath, os.path.realpath):
+        try:
+            path = Path(spell(pathname))
+        except (OSError, ValueError):  # it names no file, e.g. it holds a null byte
+            return None
+        for folder in _PACKAGE_FOLDERS:
+            if path.is_relative_to(folder):
+                return path.relative_to(folder).as_posix()
+    return None
+
+
+def detect_feature_from_path(pathname: Optional[str]) -> Optional[str]:
+    """Detect a log record's feature from the path of the file that logged it.
+
+    Only the part of the path inside the panther package is read, so the folders
+    above a checkout never decide a feature.
+
+    Args:
+        pathname: The record's path, or None when it has none
+
+    Returns:
+        Detected feature name, or None, also for every path outside the package
+    """
+    path = _path_in_package(pathname) if pathname else None
+    return feature_registry.detect_feature(path) if path else None
 
 
 class LogStatisticsCollector:
-    """
-    Collects and analyzes logging statistics in real-time.
+    """Collects and analyzes logging statistics in real-time.
 
     Tracks message counts, feature activity, performance metrics,
     and provides comprehensive reporting capabilities.
     """
 
     def __init__(self, buffer_size: int = 1000, track_performance: bool = True):
-        """
-        Initialize the statistics collector.
+        """Initialize the statistics collector.
 
         Args:
             buffer_size: Maximum number of recent messages to keep in memory
@@ -51,7 +105,6 @@ class LogStatisticsCollector:
             "session_duration": 0.0,
         }
 
-        # Performance metrics
         self.performance_metrics = {
             "collection_overhead_ms": deque(maxlen=1000),
             "buffer_usage": 0,
@@ -85,8 +138,7 @@ class LogStatisticsCollector:
             self._start_performance_monitoring()
 
     def record_log_message(self, record: logging.LogRecord) -> None:
-        """
-        Record a log message and update statistics.
+        """Record a log message and update statistics.
 
         Args:
             record: The logging record to process
@@ -100,7 +152,6 @@ class LogStatisticsCollector:
                 self.stats["by_level"][record.levelname] += 1
                 self.stats["last_update"] = datetime.now()
 
-                # Session duration
                 self.stats["session_duration"] = (
                     self.stats["last_update"] - self.stats["start_time"]
                 ).total_seconds()
@@ -150,7 +201,6 @@ class LogStatisticsCollector:
                 current_minute = datetime.now().replace(second=0, microsecond=0)
                 self.stats["by_time_interval"][current_minute] += 1
 
-                # Message buffer
                 self.message_buffer.append(
                     {
                         "timestamp": datetime.now(),
@@ -177,7 +227,6 @@ class LogStatisticsCollector:
                     ] += collection_time
                     self.performance_metrics["buffer_usage"] = len(self.message_buffer)
 
-                    # Update message rate
                     self._update_message_rate()
 
             except Exception as e:
@@ -185,8 +234,7 @@ class LogStatisticsCollector:
                 print(f"Error in log statistics collection: {e}")
 
     def _detect_feature_from_record(self, record: logging.LogRecord) -> Optional[str]:
-        """
-        Detect feature from logging record.
+        """Detect feature from logging record.
 
         Args:
             record: The logging record
@@ -195,6 +243,9 @@ class LogStatisticsCollector:
             Detected feature name or None
         """
         # Try module name first
+        # The module name is asked first, so a fallback-pattern hit on it (http,
+        # workflow_tracker) beats a primary hit on the logger name; LoggerFactory asks
+        # only the logger name.
         module_name = getattr(record, "module", record.name)
         feature = feature_registry.detect_feature(module_name)
         if feature:
@@ -206,12 +257,7 @@ class LogStatisticsCollector:
             return feature
 
         # Try pathname if available
-        if hasattr(record, "pathname"):
-            feature = feature_registry.detect_feature(record.pathname)
-            if feature:
-                return feature
-
-        return None
+        return detect_feature_from_path(getattr(record, "pathname", None))
 
     def _update_message_rate(self) -> None:
         """Update messages per second calculation."""
@@ -246,15 +292,18 @@ class LogStatisticsCollector:
                         process.memory_info().rss / 1024 / 1024
                     )
                     time.sleep(5)  # Update every 5 seconds
-                except Exception:
+                except Exception as exc:
+                    logger.warning(
+                        "Log statistics memory monitor failed, retrying in 10 s: %s",
+                        exc,
+                    )
                     time.sleep(10)  # Retry in 10 seconds if psutil fails
 
         monitor_thread = threading.Thread(target=monitor, daemon=True)
         monitor_thread.start()
 
     def get_real_time_stats(self) -> Dict[str, Any]:
-        """
-        Get current statistics snapshot.
+        """Get current statistics snapshot.
 
         Returns:
             Dictionary containing current statistics
@@ -314,8 +363,7 @@ class LogStatisticsCollector:
             }
 
     def generate_summary_report(self) -> Dict[str, Any]:
-        """
-        Generate comprehensive statistics report.
+        """Generate comprehensive statistics report.
 
         Returns:
             Detailed statistics report
@@ -323,16 +371,12 @@ class LogStatisticsCollector:
         with self._lock:
             real_time_stats = self.get_real_time_stats()
 
-            # Feature analysis
             feature_analysis = self._analyze_features()
 
-            # Time distribution analysis
             time_analysis = self._analyze_time_distribution()
 
-            # Performance analysis
             performance_analysis = self._analyze_performance()
 
-            # Error pattern analysis
             error_analysis = self._analyze_error_patterns()
 
             return {
@@ -422,7 +466,6 @@ class LogStatisticsCollector:
         # Error frequency by feature
         error_by_feature = dict(self.error_tracking["by_feature"])
 
-        # Error patterns
         error_patterns = defaultdict(int)
         for error in recent_errors:
             # Simple pattern detection based on first few words
@@ -481,126 +524,3 @@ class LogStatisticsCollector:
             )
 
         return recommendations
-
-    def reset_statistics(self) -> None:
-        """Reset all collected statistics."""
-        with self._lock:
-            self.stats = {
-                "total_messages": 0,
-                "by_level": defaultdict(int),
-                "by_feature": defaultdict(int),
-                "by_module": defaultdict(int),
-                "by_time_interval": defaultdict(int),
-                "error_patterns": defaultdict(int),
-                "start_time": datetime.now(),
-                "last_update": datetime.now(),
-                "session_duration": 0.0,
-            }
-
-            self.performance_metrics = {
-                "collection_overhead_ms": deque(maxlen=1000),
-                "buffer_usage": 0,
-                "memory_usage_mb": 0.0,
-                "messages_per_second": 0.0,
-                "peak_message_rate": 0.0,
-                "total_collection_time_ms": 0.0,
-            }
-
-            self.message_buffer.clear()
-            self.feature_patterns.clear()
-
-            for window in self.time_windows.values():
-                window.clear()
-
-            self.error_tracking = {
-                "by_feature": defaultdict(int),
-                "by_module": defaultdict(int),
-                "recent_errors": deque(maxlen=100),
-                "error_rate_per_minute": deque(maxlen=60),
-            }
-
-    def export_statistics(self, format: str = "json") -> str:
-        """
-        Export statistics in specified format.
-
-        Args:
-            format: Export format ('json', 'csv', 'text')
-
-        Returns:
-            Formatted statistics string
-        """
-        report = self.generate_summary_report()
-
-        if format == "json":
-            import json
-
-            return json.dumps(report, indent=2, default=str)
-        elif format == "csv":
-            return self._export_csv(report)
-        elif format == "text":
-            return self._export_text(report)
-        else:
-            raise ValueError(f"Unsupported export format: {format}")
-
-    def _export_csv(self, report: Dict) -> str:
-        """Export statistics as CSV format."""
-        lines = ["metric,value"]
-
-        # Basic statistics
-        session = report["summary"]["session_info"]
-        lines.append(f"total_messages,{session['total_messages']}")
-        lines.append(f"duration_seconds,{session['duration_seconds']}")
-        lines.append(f"messages_per_second,{session['messages_per_second']}")
-
-        # Level distribution
-        for level, count in report["summary"]["message_distribution"][
-            "by_level"
-        ].items():
-            lines.append(f"level_{level.lower()},{count}")
-
-        # Feature distribution
-        for feature, count in report["summary"]["message_distribution"][
-            "by_feature"
-        ].items():
-            lines.append(f"feature_{feature},{count}")
-
-        return "\n".join(lines)
-
-    def _export_text(self, report: Dict) -> str:
-        """Export statistics as human-readable text."""
-        lines = ["PANTHER Logging Statistics Report"]
-        lines.append("=" * 40)
-        lines.append("")
-
-        # Session info
-        session = report["summary"]["session_info"]
-        lines.append(f"Session Duration: {session['duration_seconds']:.1f} seconds")
-        lines.append(f"Total Messages: {session['total_messages']}")
-        lines.append(f"Messages/Second: {session['messages_per_second']:.2f}")
-        lines.append("")
-
-        # Level distribution
-        lines.append("Message Distribution by Level:")
-        for level, count in report["summary"]["message_distribution"][
-            "by_level"
-        ].items():
-            percentage = (count / session["total_messages"]) * 100
-            lines.append(f"  {level}: {count} ({percentage:.1f}%)")
-        lines.append("")
-
-        # Top features
-        lines.append("Top Active Features:")
-        for feature, count in list(
-            report["summary"]["message_distribution"]["by_feature"].items()
-        )[:5]:
-            percentage = (count / session["total_messages"]) * 100
-            lines.append(f"  {feature}: {count} ({percentage:.1f}%)")
-        lines.append("")
-
-        # Recommendations
-        if report.get("recommendations"):
-            lines.append("Recommendations:")
-            for rec in report["recommendations"]:
-                lines.append(f"  • {rec}")
-
-        return "\n".join(lines)

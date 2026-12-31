@@ -3,9 +3,6 @@
 Code quality and validation checks with enhanced user experience.
 """
 
-import logging
-from pathlib import Path
-
 import click
 from termcolor import colored
 
@@ -16,7 +13,6 @@ from panther.cli.core.base import (
     info_message,
     pass_context_and_setup_logging,
     success_message,
-    warning_message,
 )
 
 
@@ -49,7 +45,7 @@ from panther.cli.core.base import (
 def check(
     ctx, fix, all, format, imports, lint, type, security, test, coverage, path, config
 ):
-    r"""Run comprehensive code quality checks and linters.
+    """Run comprehensive code quality checks and linters.
 
     Provides multiple code quality analysis tools:
     • Code formatting (black)
@@ -79,23 +75,30 @@ def check(
 
     \b
     Examples:
-      # Run all checks
-      panther check --all
 
-      # Run specific checks
-      panther check --format --lint
+    \b
+        # Run all checks
+        panther check --all
 
-      # Auto-fix issues where possible
-      panther check --all --fix
+    \b
+        # Run specific checks
+        panther check --format --lint
 
-      # Check specific path
-      panther check --all --path src/
+    \b
+        # Auto-fix issues where possible
+        panther check --all --fix
 
-      # Include test coverage
-      panther check --test --coverage
+    \b
+        # Check specific path
+        panther check --all --path src/
 
-      # Use custom config
-      panther check --lint --config setup.cfg
+    \b
+        # Include test coverage
+        panther check --test --coverage
+
+    \b
+        # Use custom config
+        panther check --lint --config setup.cfg
 
     \b
     Auto-Fix Support:
@@ -110,7 +113,7 @@ def check(
     • Command-line --config option
     • Tool-specific config files (pyproject.toml, setup.cfg, etc.)
     • Built-in sensible defaults
-    """
+    """  # noqa: D301
     # Determine which checks to run
     checks_to_run = []
 
@@ -154,7 +157,6 @@ def check(
 
     try:
         import subprocess
-        import sys
 
         # Show configuration summary
         if verbose:
@@ -182,14 +184,10 @@ def check(
 
                 if check_type == "format":
                     # Black formatting check
-                    cmd = ["black", "--check" if not fix else "", str(path)]
-                    if not fix:
-                        cmd.remove("")
+                    cmd = ["black", *([] if fix else ["--check"]), str(path)]
                 elif check_type == "imports":
                     # isort import sorting
-                    cmd = ["isort", "--check-only" if not fix else "", str(path)]
-                    if not fix:
-                        cmd.remove("")
+                    cmd = ["isort", *([] if fix else ["--check-only"]), str(path)]
                 elif check_type == "lint":
                     # flake8 linting
                     cmd = ["flake8", str(path)]

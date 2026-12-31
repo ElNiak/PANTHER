@@ -62,24 +62,6 @@ class BGPProtocol(IProtocolManager):
         """
         return self._metadata.get("default_config", {})
 
-    def get_version_parameters(self, version: str) -> dict:
-        """Get version-specific BGP protocol parameters.
-
-        Args:
-            version: BGP version identifier (e.g., 'rfc4271').
-
-        Returns:
-            dict: Version-specific parameters including port and timer values.
-        """
-        if version == "rfc4271":
-            return {
-                "port": 179,
-                "hold_time": 180,
-                "keepalive_interval": 60,
-                "bgp_version": 4,
-            }
-        return {}
-
     @classmethod
     def get_default_server_port(cls) -> int:
         """Get the default BGP server port.
@@ -98,7 +80,12 @@ class BGPProtocol(IProtocolManager):
         """
         return 0
 
+    @classmethod
+    def get_transport(cls) -> str:
+        """Get the transport BGP runs over.
 
-import logging  # noqa: E402
-
-logging.getLogger(__name__)
+        Returns:
+            str: ``"tcp"``, so a BGP service's default port mapping has no
+            suffix, which Docker Compose publishes as TCP.
+        """
+        return "tcp"

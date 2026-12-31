@@ -1,10 +1,10 @@
-"""
-Template Renderer Utilities
+"""Template renderer utilities.
 
 This module provides utilities for template rendering operations,
 reducing duplication of Jinja2 template handling across service managers.
 """
 
+import logging
 import shlex
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
@@ -14,14 +14,15 @@ import jinja2
 # Use TYPE_CHECKING to avoid circular imports
 if TYPE_CHECKING:
     from panther.core.command_processor import ShellCommand
-from panther.core.command_processor.utils.summarizer import CommandSummarizer
+from panther.core.command_processor.utils.summarizer import (
+    CommandSummarizer,
+    masked_command_text,
+)
 from panther.core.utils.logging_mixin import LoggerMixin
 
 
 class TemplateRenderer(LoggerMixin):
-    """
-
-    Utility class for rendering Jinja2 templates with common patterns.
+    """Utility class for rendering Jinja2 templates with common patterns.
 
     Reduces duplication of template rendering logic across service managers.
     """
@@ -32,8 +33,7 @@ class TemplateRenderer(LoggerMixin):
         enable_autoescape: bool = False,
         custom_filters: Optional[Dict[str, Callable]] = None,
     ):
-        """
-        Initialize the template renderer.
+        """Initialize the template renderer.
 
         Args:
             template_dir: Directory containing templates
@@ -74,8 +74,7 @@ class TemplateRenderer(LoggerMixin):
     def render_template(
         self, template_name: str, context: Dict[str, Any], strict: bool = False
     ) -> str:
-        """
-        Render a template with the given context.
+        """Render a template with the given context.
 
         Args:
             template_name: Name of the template file
@@ -96,17 +95,19 @@ class TemplateRenderer(LoggerMixin):
                 self.jinja_env.undefined = jinja2.Undefined
 
             # Log template rendering with smart context summarization
-            context_summary = CommandSummarizer.summarize_template_context(context)
-            self.logger.debug(
-                "Rendering template '%s' with context: %s",
-                template_name,
-                context_summary,
-            )
+            if self.logger.isEnabledFor(logging.DEBUG):
+                self.logger.debug(
+                    "Rendering template '%s' with context: %s",
+                    template_name,
+                    CommandSummarizer.summarize_template_context(context),
+                )
 
             # Full context available at TRACE level
             if self.logger.isEnabledFor(5):  # TRACE level
                 self.logger.trace(
-                    "Full template context for '%s': %s", template_name, context
+                    "Full template context for '%s': %s",
+                    template_name,
+                    masked_command_text(context),
                 )
 
             template = self.jinja_env.get_template(template_name)
@@ -126,8 +127,7 @@ class TemplateRenderer(LoggerMixin):
         output_path: Union[str, Path],
         create_dirs: bool = True,
     ) -> Path:
-        """
-        Render a template and write to a file.
+        """Render a template and write to a file.
 
         Args:
             template_name: Name of the template file
@@ -149,15 +149,13 @@ class TemplateRenderer(LoggerMixin):
             f.write(rendered)
 
         # Log template rendering result with context summary
-        context_summary = CommandSummarizer.summarize_template_context(
-            context, max_keys=3
-        )
-        self.logger.debug(
-            "Rendered template '%s' to '%s' | %s",
-            template_name,
-            output_path.name,
-            context_summary,
-        )
+        if self.logger.isEnabledFor(logging.DEBUG):
+            self.logger.debug(
+                "Rendered template '%s' to '%s' | %s",
+                template_name,
+                output_path.name,
+                CommandSummarizer.summarize_template_context(context, max_keys=3),
+            )
 
         return output_path
 
@@ -168,8 +166,7 @@ class TemplateRenderer(LoggerMixin):
         command_args: Optional[List[str]] = None,
         env_vars: Optional[Dict[str, str]] = None,
     ) -> "ShellCommand":
-        """
-        Render a command template to a ShellCommand.
+        """Render a command template to a ShellCommand.
 
         Args:
             template_name: Name of the command template
@@ -210,8 +207,7 @@ class TemplateRenderer(LoggerMixin):
     def get_template_for_role(
         self, role: str, template_suffix: str = "_command.jinja"
     ) -> str:
-        """
-        Get template name based on role.
+        """Get template name based on role.
 
         Args:
             role: Role name (e.g., "client", "server")
@@ -231,8 +227,7 @@ class TemplateRenderer(LoggerMixin):
             return False
 
     def list_templates(self, pattern: Optional[str] = None) -> List[str]:
-        """
-        List available templates.
+        """List available templates.
 
         Args:
             pattern: Optional glob pattern to filter templates
@@ -258,33 +253,8 @@ class TemplateRenderer(LoggerMixin):
         return sorted(templates)
 
 
-class EnvironmentTemplateRenderer(TemplateRenderer):
-    """
-    Specialized template renderer for environments.
-
-    Provides additional functionality specific to environment command rendering.
-    """
-
-    def __init__(self, template_dir: Union[str, Path], **kwargs):
-        """
-        Initialize environment template renderer.
-
-        Args:
-            template_dir: Directory containing environment templates
-            **kwargs: Additional arguments for TemplateRenderer
-        """
-        super().__init__(template_dir, **kwargs)
-        self.logger.debug(
-            f"Initialized EnvironmentTemplateRenderer with directory: {self.template_dir}"
-        )
-        self.env = jinja2.Environment(
-            loader=jinja2.FileSystemLoader(self.template_dir), autoescape=True
-        )
-
-
 class ServiceTemplateRenderer(TemplateRenderer):
-    """
-    Specialized template renderer for service managers.
+    """Specialized template renderer for service managers.
 
     Provides additional functionality specific to service command rendering.
     """
@@ -295,8 +265,7 @@ class ServiceTemplateRenderer(TemplateRenderer):
         protocol_dir: Optional[Union[str, Path]] = None,
         **kwargs,
     ):
-        """
-        Initialize service template renderer.
+        """Initialize service template renderer.
 
         Args:
             service_dir: Service directory containing templates/ subdirectory
@@ -320,40 +289,34 @@ class ServiceTemplateRenderer(TemplateRenderer):
         params: Dict[str, Any],
         command_args: List[str],
         env_vars: Optional[Dict[str, str]] = None,
-        use_structured: bool = True,
     ) -> "ShellCommand":
-        """
-        Render a structured command template with fallback.
+        """Render the role's command template, ``<role>_command.jinja``.
 
         Args:
             role: Service role (client/server)
             params: Template parameters
             command_args: Command arguments
             env_vars: Environment variables
-            use_structured: Try structured template first
 
         Returns:
             ShellCommand object
+
+        Raises:
+            jinja2.TemplateNotFound: If the role's command template is missing;
+                the message names the templates the role does have and every
+                template in the directory.
         """
-        # Try structured template first if requested
-        if use_structured:
-            structured_template = self.get_template_for_role(
-                role, "_command_structured.jinja"
-            )
-
-            if self.template_exists(structured_template):
-                try:
-                    return self.render_command_template(
-                        structured_template, params, command_args, env_vars
-                    )
-                except Exception as e:
-                    self.logger.warning(
-                        f"Failed to render structured template: {e}, "
-                        "falling back to regular template"
-                    )
-
-        # Fallback to regular template
         template_name = self.get_template_for_role(role)
+        available = self.list_templates()
+        if template_name not in available:
+            role_templates = self.get_role_templates(role)
+            message = (
+                f"Template not found: {template_name} in {self.template_dir}. "
+                f"Templates for role '{role}': {', '.join(role_templates) or 'none'}. "
+                f"Templates in the directory: {', '.join(available) or 'none'}."
+            )
+            self.logger.error(message)
+            raise jinja2.TemplateNotFound(template_name, message=message)
         return self.render_command_template(
             template_name, params, command_args, env_vars
         )
@@ -361,8 +324,7 @@ class ServiceTemplateRenderer(TemplateRenderer):
     def render_config_file(
         self, config_template: str, params: Dict[str, Any], output_filename: str
     ) -> Path:
-        """
-        Render a configuration file template.
+        """Render a configuration file template.
 
         Args:
             config_template: Name of config template

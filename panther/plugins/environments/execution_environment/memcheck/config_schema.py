@@ -2,10 +2,13 @@
 
 from typing import List, Optional
 
-from pydantic import Field, validator
+from pydantic import Field, field_validator
 
 from panther.config.core.components.field_coercion import validate_integer_field
-from panther.config.core.models.environment import ExecutionEnvironmentConfig
+from panther.config.core.models.environment import (
+    ExecutionEnvironmentConfig,
+    base_output_format_counts_as_unset,
+)
 
 
 class MemcheckConfig(ExecutionEnvironmentConfig):
@@ -16,6 +19,10 @@ class MemcheckConfig(ExecutionEnvironmentConfig):
     allocation/deallocation calls. Use when debugging native services (e.g.,
     Picoquic, LSQUIC) for memory safety issues.
 
+    The service runs under Valgrind within its run timeout (60 s by default),
+    typically many times slower than natively: raise the service's timeout for
+    a Valgrind run.
+
     Related execution environments:
         - Helgrind: Thread safety and data race detection (also Valgrind-based).
         - GPerf Heap: Heap profiling for allocation patterns and memory usage
@@ -23,12 +30,11 @@ class MemcheckConfig(ExecutionEnvironmentConfig):
         - GDB: Crash debugging with stack traces (complementary to Memcheck).
 
     Inherited fields from ``ExecutionEnvironmentConfig``:
-        - ``enabled``: Whether the plugin is enabled (default: True).
-        - ``collect_metrics``: Whether to collect metrics (default: True).
+        - ``enabled``: false leaves this entry out of its test at load (default: True).
 
     Example YAML::
 
-        execution_environments:
+        execution_environment:
           - type: memcheck
             leak_check: full
             track_origins: true
@@ -48,7 +54,13 @@ class MemcheckConfig(ExecutionEnvironmentConfig):
             "Search for memory leaks when the client program finishes. "
             "Options: 'no', 'summary', 'yes', 'full'. "
             "'summary' gives a count per leak kind; 'full' lists each "
-            "individual leak in detail."
+            "individual leak in detail. With output_format 'xml' Valgrind "
+            "always does the full leak check, so leak_check: 'no' then has "
+            "no effect, and the Memcheck summary says so. The blocks that "
+            "a service still holds when docker_compose stops it at the end "
+            "of the test, as it normally does a server, are counted as "
+            "still reachable; a few may show as possibly or definitely "
+            "lost."
         ),
     )
     leak_resolution: str = Field(
@@ -246,7 +258,15 @@ class MemcheckConfig(ExecutionEnvironmentConfig):
         description=(
             "Output format for Memcheck reports. Options: 'text' "
             "(human-readable), 'xml' (machine-parseable). "
-            "Default: 'xml'."
+            "Default: 'xml'. With 'xml' Valgrind writes one file for "
+            "each process of the program, '<log>.<process number>.xml', and "
+            "the summary reads them all. It names a process that did not "
+            "finish, or that another program replaced, as in a system() "
+            "call, and does not call such a run clean. Valgrind ends a "
+            "process that a fork makes when it cannot create this file, for "
+            "example after the program has given up the right to write in "
+            "/app/logs. The summary then names that process, and does not "
+            "call the run clean either."
         ),
     )
     generate_suppressions: bool = Field(
@@ -269,7 +289,10 @@ class MemcheckConfig(ExecutionEnvironmentConfig):
     xml_user_comment: Optional[str] = Field(
         default=None,
         description=(
-            "Arbitrary user comment embedded in XML output. Useful for "
+            "Arbitrary user comment embedded in XML output, on one line: "
+            "one newline at its end (as a YAML block scalar such as '|' "
+            "leaves) is dropped, and a comment that holds any other newline "
+            "is refused. Useful for "
             "tagging runs with test identifiers or build versions. "
             "Default: None (not set)."
         ),
@@ -287,12 +310,51 @@ class MemcheckConfig(ExecutionEnvironmentConfig):
     )
 
     # Universal validators for flexible type conversion
-    @validator("freelist_vol", pre=True)
+    @field_validator("freelist_vol", mode="before")
+    @classmethod
     def validate_freelist_vol(cls, v):
         """Convert string/float to integer for freelist volume."""
         return validate_integer_field(v, "freelist_vol")
 
-    @validator("freelist_big_blocks", pre=True)
+    @field_validator("freelist_big_blocks", mode="before")
+    @classmethod
     def validate_freelist_big_blocks(cls, v):
         """Convert string/float to integer for freelist big blocks."""
         return validate_integer_field(v, "freelist_big_blocks")
+
+    @field_validator("output_format", mode="before")
+    @classmethod
+    def saved_output_format(cls, v):
+        """Count the old saved default as not set."""
+        return base_output_format_counts_as_unset(cls, v)
+
+    @field_validator("xml_user_comment")
+    @classmethod
+    def validate_xml_user_comment(cls, v: Optional[str]) -> Optional[str]:
+        r"""Drop one final line ending and refuse a comment that spans lines.
+
+        Valgrind writes the comment into its XML report unescaped. The
+        memcheck summary steps leave it out line by line, which is exact for a
+        comment of one line, whatever it holds. A one-line comment written as
+        a YAML block scalar ('|' or '>') loads with one newline at its end,
+        which is dropped. A final '\r\n', which only an escape in a
+        double-quoted scalar can write, is one line ending and is dropped
+        whole; a final '\r' with no newline after it is kept.
+
+        Args:
+            v: The comment, or None when it is not set
+
+        Returns:
+            Optional[str]: The comment, without one final line ending
+
+        Raises:
+            ValueError: When the comment holds a newline other than one final
+                line ending
+        """
+        if v is not None and v.endswith("\r\n"):
+            v = v[:-2]
+        elif v is not None and v.endswith("\n"):
+            v = v[:-1]
+        if v is not None and "\n" in v:
+            raise ValueError("xml_user_comment must be one line: it holds a newline")
+        return v

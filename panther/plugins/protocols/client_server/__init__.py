@@ -3,9 +3,12 @@
 Contains protocol definitions for traditional client-server architectures:
 
 - **quic** – QUIC transport protocol (RFC 9000 and draft versions)
-- **http** – HTTP/1.1 and HTTP/3 protocol testing
+- **http** – an empty placeholder: no protocol manager and no configuration
+  schema yet
 - **minip** – Minimal Interoperability Protocol for testing infrastructure
+- **bgp** – BGP-4 path-vector routing protocol (RFC 4271)
 
-Each sub-package registers itself via `@register_protocol()` and
-provides a `config_schema.py` with Pydantic validation.
+quic, minip and bgp each register a protocol manager with
+`@register_protocol()`, whose arguments carry its metadata (quic and bgp
+also pass a `config_schema` mapping there); http registers nothing.
 """

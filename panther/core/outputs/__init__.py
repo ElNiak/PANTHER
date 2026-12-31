@@ -1,5 +1,4 @@
-"""
-Output Management System
+"""Output Management System.
 
 This module provides a comprehensive framework for collecting, aggregating, and managing outputs
 from PANTHER execution environments during protocol testing.

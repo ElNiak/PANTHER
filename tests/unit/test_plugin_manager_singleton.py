@@ -2,10 +2,22 @@
 """Unit tests for PluginManager singleton behavior."""
 
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import panther.plugins.plugin_manager as _pm_module
 from panther.plugins.plugin_manager import PluginManager
+
+
+def _discovered_plugin(name, plugin_type):
+    """Return a stand-in for a discovered plugin, with a real path.
+
+    The plugin factory climbs the path's parents up to "panther" or the root,
+    and a mock's parents never end there.
+    """
+    return MagicMock(
+        name=name, type=plugin_type, path=Path("panther/plugins/services") / name
+    )
 
 
 class TestPluginManagerSingleton(unittest.TestCase):
@@ -37,7 +49,6 @@ class TestPluginManagerSingleton(unittest.TestCase):
         pm1 = PluginManager()
         initial_id = id(pm1)
 
-        # Reset singleton
         PluginManager.reset_singleton()
 
         # Create new instance after reset
@@ -56,7 +67,7 @@ class TestPluginManagerSingleton(unittest.TestCase):
         # Setup mock
         mock_discovery = MagicMock()
         mock_discovery.discover_plugins.return_value = {
-            "test_plugin": MagicMock(name="test_plugin", type="iut")
+            "test_plugin": _discovered_plugin("test_plugin", "iut")
         }
         mock_discovery_class.return_value = mock_discovery
 
@@ -86,8 +97,8 @@ class TestPluginManagerSingleton(unittest.TestCase):
         # Setup mock
         mock_discovery = MagicMock()
         mock_discovery.discover_plugins.return_value = {
-            "plugin1": MagicMock(name="plugin1", type="iut"),
-            "plugin2": MagicMock(name="plugin2", type="network_environment"),
+            "plugin1": _discovered_plugin("plugin1", "iut"),
+            "plugin2": _discovered_plugin("plugin2", "network_environment"),
         }
         mock_discovery_class.return_value = mock_discovery
 
@@ -97,6 +108,9 @@ class TestPluginManagerSingleton(unittest.TestCase):
 
         # Create second reference
         pm2 = PluginManager()
+
+        # Two managers would read equal state from the one mock.
+        self.assertIs(pm1, pm2)
 
         # Verify state is preserved
         self.assertEqual(pm1._discovery_count, pm2._discovery_count)

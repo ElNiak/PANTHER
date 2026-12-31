@@ -64,7 +64,6 @@ class DockerOperationsMixin(LoggerMixin):
         dockerfile_path: Optional[Union[str, Path]] = None,
         build_context: Optional[Union[str, Path]] = None,
         build_args: Optional[Dict[str, str]] = None,
-        no_cache: bool = True,
     ) -> bool:
         """Prepare a Docker image by building it if it doesn't exist.
 
@@ -78,8 +77,6 @@ class DockerOperationsMixin(LoggerMixin):
             dockerfile_path: Path to Dockerfile (defaults to self.docker_file_path)
             build_context: Build context directory (defaults to dockerfile directory)
             build_args: Build arguments to pass to Docker
-            force_rebuild: Force rebuild even if image exists
-            no_cache: Whether to disable Docker build cache
 
         Returns:
             bool: True if image is ready (built or already exists)

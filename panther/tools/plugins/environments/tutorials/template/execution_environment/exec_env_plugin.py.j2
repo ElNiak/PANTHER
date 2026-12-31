@@ -2,26 +2,59 @@
 """
 PANTHER Execution Environment Plugin Template for {{ plugin_name }}
 
-This template implements an execution environment for the {{ plugin_name }} environment.
+This template implements an execution environment for the
+{{ plugin_name }} environment.
 """
 
 from typing import Any, Dict, List, Optional
 
-from panther.plugins.environments.execution_environment.execution_environment_interface import (
-    ExecutionEnvironmentInterface,
+from panther.config.core.models import EnvironmentConfig, GlobalConfig, TestConfig
+from panther.core.events.base.event_base import BaseEvent
+from panther.core.observer.management.event_manager import EventManager
+from panther.plugins.environments.execution_environment import (
+    execution_environment_interface,
 )
+from panther.plugins.services.services_interface import IServiceManager
 
 
-class {{ class_name }}(ExecutionEnvironmentInterface):
+class {{ class_name }}(
+    execution_environment_interface.IExecutionEnvironment,
+):
     """
     Execution environment implementation for {{ plugin_name }}.
 
     This class provides system execution and resource management functionality.
     """
 
-    def __init__(self):
-        """Initialize the execution environment plugin."""
-        super().__init__()
+    def __init__(
+        self,
+        env_config_to_test: EnvironmentConfig,
+        output_dir: str,
+        env_type: str,
+        env_sub_type: str,
+        event_manager: EventManager,
+        target_platform: Optional[str] = None,
+    ):
+        """
+        Initialize the execution environment plugin.
+
+        Args:
+            env_config_to_test: Configuration of the environment in the test
+            output_dir: Directory the environment's output files go to
+            env_type: Type of the environment ("execution_environment")
+            env_sub_type: Name of the environment plugin
+            event_manager: Event manager the environment's events go to
+            target_platform: Docker platform of the images, such as
+                "linux/amd64"
+        """
+        self.target_platform = target_platform
+        super().__init__(
+            env_config_to_test=env_config_to_test,
+            output_dir=output_dir,
+            env_type=env_type,
+            env_sub_type=env_sub_type,
+            event_manager=event_manager,
+        )
         self.name = "{{ plugin_name }}_exec_env"
         self.description = "Execution environment for {{ plugin_name.title() }}"
         self.is_running = False
@@ -95,7 +128,9 @@ class {{ class_name }}(ExecutionEnvironmentInterface):
         self.is_running = False
         return True
 
-    def execute_command(self, command: str, env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    def execute_command(
+        self, command: str, env: Optional[Dict[str, str]] = None
+    ) -> Dict[str, Any]:
         """
         Execute a command in the environment.
 
@@ -147,6 +182,85 @@ class {{ class_name }}(ExecutionEnvironmentInterface):
             "processes": len(self.processes),
             "uptime": 0
         }
+
+    def handle_event(self, event: BaseEvent) -> None:
+        """
+        Handle an event sent to this plugin.
+
+        Args:
+            event: The event to handle
+        """
+        # TODO: React to the events your plugin needs
+        pass
+
+    def initialize(
+        self,
+        test_config: TestConfig,
+        output_dir: str,
+        event_manager: EventManager,
+        global_config: GlobalConfig,
+    ) -> bool:
+        """
+        Prepare the environment before setup_environment is called.
+
+        Args:
+            test_config: Test configuration
+            output_dir: Directory the environment's output files go to
+            event_manager: Event manager the environment's events go to
+            global_config: Framework-wide configuration
+
+        Returns:
+            bool: True if the environment is ready
+        """
+        raise NotImplementedError("initialize is not implemented yet")
+
+    def setup_environment(
+        self,
+        services_managers: List[IServiceManager],
+        test_config: TestConfig,
+        global_config: GlobalConfig,
+        timestamp: str,
+        plugin_manager: Any,
+    ) -> None:
+        """
+        Wrap the commands of the services with this environment's tool.
+
+        Args:
+            services_managers: Service managers of the test
+            test_config: Test configuration
+            global_config: Framework-wide configuration
+            timestamp: Timestamp of the test run, for output file names
+            plugin_manager: Plugin manager
+        """
+        raise NotImplementedError("setup_environment is not implemented yet")
+
+    def update_environment(
+        self,
+        execution_environment: List[Any],
+        global_config: GlobalConfig,
+        plugin_manager: Optional[Any],
+        services_managers: List[IServiceManager],
+        test_config: TestConfig,
+    ) -> None:
+        """
+        Apply an updated configuration to the environment.
+
+        Args:
+            execution_environment: Execution environments the test declares
+            global_config: Framework-wide configuration
+            plugin_manager: Plugin manager
+            services_managers: Service managers of the test
+            test_config: Test configuration
+        """
+        raise NotImplementedError("update_environment is not implemented yet")
+
+    def _do_deploy_services(self) -> None:
+        """Deploy the services in this environment."""
+        raise NotImplementedError("_do_deploy_services is not implemented yet")
+
+    def _do_teardown_environment(self) -> None:
+        """Release what this environment set up."""
+        raise NotImplementedError("_do_teardown_environment is not implemented yet")
 
     def cleanup(self) -> bool:
         """

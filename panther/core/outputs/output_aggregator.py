@@ -5,10 +5,9 @@ and prepare them for tester analysis.
 """
 
 import logging
-import os
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
+from typing import Dict, Optional
 
 from panther.core.events.environment.emitter import EnvironmentEventEmitter
 from panther.core.outputs.output_collector import IOutputCollector
@@ -124,7 +123,6 @@ class OutputAggregator:
                 self.logger.info(f"Collecting outputs from {env_type}")
 
                 try:
-                    # Collect outputs from this environment
                     outputs = env.collect_outputs()
                     metadata = env.get_output_metadata()
 

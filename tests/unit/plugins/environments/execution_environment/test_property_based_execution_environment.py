@@ -1,5 +1,4 @@
-"""
-Property-based tests for execution environment robustness using Hypothesis.
+"""Property-based tests for execution environment robustness using Hypothesis.
 
 These tests generate random inputs to find edge cases and ensure robust behavior
 across all execution environment implementations including:
@@ -14,9 +13,7 @@ import re
 import shutil
 import string
 import tempfile
-from pathlib import Path
-from typing import Any, Dict, List, Optional
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 from hypothesis import HealthCheck, assume, given, settings
@@ -27,14 +24,10 @@ from panther.config.core.models import ProtocolRole
 
 # Import core components
 from panther.core.observer.management.event_manager import EventManager
-
-# Import command generation utilities
-from panther.plugins.environments.execution_environment.command_generation_utils import (
-    ExecutionEnvironmentCommandBuilder,
+from panther.plugins.environments.execution_environment.command_generation_utils import (  # noqa: E501
     OutputFileManager,
     OutputFileSpec,
     WrapperCommandGenerator,
-    WrapperCommandSpec,
 )
 from panther.plugins.environments.execution_environment.gperf_cpu.config_schema import (
     GperfCpuConfig,
@@ -42,19 +35,13 @@ from panther.plugins.environments.execution_environment.gperf_cpu.config_schema 
 from panther.plugins.environments.execution_environment.gperf_cpu.gperf_cpu import (
     GperfCpuEnvironment,
 )
-from panther.plugins.environments.execution_environment.gperf_heap.config_schema import (
+from panther.plugins.environments.execution_environment.gperf_heap.config_schema import (  # noqa: E501
     GperfHeapConfig,
-)
-from panther.plugins.environments.execution_environment.gperf_heap.gperf_heap import (
-    GperfHeapEnvironment,
 )
 from panther.plugins.environments.execution_environment.helgrind.config_schema import (
     HelgrindConfig,
 )
-from panther.plugins.environments.execution_environment.helgrind.helgrind import (
-    HelgrindEnvironment,
-)
-from panther.plugins.environments.execution_environment.iterations.config_schema import (
+from panther.plugins.environments.execution_environment.iterations.config_schema import (  # noqa: E501
     IterationsConfig,
 )
 from panther.plugins.environments.execution_environment.iterations.iterations import (
@@ -62,9 +49,6 @@ from panther.plugins.environments.execution_environment.iterations.iterations im
 )
 from panther.plugins.environments.execution_environment.memcheck.config_schema import (
     MemcheckConfig,
-)
-from panther.plugins.environments.execution_environment.memcheck.memcheck import (
-    MemcheckEnvironment,
 )
 from panther.plugins.environments.execution_environment.strace.config_schema import (
     StraceConfig,
@@ -75,6 +59,11 @@ from panther.plugins.environments.execution_environment.strace.strace import (
     StraceEnvironment,
 )
 from panther.plugins.services.services_interface import IServiceManager
+
+# How a time limit ends a test here, not a limit: that comes from the command line.
+# By signal, Hypothesis catches the failure and runs the test again without a timer.
+# The thread method ends the test's process. With -n 0 it ends the whole run.
+pytestmark = pytest.mark.timeout(method="thread")
 
 
 # Custom strategies for domain-specific types
@@ -124,26 +113,6 @@ def valid_file_extensions(draw):
 
 
 @composite
-def environment_variables(draw):
-    """Generate valid environment variable dictionaries."""
-    num_vars = draw(st.integers(min_value=0, max_value=10))
-    variables = {}
-
-    for _ in range(num_vars):
-        key = draw(safe_identifiers()).upper()
-        value = draw(
-            st.text(
-                alphabet=string.ascii_letters + string.digits + "_-./:",
-                min_size=0,
-                max_size=100,
-            )
-        )
-        variables[key] = value
-
-    return variables
-
-
-@composite
 def mock_service_managers(draw):
     """Generate mock service managers with various configurations."""
     num_services = draw(st.integers(min_value=1, max_value=5))
@@ -166,7 +135,7 @@ class TestPropertyBasedConfigurationValidation:
     @given(
         trace_calls=st.booleans(),
         trace_children=st.booleans(),
-        output_format=st.sampled_from(["basic", "detailed", "compact"]),
+        output_format=st.sampled_from(["normal", "raw", "verbose"]),
         max_size=st.text(min_size=1, max_size=20),
     )
     @settings(suppress_health_check=[HealthCheck.function_scoped_fixture])
@@ -185,7 +154,7 @@ class TestPropertyBasedConfigurationValidation:
             # Configuration should always be valid after creation
             assert isinstance(config.trace_system_calls, bool)
             assert isinstance(config.trace_child_processes, bool)
-            assert config.output_format in ["basic", "detailed", "compact"]
+            assert config.output_format in ["normal", "raw", "verbose"]
             assert isinstance(config.max_output_size, str)
 
         except Exception as e:
@@ -212,7 +181,7 @@ class TestPropertyBasedConfigurationValidation:
         assert isinstance(config.generate_reports, bool)
 
     @given(
-        iterations=st.integers(min_value=0, max_value=1000),
+        iterations=st.integers(min_value=1, max_value=1000),
         delay=st.integers(min_value=0, max_value=3600),
         parallel=st.booleans(),
         aggregate=st.booleans(),
@@ -228,7 +197,7 @@ class TestPropertyBasedConfigurationValidation:
         )
 
         # Verify all constraints are maintained
-        assert config.iterations >= 0
+        assert config.iterations >= 1
         assert config.delay_between_iterations >= 0
         assert isinstance(config.parallel, bool)
         assert isinstance(config.aggregate_results, bool)
@@ -259,15 +228,6 @@ class TestPropertyBasedConfigurationValidation:
         # Configuration should handle arbitrary plugin_config gracefully
         assert hasattr(config, "plugin_config")
         assert config.plugin_config == config_dict
-
-        # Test getter method if available
-        if hasattr(config, "get_plugin_config"):
-            try:
-                retrieved_config = config.get_plugin_config(StraceConfig)
-                assert isinstance(retrieved_config, StraceConfig)
-            except Exception:
-                # Getter might fail with invalid data, which is acceptable
-                pass
 
 
 class TestPropertyBasedFilePathGeneration:
@@ -334,7 +294,8 @@ class TestPropertyBasedFilePathGeneration:
         """Test output file registration with arbitrary file specifications."""
         # Create a fresh OutputFileManager per hypothesis example to avoid
         # accumulating registered files across examples.
-        fresh_manager = OutputFileManager(Mock())
+        callback = Mock()
+        fresh_manager = OutputFileManager(callback)
         registered_specs = []
 
         for file_type, file_path, service_name, description, is_primary in file_specs:
@@ -356,16 +317,19 @@ class TestPropertyBasedFilePathGeneration:
 
             registered_specs.append(spec)
 
-        # Verify all files are tracked
-        all_files = fresh_manager.get_registered_files()
-        assert len(all_files) == len(file_specs)
-
-        # Test filtering by service
-        unique_services = set(spec[2] for spec in file_specs)
-        for service_name in unique_services:
-            service_files = fresh_manager.get_registered_files(service_name)
-            expected_count = sum(1 for spec in file_specs if spec[2] == service_name)
-            assert len(service_files) == expected_count
+        # Verify every file reached the callback, in order, with its extras
+        assert callback.call_args_list == [
+            call(
+                file_type,
+                file_path,
+                service_name,
+                description=description,
+                is_primary=is_primary,
+            )
+            for file_type, file_path, service_name, description, is_primary in (
+                file_specs
+            )
+        ]
 
 
 class TestPropertyBasedCommandGeneration:
@@ -375,83 +339,6 @@ class TestPropertyBasedCommandGeneration:
     def wrapper_generator(self):
         """Create WrapperCommandGenerator for testing."""
         return WrapperCommandGenerator()
-
-    @given(
-        environment_name=safe_identifiers(),
-        service_name=safe_identifiers(),
-        wrapper_command=st.text(min_size=1, max_size=200),
-        env_vars=environment_variables(),
-    )
-    @settings(suppress_health_check=[HealthCheck.function_scoped_fixture])
-    def test_environment_wrapper_generation_robustness(
-        self,
-        wrapper_generator,
-        environment_name,
-        service_name,
-        wrapper_command,
-        env_vars,
-    ):
-        """Test environment wrapper generation with arbitrary inputs."""
-        wrapper = wrapper_generator.generate_environment_wrapper(
-            environment_name=environment_name,
-            wrapper_command=wrapper_command,
-            service_name=service_name,
-            additional_env_vars=env_vars,
-        )
-
-        # Verify wrapper structure
-        assert isinstance(wrapper, str)
-        assert len(wrapper) > 0
-        assert environment_name in wrapper
-        assert service_name in wrapper
-        assert wrapper_command in wrapper
-
-        # Verify environment variables are included
-        for key, value in env_vars.items():
-            assert f"export {key}={value}" in wrapper
-
-        # Verify proper shell structure
-        assert "echo" in wrapper  # Should have logging
-        assert "/app/logs/" in wrapper  # Should use proper log path
-
-    @given(
-        condition=st.text(min_size=1, max_size=100),
-        environment_name=safe_identifiers(),
-        wrapper_command=st.text(min_size=1, max_size=200),
-        service_name=safe_identifiers(),
-        fallback_message=st.one_of(st.none(), st.text(min_size=0, max_size=100)),
-    )
-    @settings(suppress_health_check=[HealthCheck.function_scoped_fixture])
-    def test_conditional_wrapper_generation_robustness(
-        self,
-        wrapper_generator,
-        condition,
-        environment_name,
-        wrapper_command,
-        service_name,
-        fallback_message,
-    ):
-        """Test conditional wrapper generation with arbitrary inputs."""
-        wrapper = wrapper_generator.generate_conditional_wrapper(
-            condition=condition,
-            environment_name=environment_name,
-            wrapper_command=wrapper_command,
-            service_name=service_name,
-            fallback_message=fallback_message,
-        )
-
-        # Verify conditional structure
-        assert isinstance(wrapper, str)
-        assert f"if {condition}; then" in wrapper
-        assert "fi" in wrapper
-        assert environment_name in wrapper
-        assert service_name in wrapper
-        assert wrapper_command in wrapper
-
-        # Verify fallback handling
-        if fallback_message:
-            assert "else" in wrapper
-            assert fallback_message in wrapper
 
     @given(
         file_paths=st.lists(
@@ -507,7 +394,10 @@ class TestPropertyBasedEnvironmentInteractions:
         return EventManager()
 
     @given(services=mock_service_managers())
-    @settings(suppress_health_check=[HealthCheck.function_scoped_fixture])
+    # No time limit per example: on a busy machine a slow one is no failure.
+    @settings(
+        suppress_health_check=[HealthCheck.function_scoped_fixture], deadline=None
+    )
     def test_strace_environment_service_interaction_robustness(
         self, temp_output_dir, event_manager, services
     ):
@@ -526,7 +416,9 @@ class TestPropertyBasedEnvironmentInteractions:
         registered_files = []
         modified_services = []
 
-        def mock_register(file_type, file_path, service_name):
+        def mock_register(
+            file_type, file_path, service_name, description=None, is_primary=True
+        ):
             registered_files.append((file_type, file_path, service_name))
 
         def mock_modify(service, modification_type, commands):
@@ -542,7 +434,7 @@ class TestPropertyBasedEnvironmentInteractions:
         try:
             strace_env._setup_plugin_specific_environment(services, "20250101_120000")
 
-            # Strace registers multiple output files per service (log + summary + post-processing)
+            # Strace registers multiple output files per service (log + summary + post-processing)  # noqa: E501
             # so the total registered_files count can exceed the number of services.
             assert len(registered_files) >= len(
                 services
@@ -562,11 +454,14 @@ class TestPropertyBasedEnvironmentInteractions:
             )
 
     @given(
-        iterations=st.integers(min_value=0, max_value=100),
+        iterations=st.integers(min_value=1, max_value=100),
         delay=st.integers(min_value=0, max_value=60),
         services=mock_service_managers(),
     )
-    @settings(suppress_health_check=[HealthCheck.function_scoped_fixture])
+    # No time limit per example: on a busy machine a slow one is no failure.
+    @settings(
+        suppress_health_check=[HealthCheck.function_scoped_fixture], deadline=None
+    )
     def test_iterations_environment_configuration_robustness(
         self, temp_output_dir, event_manager, iterations, delay, services
     ):
@@ -584,7 +479,9 @@ class TestPropertyBasedEnvironmentInteractions:
         # Mock interactions
         interactions = []
 
-        def mock_register(file_type, file_path, service_name):
+        def mock_register(
+            file_type, file_path, service_name, description=None, is_primary=True
+        ):
             interactions.append(("register", file_type, file_path, service_name))
 
         def mock_modify(service, modification_type, commands):
@@ -601,7 +498,7 @@ class TestPropertyBasedEnvironmentInteractions:
 
         # Verify behavior based on iterations count
         if iterations <= 1:
-            # Should skip setup for single or no iterations
+            # Should skip setup for a single iteration
             modify_actions = [a for a in interactions if a[0] == "modify"]
             assert len(modify_actions) == 0
         else:
@@ -609,15 +506,31 @@ class TestPropertyBasedEnvironmentInteractions:
             register_actions = [a for a in interactions if a[0] == "register"]
             modify_actions = [a for a in interactions if a[0] == "modify"]
 
-            assert len(register_actions) == len(services)  # One file per service
-            assert len(modify_actions) == len(services)  # One modification per service
+            wrapper_actions = [
+                a for a in modify_actions if a[2] == "iterations_wrapper"
+            ]
+            summary_actions = [
+                a for a in modify_actions if a[2] == "iterations_post_processing"
+            ]
 
-            # Verify wrapper scripts contain iteration parameters
-            for action in modify_actions:
+            # The iteration log and its summary (aggregate_results defaults to
+            # true), per service
+            assert len(register_actions) == 2 * len(services)
+            assert len(wrapper_actions) == len(services)
+            assert len(summary_actions) == len(services)
+            assert len(modify_actions) == 2 * len(services)
+
+            # The setup step writes the script with the iteration parameters,
+            # and the wrapper file names that script
+            for action in wrapper_actions:
                 _, service_name, mod_type, commands = action
-                wrapper_cmd = commands["pre_run_cmds"][0]
-                assert f"iterations_count={iterations}" in wrapper_cmd
-                assert f"delay_between={delay}" in wrapper_cmd
+                script_setup_cmd = commands["pre_run_cmds"][0]
+                assert f"iterations_count={iterations}" in script_setup_cmd
+                assert f"delay_between={delay}" in script_setup_cmd
+                assert (
+                    f'/tmp/iterations_wrapper_{service_name}.sh "$@"'
+                    in commands["pre_run_cmds"][1]
+                )
 
 
 class TestPropertyBasedRobustnessScenarios:
@@ -650,29 +563,50 @@ class TestPropertyBasedRobustnessScenarios:
         )
 
         if service_name and file_type:  # Skip empty cases
-            try:
-                spec = manager.register_output_file(
-                    file_type=file_type,
-                    file_path=f"/tmp/{service_name}_{file_type}.out",
-                    service_name=service_name,
-                )
+            spec = manager.register_output_file(
+                file_type=file_type,
+                file_path=f"/tmp/{service_name}_{file_type}.out",
+                service_name=service_name,
+            )
 
-                # Should always create valid spec
-                assert isinstance(spec, OutputFileSpec)
-                assert spec.file_type == file_type
-                assert spec.service_name == service_name
+            # Should always create valid spec
+            assert isinstance(spec, OutputFileSpec)
+            assert spec.file_type == file_type
+            assert spec.service_name == service_name
 
-                # Should be retrievable
-                all_files = manager.get_registered_files()
-                assert spec in all_files
+            # Should reach the callback
+            mock_callback.assert_called_once_with(
+                file_type,
+                f"/tmp/{service_name}_{file_type}.out",
+                service_name,
+                description=None,
+                is_primary=True,
+            )
 
-                # Should be filterable by service
-                service_files = manager.get_registered_files(service_name)
-                assert spec in service_files
+    @pytest.mark.parametrize(
+        ("service_name", "file_type"),
+        [("xerror", "a"), ("Error", "b"), ("svc", "invalid")],
+    )
+    def test_output_file_manager_checks_names_that_read_like_errors(
+        self, service_name, file_type
+    ):
+        """A name containing 'error' or 'invalid' has its callback checked too."""
+        mock_callback = Mock()
+        manager = OutputFileManager(mock_callback)
 
-            except Exception as e:
-                # Should not crash, but might reject invalid inputs
-                assert "invalid" in str(e).lower() or "error" in str(e).lower()
+        manager.register_output_file(
+            file_type=file_type,
+            file_path=f"/tmp/{service_name}_{file_type}.out",
+            service_name=service_name,
+        )
+
+        mock_callback.assert_called_once_with(
+            file_type,
+            f"/tmp/{service_name}_{file_type}.out",
+            service_name,
+            description=None,
+            is_primary=True,
+        )
 
     @given(
         config_combinations=st.lists(
@@ -704,7 +638,7 @@ class TestPropertyBasedRobustnessScenarios:
     )
     @settings(suppress_health_check=[HealthCheck.function_scoped_fixture])
     def test_configuration_robustness_combinations(self, config_combinations):
-        """Test various configuration class combinations with arbitrary plugin_config."""
+        """Test configuration class combinations with arbitrary plugin_config."""
         for config_class, plugin_config_dict in config_combinations:
             try:
                 # Create configuration instance
@@ -724,57 +658,7 @@ class TestPropertyBasedRobustnessScenarios:
                 # This is acceptable as long as it doesn't crash
                 assert isinstance(e, (ValueError, TypeError, AttributeError))
 
-    @given(
-        command_patterns=st.lists(
-            st.text(
-                alphabet=string.ascii_letters + string.digits + " -_./=:\"'",
-                min_size=1,
-                max_size=100,
-            ),
-            min_size=1,
-            max_size=10,
-        )
-    )
-    @settings(suppress_health_check=[HealthCheck.function_scoped_fixture])
-    def test_wrapper_command_generator_command_safety(self, command_patterns):
-        """Test that WrapperCommandGenerator produces safe shell commands."""
-        generator = WrapperCommandGenerator()
 
-        for wrapper_command in command_patterns:
-            # Clean command to avoid shell injection
-            wrapper_command = re.sub(r"[;&|`$(){}]", "", wrapper_command)
-            assume(wrapper_command.strip())  # Non-empty after cleaning
-
-            try:
-                wrapper = generator.generate_environment_wrapper(
-                    environment_name="test_env",
-                    wrapper_command=wrapper_command,
-                    service_name="test_service",
-                )
-
-                # Verify no dangerous shell constructs
-                dangerous_patterns = [";", "&&", "||", "`", "$(", "${"]
-                original_dangerous_count = sum(
-                    wrapper_command.count(pattern) for pattern in dangerous_patterns
-                )
-                wrapper_dangerous_count = sum(
-                    wrapper.count(pattern) for pattern in dangerous_patterns
-                )
-
-                # Wrapper shouldn't introduce new dangerous patterns
-                # (but might preserve ones from the original command)
-                assert wrapper_dangerous_count >= original_dangerous_count
-
-                # Should always be valid shell syntax structure
-                assert wrapper.count('echo "') >= 2  # Start and end logging
-                assert "/app/logs/" in wrapper
-
-            except Exception as e:
-                # Generator might reject unsafe commands
-                assert "unsafe" in str(e).lower() or "invalid" in str(e).lower()
-
-
-@pytest.mark.property_based
 class TestPropertyBasedPerformanceCharacteristics:
     """Property-based tests for performance characteristics."""
 
@@ -785,7 +669,7 @@ class TestPropertyBasedPerformanceCharacteristics:
     @settings(
         suppress_health_check=[HealthCheck.function_scoped_fixture],
         max_examples=10,  # Limit examples for performance tests
-        deadline=5000,  # 5 second deadline
+        deadline=None,  # The test bounds its own time
     )
     def test_scaling_characteristics(self, num_services, num_environments):
         """Test that execution environments scale reasonably with input size."""
@@ -814,7 +698,10 @@ class TestPropertyBasedPerformanceCharacteristics:
         config_classes = [StraceConfig, GperfCpuConfig, IterationsConfig]
 
         total_operations = 0
-        start_time = time.time()
+        # Processor time, which other work on the machine does not lengthen, shows
+        # slow code. The wall clock, with a wide limit, shows a set-up that waits.
+        start_time = time.process_time()
+        wall_start = time.monotonic()
 
         for i in range(min(num_environments, len(environment_classes))):
             env_class = environment_classes[i]
@@ -836,7 +723,7 @@ class TestPropertyBasedPerformanceCharacteristics:
                 # Mock operations
                 operations_count = 0
 
-                def count_register(*args):
+                def count_register(*args, **kwargs):
                     nonlocal operations_count
                     operations_count += 1
 
@@ -852,12 +739,14 @@ class TestPropertyBasedPerformanceCharacteristics:
                 env._setup_plugin_specific_environment(services, "20250101_120000")
                 total_operations += operations_count
 
-        end_time = time.time()
+        end_time = time.process_time()
         execution_time = end_time - start_time
+        wall_time = time.monotonic() - wall_start
 
         # Verify reasonable performance characteristics
         # Should complete within reasonable time regardless of scale
         assert execution_time < 10.0  # Should complete within 10 seconds
+        assert wall_time < 60.0
 
         # Operations should scale reasonably with input size.
         # Each environment may register multiple output files per service

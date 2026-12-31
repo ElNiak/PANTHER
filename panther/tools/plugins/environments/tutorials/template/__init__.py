@@ -1,4 +1,4 @@
-"""PANTHER environment plugins.
+"""A PANTHER environment plugin.
 
-This package contains environment plugins for different testing environments.
+This package comes from PANTHER's environment plugin template.
 """

@@ -9,7 +9,8 @@ Architecture at a Glance
 Validator System
 ----------------
 ``config.core.components.field_coercion``
-    **Standalone coercion function** for imperative use: ``validate_integer_field()``.
+    **Standalone coercion functions** for imperative use:
+    ``validate_integer_field()`` and ``refuse_boolean()``.
 
 ``config.core.validators.pydantic_factories``
     **Pydantic validator factory functions** returning closures for
@@ -19,13 +20,12 @@ Validator System
 
 Mixin-Based ConfigurationManager
 ---------------------------------
-``ConfigurationManager`` (in ``manager.py``) is composed from four mixins
+``ConfigurationManager`` (in ``manager.py``) is composed from two mixins
 plus ``ErrorHandlerMixin``, each owning a single concern.  See
 ``config.core.mixins.__init__`` for the canonical composition order and
 MRO constraints.
 
-Key mixins: ``ConfigLoadingMixin``, ``EnvironmentHandlingMixin``,
-``ValidationOperationsMixin``, ``CachingMixin``.
+Key mixins: ``ConfigLoadingMixin``, ``ValidationOperationsMixin``.
 
 Key Entry Points
 ----------------

@@ -1,14 +1,15 @@
-from typing import Any, List, Optional
+"""Mixin shared by the execution environment plugins."""
+
+from typing import Any, List
 
 from panther.plugins.environments.environment_plugin_mixin import EnvironmentPluginMixin
 
 
 class ExecutionEnvironmentMixin(EnvironmentPluginMixin):
-    """
-    Specialized mixin for execution environment plugins.
-    """
+    """Specialized mixin for execution environment plugins."""
 
     def __init__(self, *args, **kwargs):
+        """Initialize the mixin with no services and no configuration yet."""
         super().__init__(*args, **kwargs)
         self.services_managers = []
         self.test_config = None
@@ -24,8 +25,7 @@ class ExecutionEnvironmentMixin(EnvironmentPluginMixin):
         timestamp: str,
         plugin_manager: Any,
     ) -> None:
-        """
-        Set up execution environment with service managers and configurations.
+        """Set up execution environment with service managers and configurations.
 
         Args:
             services_managers: List of service managers
@@ -49,30 +49,3 @@ class ExecutionEnvironmentMixin(EnvironmentPluginMixin):
         self.log_operation_start(
             "execution environment setup", service_count=len(services_managers)
         )
-
-    def get_service_managers(self) -> List[Any]:
-        """Get the list of service managers."""
-        return self.services_managers
-
-    def get_service_manager_by_name(self, name: str) -> Optional[Any]:
-        """
-        Get a service manager by name.
-
-        Args:
-            name: Service manager name
-
-        Returns:
-            Service manager instance or None
-        """
-        for service_manager in self.services_managers:
-            if (
-                hasattr(service_manager, "service_name")
-                and service_manager.service_name == name
-            ):
-                return service_manager
-            elif (
-                hasattr(service_manager, "implementation_name")
-                and service_manager.implementation_name == name
-            ):
-                return service_manager
-        return None

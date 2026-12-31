@@ -3,11 +3,7 @@
 version: "rfc9000"
 commit: ""
 server:
-  initial_version: "0x00000000"
   protocol:
-    alpn:
-      param: ""
-      value: "" # ALPN is omitted as it is handled dynamically
     additional_parameters: "-x 1000 -o -t 3600"
   binary:
     dir: "/opt/quant/"
@@ -17,66 +13,66 @@ server:
       param: "-i"
       value: "eth0"
     port: 4443
-    destination:
-      param: ""
-      value: "10.0.0.1"
+  # local_file: a certificate and its key of your own on this computer, both or
+  # neither, under Docker Compose only. PANTHER mounts them at the two files in
+  # the place of the pair it makes, for this server alone. A relative path is
+  # read from the folder panther runs in.
   certificates:
     cert:
       param: "-c"
       file: "/opt/certs/cert.pem"
-      local_file: "config/certs/cert.pem"
+      local_file: ""
     key:
       param: "-k"
       file: "/opt/certs/key.pem"
-      local_file: "config/certs/key.pem"
-    root_cert:
-      param: ""
-      file: ""
-  ticket_file:
-    param: ""
-    file: ""
+      local_file: ""
   logging:
     log_path: "/app/logs/artifacts/server.log"
     err_path: "/app/logs/artifacts/server.err.log"
+    # quant's -q takes the directory the server writes its qlogs into.
     qlog:
       param: "-q"
-      path: "/app/logs/artifacts/server.qlog"
+      dir: "/app/logs/artifacts"
 
 client:
-  initial_version: "0x00000000"
+  # The client's -e option: QUIC version 1 (RFC 9000). Without -e, quant's
+  # client offers its draft version.
+  initial_version: "0x00000001"
   protocol:
+    # "h3" passes -3: quant then offers h3 and also sends an HTTP/3 request,
+    # and quant's own server refuses such a client. "hq-interop", or no value,
+    # is what quant offers without it. quant can offer no other name; with a
+    # draft's initial_version it offers that draft's form of the two.
     alpn:
-      param: ""
-      value: "" # ALPN is omitted as it is handled dynamically
+      value: ""
     additional_parameters: "-r 10 -t 3600"
   binary:
     dir: "/opt/quant/"
     name: "bin/client"
   network:
+    # quant binds the loopback interface unless -i names another.
     interface:
-      param: ""
-      value: ""
+      param: "-i"
+      value: "eth0"
     port: 4443
+    # The address or host name the client connects to in the place of the
+    # service protocol.target names, which still sets the order of the start.
     destination:
-      param: ""
-      value: "11.0.0.1"
+      value: ""
+  # quant's client takes no certificate or key (its -c is a CA store).
   certificates:
-    cert:
-      param: ""
-      file: ""
-    key:
-      param: "-k"
-      file: "/opt/certs/cert.pem"
-      local_file: "config/certs/cert.pem"
+    # What the client checks the server's certificate with: the absolute path of
+    # a file in the container, or "false" for no check, since the certificate
+    # PANTHER makes is in no list. Without a value quant uses the system's list.
     root_cert:
-      param: ""
-      file: ""
+      param: "-c"
+      file: "false"
+  # The session an earlier run of the client saved: the absolute path of a file
+  # in the container, saved by the same build of quant, which deletes any other.
+  # The client saves its new session there too.
   ticket_file:
-    param: ""
+    param: "-s"
     file: ""
   logging:
     log_path: "" # Logging parameters are not provided in the .ini file
     err_path: "" # Error logging is not explicitly handled
-    qlog:
-      param: ""
-      path: ""

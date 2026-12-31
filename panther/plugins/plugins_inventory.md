@@ -18,7 +18,7 @@
 | gperf_cpu | 1.0.0 | `environments/execution_environment/gperf_cpu` | Google Performance Tools CPU profiling environment | cpu_profiling, performance_analysis | yes | ok |
 | gperf_heap | 1.0.0 | `environments/execution_environment/gperf_heap` | Memory heap profiling execution environment using Google ... | heap_profiling, memory_analysis, leak_detection | yes | ok |
 | helgrind | 1.0.0 | `environments/execution_environment/helgrind` | Valgrind Helgrind thread error detection environment | thread_error_detection, race_condition_analysis, deadlock_detection | yes | ok |
-| iterations | 1.0.0 | `environments/execution_environment/iterations` | Execution environment for running multiple test iterations | iterative_testing, statistical_analysis, performance_variance | yes | ok |
+| iterations | 1.0.0 | `environments/execution_environment/iterations` | Repeats a service's command inside its container | iterative_testing, statistical_analysis, performance_variance | yes | ok |
 | memcheck | 1.0.0 | `environments/execution_environment/memcheck` | Valgrind Memcheck memory error detection environment | memory_error_detection, leak_detection, invalid_access_detection | yes | ok |
 | strace | 1.0.0 | `environments/execution_environment/strace` | System call tracing execution environment | syscall_tracing, performance_analysis, debugging | yes | ok |
 
@@ -28,7 +28,7 @@
 
 | Plugin | Version | Path | Description | Capabilities | Documentation | Status |
 |--------|---------|------|-------------|--------------|---------------|--------|
-| minip | flaky | `protocols/client_server/minip` | MiniP Protocol Manager (versions: flaky, fail, functional, ...) |  | yes | ok |
+| minip | functional | `protocols/client_server/minip` | MiniP Protocol Manager (versions: flaky, fail, functional, ...) |  | yes | ok |
 | quic | rfc9000 | `protocols/client_server/quic` | QUIC transport protocol - A UDP-based multiplexed and sec... | 0-rtt, connection-migration, multipath, stream-multiplexing, ... | yes | ok |
 
 ## Services
@@ -41,7 +41,7 @@
 | lsquic | 2.0.0 | `services/iut/quic/lsquic` | LSQUIC - LiteSpeed's QUIC and HTTP/3 implementation (Refa... | rfc9000, 0rtt, migration, push | yes | ok |
 | mvfst | 2.0.0 | `services/iut/quic/mvfst` | MVFST - Meta's implementation of QUIC transport protocol ... | rfc9000, 0rtt, migration, congestion_control | yes | ok |
 | picoquic | 1.0.0 | `services/iut/quic/picoquic` | PicoQUIC - Minimalist implementation of the QUIC protocol | tls13, 0rtt, connection_migration, multipath, ... | yes | ok |
-| picoquic_shadow | 2.0.0 | `services/iut/quic/picoquic_shadow` | PicoQUIC for Shadow Network Simulator  | rfc9000, 0rtt, migration, shadow | yes | ok |
+| picoquic_shadow | 2.0.0 | `services/iut/quic/picoquic_shadow` | PicoQUIC for Shadow Network Simulator | rfc9000, 0rtt, migration, shadow | yes | ok |
 | ping_pong | 1.0.0 | `services/iut/minip/ping_pong` | Ping-Pong implementation for MiniP protocol testing | ping_pong, basic_networking | yes | ok |
 | quant | 2.0.0 | `services/iut/quic/quant` | Quant - Minimal QUIC implementation  | rfc9000, 0rtt, migration | yes | ok |
 | quic_go | 2.0.0 | `services/iut/quic/quic_go` | quic-go - Go implementation of QUIC  | rfc9000, 0rtt, migration | yes | ok |

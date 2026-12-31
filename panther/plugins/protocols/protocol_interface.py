@@ -1,14 +1,17 @@
+"""The base class of PANTHER's protocol managers."""
+
 from pathlib import Path
 
 import yaml
 
+from panther.core.events.base.event_base import BaseEvent
 from panther.plugins.plugin_interface import IPlugin
 
 
 class IProtocolManager(IPlugin):
     """Manage protocol configurations for network testing services.
 
-    This abstract base class provides a standard interface for protocol-specific
+    This base class provides a standard interface for protocol-specific
     configuration management within the PANTHER testing framework. Protocol managers
     handle loading, validation, and access to protocol-specific parameters.
 
@@ -19,7 +22,7 @@ class IProtocolManager(IPlugin):
     Examples:
         Protocol managers handle configuration loading and validation:
 
-        >>> # This is an abstract class, use concrete implementations
+        >>> # This is a base class, use concrete implementations
         >>> # like QUICProtocol or MiniPProtocol in practice
     """
 
@@ -30,7 +33,8 @@ class IProtocolManager(IPlugin):
         """Initialize protocol manager with service type configuration.
 
         Args:
-            service_type: Type of service protocol to manage (e.g., 'quic', 'http').
+            service_type: Type of service protocol to manage (e.g., 'quic',
+                'minip', 'bgp').
 
         Raises:
             FileNotFoundError: If the protocol configuration file doesn't exist.
@@ -41,6 +45,17 @@ class IProtocolManager(IPlugin):
         self.service_config_to_test_path = f"panther/plugins/protocols/{service_type}/"
         self.service_config_to_test = self.load_config()
         self.validate_config()
+
+    def handle_event(self, event: BaseEvent) -> None:
+        """Pass an event on to the next base class; ``IPlugin`` ignores it.
+
+        A protocol that reacts to events overrides this method. PANTHER itself
+        sends a protocol plugin no event yet.
+
+        Args:
+            event: The event to pass on
+        """
+        return super().handle_event(event)  # type: ignore[safe-super]
 
     def validate_config(self):
         """Validate the loaded protocol configuration.

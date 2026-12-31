@@ -1,4 +1,4 @@
-"""Tests for Bug #8: StatusCollector improvements.
+"""Tests for StatusCollector.
 
 Tests cover:
 - _determine_test_status keyword detection (timeout, interrupted, passed, failed)
@@ -6,13 +6,14 @@ Tests cover:
 - Fast-fail detection from log content
 - Resource usage extraction from metrics JSON files
 - ExperimentSummary success_rate calculation
+- The test name in the service health read from analysis artifacts
+- The error category read from an error_category key
+- _extract_error_message's clean error text
 """
 
 import json
 
 import pytest
-
-pytestmark = [pytest.mark.unit]
 
 from panther.core.reporting.status_collector import (
     ExperimentStatus,
@@ -20,9 +21,9 @@ from panther.core.reporting.status_collector import (
     FastFailInfo,
     ResourceUsage,
     StatusCollector,
-    TestResult,
-    TestStatus,
 )
+from panther.core.reporting.status_collector import TestResult as CollectedResult
+from panther.core.reporting.status_collector import TestStatus as CollectedStatus
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -57,7 +58,7 @@ class TestDetermineTestStatus:
         status = collector._determine_test_status(
             (test_dir / "test.log").read_text(), test_dir
         )
-        assert status == TestStatus.TIMEOUT
+        assert status == CollectedStatus.TIMEOUT
 
     def test_timeout_exceeded(self, tmp_path):
         test_dir = tmp_path / "test1"
@@ -66,7 +67,7 @@ class TestDetermineTestStatus:
         status = collector._determine_test_status(
             (test_dir / "test.log").read_text(), test_dir
         )
-        assert status == TestStatus.TIMEOUT
+        assert status == CollectedStatus.TIMEOUT
 
     @pytest.mark.parametrize(
         "keyword",
@@ -84,7 +85,7 @@ class TestDetermineTestStatus:
         status = collector._determine_test_status(
             (test_dir / "test.log").read_text(), test_dir
         )
-        assert status == TestStatus.INTERRUPTED
+        assert status == CollectedStatus.INTERRUPTED
 
     def test_unknown_when_no_indicators(self, tmp_path):
         test_dir = tmp_path / "test1"
@@ -95,7 +96,7 @@ class TestDetermineTestStatus:
         status = collector._determine_test_status(
             (test_dir / "test.log").read_text(), test_dir
         )
-        assert status == TestStatus.UNKNOWN
+        assert status == CollectedStatus.UNKNOWN
 
     @pytest.mark.parametrize(
         "keyword",
@@ -112,7 +113,7 @@ class TestDetermineTestStatus:
         status = collector._determine_test_status(
             (test_dir / "test.log").read_text(), test_dir
         )
-        assert status == TestStatus.PASSED
+        assert status == CollectedStatus.PASSED
 
     def test_failure_from_error_indicator(self, tmp_path):
         test_dir = tmp_path / "test1"
@@ -121,7 +122,7 @@ class TestDetermineTestStatus:
         status = collector._determine_test_status(
             (test_dir / "test.log").read_text(), test_dir
         )
-        assert status == TestStatus.FAILED
+        assert status == CollectedStatus.FAILED
 
     def test_docker_build_failed_indicator(self, tmp_path):
         test_dir = tmp_path / "test1"
@@ -130,7 +131,7 @@ class TestDetermineTestStatus:
         status = collector._determine_test_status(
             (test_dir / "test.log").read_text(), test_dir
         )
-        assert status == TestStatus.FAILED
+        assert status == CollectedStatus.FAILED
 
     def test_analysis_results_passed_overrides_keywords(self, tmp_path):
         """analysis_results.json is the authoritative source."""
@@ -145,7 +146,7 @@ class TestDetermineTestStatus:
         status = collector._determine_test_status(
             (test_dir / "test.log").read_text(), test_dir
         )
-        assert status == TestStatus.PASSED
+        assert status == CollectedStatus.PASSED
 
 
 # ---------------------------------------------------------------------------
@@ -157,11 +158,11 @@ class TestDetermineExperimentStatus:
     """Verify _determine_experiment_status aggregation logic."""
 
     def _make_test_result(self, status):
-        return TestResult(name="t", status=status, duration=1.0)
+        return CollectedResult(name="t", status=status, duration=1.0)
 
     def test_completed_when_all_passed(self, tmp_path):
         collector = _make_collector(tmp_path)
-        results = [self._make_test_result(TestStatus.PASSED) for _ in range(3)]
+        results = [self._make_test_result(CollectedStatus.PASSED) for _ in range(3)]
         ff = FastFailInfo(enabled=False)
         assert (
             collector._determine_experiment_status(results, ff)
@@ -171,8 +172,8 @@ class TestDetermineExperimentStatus:
     def test_failed_when_any_failed(self, tmp_path):
         collector = _make_collector(tmp_path)
         results = [
-            self._make_test_result(TestStatus.PASSED),
-            self._make_test_result(TestStatus.FAILED),
+            self._make_test_result(CollectedStatus.PASSED),
+            self._make_test_result(CollectedStatus.FAILED),
         ]
         ff = FastFailInfo(enabled=False)
         assert (
@@ -183,8 +184,8 @@ class TestDetermineExperimentStatus:
     def test_timeout_when_timeout_tests_exist(self, tmp_path):
         collector = _make_collector(tmp_path)
         results = [
-            self._make_test_result(TestStatus.PASSED),
-            self._make_test_result(TestStatus.TIMEOUT),
+            self._make_test_result(CollectedStatus.PASSED),
+            self._make_test_result(CollectedStatus.TIMEOUT),
         ]
         ff = FastFailInfo(enabled=False)
         assert (
@@ -195,8 +196,8 @@ class TestDetermineExperimentStatus:
     def test_interrupted_when_interrupted_tests(self, tmp_path):
         collector = _make_collector(tmp_path)
         results = [
-            self._make_test_result(TestStatus.PASSED),
-            self._make_test_result(TestStatus.INTERRUPTED),
+            self._make_test_result(CollectedStatus.PASSED),
+            self._make_test_result(CollectedStatus.INTERRUPTED),
         ]
         ff = FastFailInfo(enabled=False)
         assert (
@@ -213,7 +214,7 @@ class TestDetermineExperimentStatus:
 
     def test_fast_fail_overrides_experiment_status(self, tmp_path):
         collector = _make_collector(tmp_path)
-        results = [self._make_test_result(TestStatus.PASSED)]
+        results = [self._make_test_result(CollectedStatus.PASSED)]
         ff = FastFailInfo(enabled=True, triggered=True, reason="Critical error")
         assert (
             collector._determine_experiment_status(results, ff)
@@ -321,12 +322,24 @@ class TestResourceUsageExtraction:
         resources = collector._extract_resource_usage()
         assert resources.peak_memory_mb is None
 
-    def test_counts_docker_compose_files(self, tmp_path):
+    def test_counts_distinct_docker_build_logs(self, tmp_path):
+        """Each image build log counts once, by name, wherever it lies."""
+        for build_dir, name in [
+            (tmp_path / "first" / "docker_builds", "picoquic_latest.log"),
+            (tmp_path / "docker_builds", "ivy_latest_buildx.log"),
+            (tmp_path / "second" / "docker_builds", "picoquic_latest.log"),
+        ]:
+            build_dir.mkdir(parents=True, exist_ok=True)
+            (build_dir / name).write_text("built\n")
+        resources = _make_collector(tmp_path).collect_experiment_summary().resources
+        assert resources.docker_images_created == 2
+
+    def test_compose_files_alone_count_no_image(self, tmp_path):
+        """Compose files are not image builds."""
         for i in range(3):
             (tmp_path / f"docker-compose-{i}.yml").write_text("version: '3'")
-        collector = _make_collector(tmp_path)
-        resources = collector._extract_resource_usage()
-        assert resources.docker_images_created == 3
+        resources = _make_collector(tmp_path).collect_experiment_summary().resources
+        assert resources.docker_images_created is None
 
 
 # ---------------------------------------------------------------------------
@@ -352,10 +365,10 @@ class TestExperimentSummary:
 
     def test_success_rate_calculation(self):
         tests = [
-            TestResult(name="t1", status=TestStatus.PASSED, duration=1.0),
-            TestResult(name="t2", status=TestStatus.PASSED, duration=1.0),
-            TestResult(name="t3", status=TestStatus.FAILED, duration=1.0),
-            TestResult(name="t4", status=TestStatus.TIMEOUT, duration=1.0),
+            CollectedResult(name="t1", status=CollectedStatus.PASSED, duration=1.0),
+            CollectedResult(name="t2", status=CollectedStatus.PASSED, duration=1.0),
+            CollectedResult(name="t3", status=CollectedStatus.FAILED, duration=1.0),
+            CollectedResult(name="t4", status=CollectedStatus.TIMEOUT, duration=1.0),
         ]
         summary = self._make_summary(tests)
         assert summary.success_rate == 50.0
@@ -431,8 +444,12 @@ class TestErrorCategoryMatching:
             ff_info.error_category is None
         ), f"Expected no error_category but got {ff_info.error_category}"
 
-    def test_error_category_matched_in_fast_fail_context(self, tmp_path):
-        """DOCKER_BUILD category should match when in fast-fail context."""
+    def test_error_category_read_from_an_error_category_key(self, tmp_path):
+        """DOCKER_BUILD is read from an error_category key.
+
+        The key is read anywhere in experiment.log, whether or not fast-fail
+        is enabled or triggered.
+        """
         (tmp_path / "experiment.log").write_text(
             "2024-01-01 00:00:00 fast_fail(enabled=True)\n"
             "2024-01-01 00:01:00 Critical error, terminating experiment\n"
@@ -441,74 +458,19 @@ class TestErrorCategoryMatching:
         collector = _make_collector(tmp_path)
         ff_info = collector._extract_fast_fail_info()
         assert ff_info.error_category == "DOCKER_BUILD"
+
+    def test_error_category_is_a_whole_word(self, tmp_path):
+        """A longer word that begins with a category name names no category."""
+        (tmp_path / "experiment.log").write_text(
+            "error_category=DOCKER_BUILDKIT_FAILURE\n"
+        )
+        summary = _make_collector(tmp_path).collect_experiment_summary()
+        assert summary.fast_fail.error_category is None
 
 
 # ---------------------------------------------------------------------------
 # TestExtractErrorMessage
 # ---------------------------------------------------------------------------
-
-
-class TestServiceHealthTestName:
-    """Verify _extract_service_health includes test_name for disambiguation."""
-
-    def test_service_health_includes_test_name(self, tmp_path):
-        """Service health entries should include which test they belong to."""
-        for test_name in ["0_TestA", "1_TestB"]:
-            analysis_dir = tmp_path / test_name / "analysis"
-            analysis_dir.mkdir(parents=True)
-            (analysis_dir / "service_health.json").write_text(
-                json.dumps(
-                    [
-                        {
-                            "service_name": "ivy_client",
-                            "service_type": "tester",
-                            "status": "healthy",
-                            "compilation_succeeded": True,
-                            "phases_completed": {
-                                "compile": True,
-                                "runtime": True,
-                            },
-                        },
-                    ]
-                )
-            )
-
-        collector = _make_collector(tmp_path)
-        summaries = collector._extract_service_health()
-
-        assert len(summaries) == 2
-        for s in summaries:
-            assert (
-                s.test_name is not None
-            ), "Service health entries must include test_name"
-        test_names = {s.test_name for s in summaries}
-        assert test_names == {"0_TestA", "1_TestB"}
-
-
-class TestErrorCategoryMatching:
-    """Verify _extract_fast_fail_info error category detection."""
-
-    def test_error_category_not_matched_from_env_vars(self, tmp_path):
-        """DOCKER_BUILD category should not match DOCKER_BUILDKIT env var."""
-        (tmp_path / "experiment.log").write_text(
-            "DOCKER_BUILDKIT=1 docker compose up\n" "Environment: DOCKER_BUILDKIT=1\n"
-        )
-        collector = _make_collector(tmp_path)
-        ff_info = collector._extract_fast_fail_info()
-        assert (
-            ff_info.error_category is None
-        ), f"Expected no error_category but got {ff_info.error_category}"
-
-    def test_error_category_matched_in_fast_fail_context(self, tmp_path):
-        """DOCKER_BUILD category should match when in fast-fail context."""
-        (tmp_path / "experiment.log").write_text(
-            "2024-01-01 00:00:00 fast_fail(enabled=True)\n"
-            "2024-01-01 00:01:00 Critical error, terminating experiment\n"
-            "error_category=DOCKER_BUILD\n"
-        )
-        collector = _make_collector(tmp_path)
-        ff_info = collector._extract_fast_fail_info()
-        assert ff_info.error_category == "DOCKER_BUILD"
 
 
 class TestExtractErrorMessage:

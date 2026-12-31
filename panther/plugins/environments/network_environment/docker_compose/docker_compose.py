@@ -4,20 +4,35 @@ This module provides a Docker Compose-based network environment implementation
 that uses the base class and mixins to eliminate code duplication.
 """
 
+import logging
 import os
 import re
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
+
+import yaml
 
 from panther.config.core.models.environment import EnvironmentConfig
-from panther.core.command_processor import CommandProcessor
+from panther.config.core.models.network_resolution import NetworkResolutionContext
+from panther.config.core.utils.sensitive_keys import (
+    assigned_values,
+    environment_dump_command,
+    secret_bearing_names,
+)
+from panther.core.command_processor import (
+    CommandProcessor,
+    masked_command_text,
+    masked_commands,
+    shown_command,
+)
 from panther.core.events.base.event_base import BaseEvent
 from panther.core.exceptions.fast_fail import (
     PortConflictException,
     ResourceExhaustionException,
 )
 from panther.core.observer.base.observer_interface import IObserver
+from panther.core.observer.impl.command_audit_observer import CommandAuditObserver
 from panther.core.observer.management.event_manager import EventManager
 from panther.core.outputs.output_environment_mixins import StandardOutputCollectorMixin
 from panther.core.template.template_renderer import TemplateRenderer
@@ -26,40 +41,378 @@ from panther.plugins.core.structures.plugin_type import PluginType
 from panther.plugins.environments.network_environment.base_network_environment import (
     BaseNetworkEnvironment,
 )
+from panther.plugins.environments.network_environment.docker_compose.background_service_monitor import (
+    BackgroundServiceMonitor,
+)
 from panther.plugins.environments.network_environment.docker_compose.config_schema import (
     AuxiliaryNetworkConfig,
 )
 from panther.plugins.environments.network_environment.docker_compose.docker_compose_command_adapter import (
     DockerComposeCommandAdapter,
 )
+from panther.plugins.environments.network_environment.docker_compose.docker_compose_lifecycle_manager import (
+    DockerComposeLifecycleManager,
+)
+from panther.plugins.environments.network_environment.docker_compose.docker_compose_output_manager import (
+    DockerComposeOutputManager,
+    writes_reports_after_its_command,
+)
+from panther.plugins.environments.network_environment.docker_compose.docker_compose_port_manager import (
+    PANTHER_PROJECT_LABEL,
+    DockerComposePortManager,
+)
+from panther.plugins.environments.network_environment.docker_compose.docker_network_resolver import (
+    DockerComposeNetworkResolver,
+)
+from panther.plugins.environments.network_environment.docker_compose.run_timeout import (  # noqa: E501
+    read_run_timeout,
+)
 from panther.plugins.environments.network_environment.mixins import (
-    ConfigurationProcessorMixin,
     ErrorHandlerMixin,
     StatusMonitorMixin,
     SubprocessExecutorMixin,
 )
 from panther.plugins.services.services_interface import IServiceManager
 
-if TYPE_CHECKING:
-    from panther.plugins.plugin_manager import PluginManager
+# The environment keys docker-compose.yml.jinja writes for every service, with
+# its own values, before the service's environments; the template skips a
+# service's value for each of them, so each key is written once, and
+# entrypoint.sh.jinja exports no service value for them, so the process keeps
+# PANTHER's values (the entrypoint then moves SSLKEYLOGFILE under
+# /app/logs/artifacts/).
+COMPOSE_FILE_ENVIRONMENT_KEYS = (
+    "SSLKEYLOGFILE",
+    "ZRTT_SSLKEYLOG_FILE",
+    "UID",
+    "GID",
+    "AUX_NETWORK_SUBNET",
+)
 
-# Import after TYPE_CHECKING to avoid circular imports
-from panther.config.core.models.network_resolution import NetworkResolutionContext
-from panther.plugins.environments.network_environment.docker_compose.background_service_monitor import (
-    BackgroundServiceMonitor,
+# The run's end events: a run that reaches its tests ends with one of them (a
+# dry run sends neither, and a run stopped before its tests may send neither).
+# Either one stops the environment's background monitor and unsubscribes the
+# environment.
+# experiment.finished_early is not subscribed to: once environments exist, a
+# run that sends it also sends experiment.failed.
+RUN_END_EVENT_TYPES = ("experiment.completed", "experiment.failed")
+
+# A name the entrypoint's shell can export.
+_SHELL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+# How many parentheses or braces deep a $(...) may nest others and still be read
+# as closed.
+_NESTED_PARENTHESES = 4
+
+
+def _closed_substitution_pattern() -> str:
+    """Return the pattern of a ``$(...)`` that is closed.
+
+    A parenthesis inside quotes or after a backslash closes nothing. Inside
+    double quotes a ``$(...)`` and a ``${...}`` are each read whole, with their
+    own quoted strings. Each alternative starts with a character of its own, so
+    a text matches in one way only.
+
+    The pattern is no shell parser: a lone quote in a comment, an escaped quote
+    in ``$'...'``, and any parentheses nested more than four deep inside the
+    ``$(...)`` make it read as text, though a closed ``$(...)`` inside it is
+    still found. So does a double quote between single quotes in a ``${...}``
+    inside double quotes, and such a ``${...}`` counts as one level too. The
+    pattern also reads what stands in a comment: a parenthesis there closes the
+    ``$(...)`` for it but not for the shell, and a lone backquote there can keep
+    the shell from reading the whole script.
+
+    Returns:
+        The pattern, for a regular expression whose ``.`` matches a newline.
+    """
+    word = r"""[^()'"\\]|\\.|'[^']*'"""
+    dollar = r"\$(?![({])"
+    quoted = rf'"(?:[^"\\$]|\\.|{dollar})*"'
+    body = rf"{word}|{quoted}"
+    for _ in range(_NESTED_PARENTHESES):
+        nested = rf"\((?:{body})*\)"
+        braced = rf'\{{(?:[^}}"\\$]|\\.|{dollar}|{quoted})*\}}'
+        dollar = rf"\$(?:(?![({{])|{nested}|{braced})"
+        quoted = rf'"(?:[^"\\$]|\\.|{dollar})*"'
+        body = rf"{word}|{quoted}|{nested}"
+    return rf"\$\((?:{body})*\)"
+
+
+# What a shell reads inside double quotes: what stays for it to expand (a closed
+# $(...), or the $ of a $NAME or of a closed ${...} that expands a variable: a #
+# or ! at most, the name, then the brace's end or an operator), the $$ that
+# stands for one dollar, and each other character it would not take as written.
+_READ_IN_DOUBLE_QUOTES = re.compile(
+    rf"(?P<kept>{_closed_substitution_pattern()}"
+    rf"|\$(?={_SHELL_NAME.pattern}"
+    rf"|\{{[#!]?{_SHELL_NAME.pattern}(?:\}}|[-:=?+#%/^,@\[][^}}]*\}})))"
+    r"""|\$\$|[\\"`$]""",
+    re.DOTALL,
 )
-from panther.plugins.environments.network_environment.docker_compose.docker_compose_lifecycle_manager import (
-    DockerComposeLifecycleManager,
+
+
+def _export_text(value: Any) -> str:
+    """Return an environment value as text for a double-quoted shell string.
+
+    The shell then reads the value as written, line breaks and quotes
+    included, except for a dollar. ``$NAME``, a closed ``${...}`` that expands
+    a variable (``${NAME}``, ``${NAME:-default}``, ``${#NAME}``) and a closed
+    ``$(...)`` expand, and ``$$`` is one dollar. A dollar inside the ``$(...)``
+    is left for the command it runs, so ``$$`` is not one dollar there. Any
+    other ``$`` stays a dollar, such as the one of ``${my.key}``, which would
+    end the service's exports, or of an unclosed ``$(``, which would keep the
+    whole script from being read. A ``${...}`` that opens like an expansion and
+    is none, such as ``${#NAME%x}``, still ends the service's exports.
+
+    A quote, a backslash or a backquote inside a ``${...}`` is text too: the
+    default of ``${NAME:-"a b"}`` holds its quotes, as Docker Compose reads it,
+    and ``${NAME//"a"/b}`` looks for the quotes as well. A ``${NAME:-`` that only
+    a later brace closes, or a lone single quote in a ``${...}``, can keep the
+    whole script from being read.
+
+    Args:
+        value: The environment value; one that is not text is read as its text.
+
+    Returns:
+        The text, with a backslash before each character that needs one.
+    """
+    return _READ_IN_DOUBLE_QUOTES.sub(
+        lambda match: match["kept"] or "\\" + match[0][0], str(value)
+    )
+
+
+def _names_a_shell_cannot_export(
+    service: IServiceManager,
+    run_environment: Dict[str, Any],
+    logger: logging.Logger,
+    left_out_by: str,
+    of_its_own: str = "",
+) -> List[str]:
+    """Return a service's environment names no shell can export, warning of each.
+
+    A shell exports a name of ASCII letters, digits and underscores that does
+    not start with a digit. Written into a script, any other name fails its
+    export line or runs as a command. One WARNING per name says which script
+    leaves it out, and names the service and the name, never its value.
+
+    Args:
+        service: The service manager whose ``environments`` is read.
+        run_environment: The run command's own environment.
+        logger: The environment's logger.
+        left_out_by: What leaves the names out, as the WARNING says it.
+        of_its_own: The end of the WARNING for a name of the service's own
+            environment.
+
+    Returns:
+        Each such name of either environment, once.
+    """
+    environments = getattr(service, "environments", None) or {}
+    names = [
+        name
+        for name in dict.fromkeys([*environments, *run_environment])
+        if not _SHELL_NAME.fullmatch(str(name))
+    ]
+    for name in names:
+        logger.warning(
+            "%s %s sets %r in its environment, which is not a name a shell "
+            "can export: %s leaves it out%s",
+            ("Service" if name in environments else "The run command of service"),
+            service.service_name,
+            name,
+            left_out_by,
+            of_its_own if name in environments else "",
+        )
+    return names
+
+
+def _yaml_text(value: Any) -> str:
+    """Return an environment name or value as a YAML string on one line.
+
+    Args:
+        value: The name or value; one that is not text is read as its text.
+
+    Returns:
+        The double-quoted YAML string, which a YAML reader reads back as that text.
+    """
+    return yaml.dump(
+        str(value), default_style='"', allow_unicode=True, width=float("inf")
+    ).removesuffix("\n")
+
+
+def _final_command_text(commands: Any) -> str:
+    """Return one phase of a service's processed commands as text.
+
+    Args:
+        commands: The phase's processed commands: a list of command dicts (each
+            with its ``command``), or the run phase's dict.
+
+    Returns:
+        The commands of a list, one per line; the run phase's dict as its
+        text; an empty string for an empty phase.
+    """
+    if not commands:
+        return ""
+    if isinstance(commands, list):
+        return "\n".join(
+            command.get("command", "") if isinstance(command, dict) else str(command)
+            for command in commands
+        )
+    return str(commands)
+
+
+def _variables_as_written(
+    service: IServiceManager,
+    run_environment: Mapping[str, Any],
+    commands: Mapping[str, Any],
+) -> List[Tuple[str, Any]]:
+    """Return the variables of a service's script, for ``secret_bearing_names``.
+
+    Args:
+        service: The service.
+        run_environment: The environment of its run command.
+        commands: Its commands, by phase.
+
+    Returns:
+        The names and values, before a shell reads them: the service's own, those
+        of the run command, and those that the lists of commands set.
+    """
+    phase_text = "\n".join(
+        _final_command_text(phase)
+        for phase in commands.values()
+        if isinstance(phase, list)
+    )
+    return [
+        *(getattr(service, "environments", None) or {}).items(),
+        *run_environment.items(),
+        *assigned_values(phase_text),
+    ]
+
+
+# The name of a function a command defines, where a command may start
+_COMMAND_START = r"(?:^|[;&|(){]|(?<![\w.-])(?:then|do|else)(?=[ \t]))[ \t]*"
+_DEFINED_FUNCTION = re.compile(
+    rf"{_COMMAND_START}(?:function[ \t]+)?([\w.-]+)[ \t]*\([ \t]*\)"
+    rf"|{_COMMAND_START}function[ \t]+([\w.-]+)",
+    re.MULTILINE,
 )
-from panther.plugins.environments.network_environment.docker_compose.docker_compose_output_manager import (
-    DockerComposeOutputManager,
+
+# What turns the tracing off: set +x with other options or without, set +o
+# xtrace, set - and shopt -uo xtrace
+_STOPS_TRACING = re.compile(
+    r"(?<![\w.-])(?:set[ \t][^\n;&|]*\+(?:[A-Za-z]*x|[A-Za-z]*o[ \t]+xtrace)"
+    r"|set[ \t]+-(?=[\s;&|)}]|\Z)|shopt[ \t][^\n;&|]*xtrace)"
 )
-from panther.plugins.environments.network_environment.docker_compose.docker_compose_port_manager import (
-    DockerComposePortManager,
-)
-from panther.plugins.environments.network_environment.docker_compose.docker_network_resolver import (
-    DockerComposeNetworkResolver,
-)
+
+
+def _run_command_text(run_command: Dict[str, Any]) -> str:
+    """Return the run command as the one line the entrypoint runs."""
+    arguments = run_command.get("command_args")
+    if isinstance(arguments, (list, tuple)):
+        arguments = " ".join(str(argument) for argument in arguments)
+    binary = run_command.get("command_binary")
+    return f"{binary or ''} {arguments or ''}".replace("\n", " ").strip()
+
+
+def _names_one_of(functions: Set[str], command: str) -> bool:
+    """Tell whether a word of a command is the name of one of some functions."""
+    return not functions.isdisjoint(re.findall(r"[\w.-]+", command))
+
+
+def _functions_with(texts: Iterable[str], holds: Callable[[str], bool]) -> Set[str]:
+    """Return the functions whose definition holds something, or calls such a one.
+
+    Args:
+        texts: The commands, each of which may define functions.
+        holds: Tells whether a command's text holds it.
+
+    Returns:
+        The names of the functions, found through any number of calls.
+    """
+    defining = [
+        (text, bool(holds(text)), {a or b for a, b in _DEFINED_FUNCTION.findall(text)})
+        for text in texts
+    ]
+    functions: Set[str] = set()
+    found = True
+    while found:
+        found = False
+        for text, holds_it, names in defining:
+            if not names <= functions and (holds_it or _names_one_of(functions, text)):
+                functions |= names
+                found = True
+    return functions
+
+
+def _only_defines_a_function(text: str) -> bool:
+    """Tell whether a command is one ``name() { ... }`` with nothing after it."""
+    if not re.match(r"\s*(?:function[ \t]|[\w.-]+[ \t]*\([ \t]*\))", text):
+        return False
+    words = [word for word in re.split(r"[\s;&|()]+", text) if word]
+    depth = 0
+    for at, word in enumerate(words, 1):
+        depth += (word == "{") - (word == "}")
+        if word == "}" and depth == 0:
+            return at == len(words)
+    return False
+
+
+def _runs_in_the_scripts_shell(command: Any) -> bool:
+    """Tell whether the entrypoint runs a processed command in its own shell.
+
+    It does so with an assignment command, a command of several lines, as which a
+    function's definition counts, and a critical function call; each other one gets
+    a bash of its own.
+    """
+    metadata = command.get("metadata") if isinstance(command, dict) else None
+    metadata = metadata or {}
+    return bool(
+        metadata.get("is_environment_variable_assignment")
+        or metadata.get("is_multiline")
+        or (metadata.get("is_critical") and metadata.get("is_function_call"))
+    )
+
+
+def _hidden_commands(
+    processed_commands: Dict[str, Any], secret_bearing: Set[str]
+) -> Tuple[Dict[str, List[Dict[str, Any]]], Set[str]]:
+    """Tell which phase commands the entrypoint's log must not show as they are.
+
+    Args:
+        processed_commands: A service's processed commands, by phase.
+        secret_bearing: Its variables that take in a secret from another one or
+            hold an address with a user name or password.
+
+    Returns:
+        For each phase that is a list, one entry per command: ``shown``, the
+        text its log lines show in its place, empty when they show the command
+        itself; ``untraced``, whether bash must not trace it, which also holds
+        for a command that names a function whose definition hides something, or
+        a function that calls such a one; and ``stays_off``, whether it may turn
+        the script's own tracing off, by a ``set +x`` in its text or in a
+        function it names. One in a file that it sources is not seen. Then the
+        names of the functions that hide something, for the run command.
+    """
+    phases = {
+        phase: [(command, _final_command_text([command]), {}) for command in commands]
+        for phase, commands in processed_commands.items()
+        if isinstance(commands, list)
+    }
+    entries = [entry for commands in phases.values() for entry in commands]
+    texts = [text for _, text, _ in entries]
+    shown = {text: shown_command(text, secret_bearing) for text in texts}
+    functions = _functions_with(texts, shown.get)
+    silencing = _functions_with(texts, _STOPS_TRACING.search)
+    for command, text, hidden in entries:
+        hidden["shown"] = shown[text]
+        hidden["untraced"] = bool(shown[text]) or _names_one_of(functions, text)
+        hidden["stays_off"] = (
+            _runs_in_the_scripts_shell(command)
+            and not _only_defines_a_function(text)
+            and bool(_STOPS_TRACING.search(text) or _names_one_of(silencing, text))
+        )
+    return {
+        phase: [hidden for _, _, hidden in commands]
+        for phase, commands in phases.items()
+    }, functions
 
 
 class DockerComposeState(Enum):
@@ -85,7 +438,6 @@ class DockerComposeState(Enum):
 class DockerComposeEnvironment(
     BaseNetworkEnvironment,
     SubprocessExecutorMixin,
-    ConfigurationProcessorMixin,
     StatusMonitorMixin,
     ErrorHandlerMixin,
     StandardOutputCollectorMixin,
@@ -101,10 +453,9 @@ class DockerComposeEnvironment(
     container startup -> deployment & analysis -> monitoring -> teardown.
 
     Combines ``BaseNetworkEnvironment`` for service coordination,
-    ``SubprocessExecutorMixin`` for Docker CLI, ``ConfigurationProcessorMixin``
-    for config processing, ``StatusMonitorMixin`` for health checks,
-    ``ErrorHandlerMixin`` for recovery, ``StandardOutputCollectorMixin`` for
-    output collection, and ``IObserver`` for event-driven monitoring.
+    ``SubprocessExecutorMixin`` for Docker CLI, ``StatusMonitorMixin`` for health
+    checks, ``ErrorHandlerMixin`` for recovery, ``StandardOutputCollectorMixin``
+    for output collection, and ``IObserver`` for event-driven monitoring.
 
     Attributes:
         name: Environment instance identifier.
@@ -133,6 +484,10 @@ class DockerComposeEnvironment(
         super().__init__(
             env_config_to_test, output_dir, env_type, env_sub_type, event_manager
         )
+        # The two templates write each environment value through these filters
+        self.jinja_env.filters["export_text"] = _export_text
+        self.jinja_env.filters["yaml_text"] = _yaml_text
+
         # Initialize IObserver explicitly (in case not properly called by super())
         IObserver.__init__(self)
 
@@ -154,6 +509,8 @@ class DockerComposeEnvironment(
 
         self.env_sub_type = env_sub_type
         self.env_type = env_type
+        # True once initialize() takes the project name from network_name.
+        self.network_name_is_set = False
 
         # Initialize template renderer
         self.template_renderer = TemplateRenderer(
@@ -163,8 +520,9 @@ class DockerComposeEnvironment(
         # Initialize network resolver for placeholder resolution
         self.network_resolver = DockerComposeNetworkResolver()
 
-        # Initialize port manager for port conflict resolution
-        self.port_manager = DockerComposePortManager(self.logger)
+        # Initialize port manager for port conflict resolution. It logs under its
+        # own name, so the port_management feature level sets its console lines
+        self.port_manager = DockerComposePortManager()
 
         # Initialize output manager for file operations and output collection
         self.output_manager = DockerComposeOutputManager(
@@ -176,90 +534,123 @@ class DockerComposeEnvironment(
 
         self.output_registered = False
 
-        # Register as observer for deployment events to enable background monitoring
+        # Why a service's exit ended the wait as a completion (see
+        # end_wait_on_completion), or None while no exit has
+        self._completion_reason: Optional[str] = None
+
+        # Register as observer for deployment events to enable background
+        # monitoring, and for the run's end events to stop it. The registering
+        # manager is kept, since initialize() may replace self.event_manager,
+        # so the environment unsubscribes from the manager that holds it.
+        self._subscribed_event_manager: Optional[EventManager] = None
         if event_manager:
             event_manager.register_observer(
-                self, event_types=["environment.deployment_completed"]
+                self,
+                event_types=["environment.deployment_completed", *RUN_END_EVENT_TYPES],
             )
+            self._subscribed_event_manager = event_manager
             self.logger.debug(
-                "DockerComposeEnvironment registered as observer for deployment_completed events"
+                "DockerComposeEnvironment registered as observer for "
+                "deployment_completed and run end events"
             )
 
-    def prepare_environment(self) -> bool:
-        """Prepare Docker Compose environment with enhanced checks."""
+    def prepare_environment(self) -> None:
+        """Prepare Docker Compose environment with enhanced checks.
+
+        Raises:
+            PortConflictException: When a host port of a service is taken.
+            RuntimeError: When a service is given the certificate pair and openssl
+                cannot be run, fails, or does not end within 30 seconds.
+            Exception: What the shared preparation raises, such as an OSError for
+                a log folder that cannot be made.
+        """
         try:
             # Check disk space before any operations using output manager
             self.output_manager.check_disk_space()
 
-            # Check port availability before starting using port manager
-            self.port_manager.check_port_availability(self.services_managers)
-
-            # Use base implementation which handles common preparation
-            result = super().prepare()
-
-            if result:
-                # Create certificate directories and generate certificates if needed using output manager
-                self.output_manager.setup_certificates(self.services_managers)
-
-                # Mark plugin as successfully set up if preparation succeeded
-                self.plugin_setup = True
-                self.logger.debug(
-                    "Docker Compose environment preparation completed successfully"
-                )
-            else:
-                self.logger.error("Docker Compose environment preparation failed")
-                self.plugin_setup = False
-
-            return result
+            # Check port availability before starting using port manager; its
+            # stale-container cleanup reads the Compose project this test runs as
+            self.port_manager.check_port_availability(
+                self.services_managers, project_name=self.network_name
+            )
 
         except (PortConflictException, ResourceExhaustionException) as e:
             self.logger.error(f"Pre-deployment check failed: {e}")
             raise  # Re-raise for fast-fail handling
 
+        # Use base implementation which handles common preparation
+        super().prepare()
+
+        # Create certificate directories and generate certificates if needed using output manager
+        self.output_manager.setup_certificates(self.services_managers)
+
+        # The preparation raised nothing: the plugin is set up
+        self.plugin_setup = True
+        self.logger.debug(
+            "Docker Compose environment preparation completed successfully"
+        )
+
     def generate_environment_services(
         self, paths: Dict[str, str], timestamp: str
     ) -> None:
-        """Generate Docker Compose configuration file."""
+        """Generate Docker Compose configuration file.
+
+        Each rendered service carries the ``restart`` and ``depends_on`` keys
+        its service config sets. The compose file writes each of
+        ``COMPOSE_FILE_ENVIRONMENT_KEYS`` once, with its own value, the
+        entrypoint exports no service value for them, and one WARNING per
+        service names each of them its environments also set.
+        Each tester's TEST_IMPL is the implementation names of every
+        non-tester service, in configured order, each named once, as text,
+        and joined by commas; it replaces the tester's own value, and a
+        non-tester's TEST_IMPL is neither read nor set. (An execution
+        environment the test enables still sets its own variable in each
+        service it wraps.)
+        In a test with no non-tester manager each tester keeps the TEST_IMPL
+        its own environments give, if any, and one WARNING names the testers
+        and each service a tester targets that has no manager.
+        The compose file gives no service a user. When
+        ``_get_user_mapping_config`` returns one, one WARNING says that Docker
+        Compose tests do not use ``docker.user_mapping``.
+        After rendering docker-compose.yml it emits a config generated event
+        naming the rendered file and the services it holds.
+        """
         self.logger.info("Generating Docker Compose configuration")
-        env_vars = []
+        # TEST_IMPL tells each tester which implementations it tests: the names
+        # of every non-tester service, in configured order, each named once and
+        # joined by commas. It is rebuilt on each render and written to testers
+        # only. A name that is not text (a plugin's None or a number) is written
+        # as its text, so the join cannot fail.
+        iut_names = [
+            str(service.implementation_name)
+            for service in self.services_managers
+            if not service.is_tester()
+        ]
+        test_impl = ",".join(dict.fromkeys(iut_names))
         # Prepare service data with corrected container names for template
         services_with_container_names = []
-        for service in self.services_managers:
-            if not service.is_tester():
-                # Add to TEST_IMPL environment variable if not a tester
-                # Add implementation name to TEST_IMPL environment variable for all services
-                env_vars = getattr(service, "environments", {}) or {}
 
-                # Initialize TEST_IMPL if it doesn't exist
-                if "TEST_IMPL" not in env_vars or env_vars["TEST_IMPL"] == "":
-                    env_vars["TEST_IMPL"] = service.implementation_name
-                else:
-                    # If TEST_IMPL already exists, append with a separator
-                    env_vars["TEST_IMPL"] += f",{service.implementation_name}"
+        if self.services_managers and not iut_names:
+            self._warn_testers_keep_their_own_test_impl()
 
-        # Note: execution environment setup is handled per-service in generate_entrypoint_with_structured_args
-        # This ensures proper command wrapping for each individual service
+        # Note: execution environment setup runs per service in the loop below,
+        # through setup_execution_plugins, before the service's entrypoint is
+        # generated. This ensures proper command wrapping for each service.
 
         # The template expects attributes like service.role, service.service_targets, etc.
         for service in self.services_managers:
-            if service.is_tester():
-                service.environments["TEST_IMPL"] = env_vars["TEST_IMPL"]
-
-            # Update the service environment
-            self.logger.debug(
-                f"Updated TEST_IMPL for {service.service_name}: {env_vars['TEST_IMPL']}"
-            )
+            if service.is_tester() and iut_names:
+                service.environments["TEST_IMPL"] = test_impl
+                self.logger.debug(
+                    "Updated TEST_IMPL for %s: %s", service.service_name, test_impl
+                )
             services_with_container_names.append(service)
-            entrypoint_script_path = Path(
-                str(self.rendered_services_network_script_file_path).replace(
-                    ".sh", f"_{service.service_name}.sh"
-                )
-            )
-
-            template_script_path = Path(
-                str(self.rendered_services_network_script_file_path).replace(
-                    ".sh", f"_{service.service_name}.sh"
-                )
+            # Name the service's script from the base script's file name only:
+            # entrypoint.sh becomes entrypoint_<service>.sh in the same folder,
+            # the file docker-compose.yml mounts, whatever the folder is called.
+            base_script = Path(self.rendered_services_network_script_file_path)
+            entrypoint_script_path = base_script.with_name(
+                f"{base_script.stem}_{service.service_name}{base_script.suffix}"
             )
 
             # Set up execution environment plugins BEFORE entrypoint generation
@@ -268,13 +659,19 @@ class DockerComposeEnvironment(
                 self.logger.debug(
                     f"Setting up execution environments for service {service.service_name} before entrypoint generation"
                 )
-                self.logger.debug(
-                    f"Service {service.service_name} run_cmd before execution env setup: {service.run_cmd}"
-                )
+                if self.logger.isEnabledFor(logging.DEBUG):
+                    self.logger.debug(
+                        "Service %s run_cmd before execution env setup: %s",
+                        service.service_name,
+                        masked_command_text(service.run_cmd),
+                    )
                 self.setup_execution_plugins_for_service(service, timestamp)
-                self.logger.debug(
-                    f"Service {service.service_name} run_cmd after execution env setup: {service.run_cmd}"
-                )
+                if self.logger.isEnabledFor(logging.DEBUG):
+                    self.logger.debug(
+                        "Service %s run_cmd after execution env setup: %s",
+                        service.service_name,
+                        masked_command_text(service.run_cmd),
+                    )
 
             self.logger.info(
                 "Generating entrypoint script for service %s at %s",
@@ -284,7 +681,11 @@ class DockerComposeEnvironment(
 
             # Generate entrypoint script
             self.generate_entrypoint_with_structured_args(
-                service, paths, timestamp, entrypoint_script_path, template_script_path
+                service,
+                paths,
+                timestamp,
+                entrypoint_script_path,
+                entrypoint_script_path,
             )
 
             # Verify entrypoint script was created
@@ -293,15 +694,17 @@ class DockerComposeEnvironment(
                     f"Failed to generate entrypoint script for service {service.service_name}"
                 )
 
-        # Generate docker-compose.yml from template
-        user_mapping = self._get_user_mapping_config()
-
         # Get computed target platform from DockerBuilder
         from panther.core.docker_builder import DockerBuilder
 
         docker_builder = DockerBuilder.get_instance(global_config=self.global_config)
         computed_target_platform = docker_builder.get_target_platform()
 
+        for service in services_with_container_names:
+            self._warn_compose_file_environment_keys(service)
+        self._warn_user_mapping_is_not_used()
+
+        # Generate docker-compose.yml from template
         self.generate_from_template(
             template_name="docker-compose.yml.jinja",
             paths=paths,
@@ -310,15 +713,27 @@ class DockerComposeEnvironment(
             out_file=str(self.services_network_config_file_path),
             additional_param={
                 "network_name": self.network_name,
-                "docker_network": f"{self.network_name}_network",
-                "services": services_with_container_names,  # Template expects 'services' not 'services_with_container_names'
-                "docker_user_mapping": user_mapping,
+                # The label key the port check's stale-container cleanup reads
+                "panther_project_label": PANTHER_PROJECT_LABEL,
                 "docker_config": (
                     self.global_config.docker
                     if hasattr(self, "global_config") and self.global_config
                     else None
                 ),
                 "computed_target_platform": computed_target_platform,
+                "enable_ipv6": getattr(self.env_config_to_test, "enable_ipv6", False)
+                is True,
+                "compose_service_keys": {
+                    service.service_name: self._compose_service_keys(service)
+                    for service in services_with_container_names
+                },
+                "compose_file_environment_keys": COMPOSE_FILE_ENVIRONMENT_KEYS,
+                # The services setup_certificates made the pair for
+                "certificate_services": (
+                    self.output_manager.services_given_certificates(
+                        services_with_container_names
+                    )
+                ),
                 **self._auxiliary_network_render_context(services_with_container_names),
             },
         )
@@ -326,6 +741,169 @@ class DockerComposeEnvironment(
         self.logger.info(
             f"Generated Docker Compose file: {self.rendered_services_network_config_file_path}"
         )
+        self.event_emitter.emit_config_generated(
+            service_id=self.network_name,
+            config_type="docker-compose",
+            config_path=str(self.rendered_services_network_config_file_path),
+            services_included=[
+                service.service_name for service in services_with_container_names
+            ],
+        )
+
+    @staticmethod
+    def _compose_service_keys(service: IServiceManager) -> Dict[str, Any]:
+        """Return the compose keys a service's config sets for its rendered service.
+
+        Reads ``restart`` and ``depends_on`` from the service config's
+        ``to_docker_service()``. A service whose config has no
+        ``to_docker_service`` gets none; ``restart`` is taken only as a string
+        and ``depends_on`` only as a non-empty list of strings.
+
+        Every ``depends_on`` name has a manager: setup refuses a service whose
+        manager could not be created.
+
+        Args:
+            service: The service manager whose ``service_config_to_test`` is read.
+
+        Returns:
+            A dictionary holding ``restart`` and ``depends_on`` where set.
+        """
+        to_docker_service = getattr(
+            getattr(service, "service_config_to_test", None), "to_docker_service", None
+        )
+        docker_service = to_docker_service() if callable(to_docker_service) else None
+        if not isinstance(docker_service, dict):
+            return {}
+        keys: Dict[str, Any] = {}
+        restart = docker_service.get("restart")
+        if isinstance(restart, str):
+            keys["restart"] = restart
+        depends_on = docker_service.get("depends_on")
+        if (
+            isinstance(depends_on, list)
+            and depends_on
+            and all(isinstance(name, str) for name in depends_on)
+        ):
+            keys["depends_on"] = list(depends_on)
+        return keys
+
+    def _warn_compose_file_environment_keys(self, service: IServiceManager) -> None:
+        """Log one WARNING naming each environment key the compose file sets itself.
+
+        docker-compose.yml.jinja writes each of ``COMPOSE_FILE_ENVIRONMENT_KEYS``
+        with its own value and skips the service's value for it, and
+        entrypoint.sh.jinja exports no service value for it. The line names
+        the service and the keys, never their values.
+
+        Args:
+            service: The service manager whose ``environments`` is read.
+        """
+        environments = getattr(service, "environments", None) or {}
+        keys = [key for key in COMPOSE_FILE_ENVIRONMENT_KEYS if key in environments]
+        if keys:
+            self.logger.warning(
+                "Service %s sets %s in its environment; the Docker Compose file "
+                "sets each of these itself, so the service's value is not used",
+                service.service_name,
+                ", ".join(keys),
+            )
+
+    def _warn_user_mapping_is_not_used(self) -> None:
+        """Log one WARNING when ``docker.user_mapping`` gives a user.
+
+        docker-compose.yml.jinja writes no ``user`` key, so each service's
+        container runs as its image's own user whatever the setting says. What
+        the setting gives is what ``_get_user_mapping_config`` returns. Localhost
+        and Shadow do not use it either, and say that their container runs as root.
+
+        Raises:
+            RuntimeError: If the setting asks for the host's user, the host has
+                no user ids, and ``fallback_to_root`` is false.
+        """
+        if self._get_user_mapping_config():
+            self.logger.warning(
+                "docker.user_mapping is set, but Docker Compose tests do not use "
+                "it: each service's container runs as its image's own user"
+            )
+
+    def _names_the_shell_cannot_export(
+        self, service: IServiceManager, run_environment: Dict[str, Any]
+    ) -> List[str]:
+        """Return the environment names the entrypoint leaves out, warning of each.
+
+        docker-compose.yml.jinja still sets the names of the service's own
+        environment.
+
+        Args:
+            service: The service manager whose ``environments`` is read.
+            run_environment: The run command's own environment.
+
+        Returns:
+            Each such name of either environment, once.
+        """
+        return _names_a_shell_cannot_export(
+            service,
+            run_environment,
+            self.logger,
+            left_out_by="the entrypoint",
+            of_its_own="; the Docker Compose file still sets it",
+        )
+
+    def _warn_testers_keep_their_own_test_impl(self) -> None:
+        """Log one WARNING for a test whose service managers are all testers.
+
+        The line names the testers, each name once, and says each keeps the
+        TEST_IMPL its own environments give, if any. It also names each
+        service a tester's ``protocol.target`` names that has no manager in
+        the test, each with the testers that target it, then the testers with
+        no target; a blank target counts as no target. When no tester targets
+        such a service, it says the test configures no non-tester service for
+        its tester or testers.
+        """
+        # Two managers can share a service name only in a hand-built test:
+        # each list below names it once.
+        testers = list(
+            dict.fromkeys(service.service_name for service in self.services_managers)
+        )
+        missing: Dict[str, List[str]] = {}
+        untargeted: List[str] = []
+        for service in self.services_managers:
+            name = service.service_name
+            config = getattr(service, "service_config_to_test", None)
+            target = getattr(getattr(config, "protocol", None), "target", None)
+            if not (isinstance(target, str) and target.strip()):
+                if name not in untargeted:
+                    untargeted.append(name)
+            elif target not in testers:
+                targeting = missing.setdefault(target, [])
+                if name not in targeting:
+                    targeting.append(name)
+        names = ", ".join(testers)
+        if len(testers) > 1:
+            keep = (
+                f"testers {names} each keep the TEST_IMPL their own environments "
+                "give, if any"
+            )
+            lack = "configures no non-tester service for its testers"
+        else:
+            keep = (
+                f"tester {names} keeps the TEST_IMPL its own environments give, if any"
+            )
+            lack = "configures no non-tester service for its tester"
+        if missing:
+            # Each missing service is followed by the testers that target it,
+            # and the testers with no target come last, so the text names for
+            # each tester only the service it targets.
+            named = []
+            for target, targeting in missing.items():
+                who = "testers" if len(targeting) > 1 else "tester"
+                named.append(f"{target} (targeted by {who} {', '.join(targeting)})")
+            lack = f"has no service manager for {', '.join(named)}"
+            if len(untargeted) > 1:
+                lack += f"; testers {', '.join(untargeted)} target no service"
+            elif untargeted:
+                lack += f"; tester {untargeted[0]} targets no service"
+        self.logger.warning("The test %s, so %s", lack, keep)
 
     def _auxiliary_network_render_context(
         self, services_with_container_names: List[Any]
@@ -373,11 +951,17 @@ class DockerComposeEnvironment(
         """Set up execution environment plugins for a single service.
 
         This method applies execution environment modifications to one service at a time,
-        allowing for per-service configuration and direct command wrapping.
+        allowing for per-service configuration and direct command wrapping. It
+        delegates to ``setup_execution_plugins`` with this one service, so a
+        failed setup raises.
 
         Args:
             service: The service manager to configure with execution environments
             timestamp: Timestamp for this execution (used for file naming)
+
+        Raises:
+            Exception: Whatever an execution environment's
+                ``setup_environment`` raises, unchanged.
         """
         if not self.execution_environment:
             self.logger.debug(
@@ -388,27 +972,7 @@ class DockerComposeEnvironment(
         self.logger.info(
             f"Setting up execution environment plugins for service {service.service_name}"
         )
-
-        for execution_env in self.execution_environment:
-            try:
-                self.logger.debug(
-                    f"Setting up execution environment {execution_env} for service {service.service_name}"
-                )
-                # Call setup_environment with a single service instead of all services
-                execution_env.setup_environment(
-                    services_managers=[service],  # Pass single service as list
-                    test_config=self.test_config,
-                    global_config=self.global_config,
-                    timestamp=timestamp,
-                    plugin_manager=self.plugin_manager,
-                )
-                self.logger.debug(
-                    f"Successfully set up execution environment {execution_env} for service {service.service_name}"
-                )
-            except Exception as e:
-                self.logger.error(
-                    f"Failed to setup execution environment {execution_env} for service {service.service_name}: {e}"
-                )
+        self.setup_execution_plugins(timestamp, services=[service])
 
     def create_non_critical_command(self, command_lines: list) -> str:
         """Create a non-critical command block from a list of command lines.
@@ -443,12 +1007,22 @@ class DockerComposeEnvironment(
         This method uses a command processor to handle command arguments and environment variables,
         ensuring proper escaping of special characters in shell commands.
 
+        Once the commands are processed, and only when a ``CommandAuditObserver``
+        is registered with the environment's event manager, the service sends a
+        command generated event of kind ``"final"`` for each non-empty phase
+        (``pre_compile`` to ``post_run``), holding the phase's commands before the
+        template's own wrapping: each command on its own line, or the run phase's
+        dict as text.
+
         Args:
             service: The service manager instance
             paths: Dictionary of path configurations
             timestamp: Timestamp string
             output_path: Path where the generated entrypoint script will be written
-            template_path: Path to the template file (not used directly)
+            template_path: A second path the rendered script is written to; the
+                template itself is always ``entrypoint.sh.jinja``. The compose
+                render passes ``output_path`` here too, so the script is
+                written to one file.
         """
         self.logger.debug(
             "Generating entrypoint script for %s with structured arguments",
@@ -460,21 +1034,23 @@ class DockerComposeEnvironment(
         adapter = DockerComposeCommandAdapter()
 
         # Finalize commands to ensure latest implementation is used
-        self.logger.debug(
-            "Service %s run_cmd before finalization: %s",
-            service.service_name,
-            service.run_cmd,
-        )
+        if self.logger.isEnabledFor(logging.DEBUG):
+            self.logger.debug(
+                "Service %s run_cmd before finalization: %s",
+                service.service_name,
+                masked_command_text(service.run_cmd),
+            )
         finalized_commands = (
             service.finalize_commands()
             if hasattr(service, "finalize_commands")
             else service.run_cmd
         )
-        self.logger.debug(
-            "Service %s run_cmd after finalization: %s",
-            service.service_name,
-            finalized_commands,
-        )
+        if self.logger.isEnabledFor(logging.DEBUG):
+            self.logger.debug(
+                "Service %s run_cmd after finalization: %s",
+                service.service_name,
+                masked_command_text(finalized_commands),
+            )
 
         # Execution environment setup now happens BEFORE entrypoint generation
         # in generate_environment_services to ensure wrapper files exist when needed
@@ -493,6 +1069,29 @@ class DockerComposeEnvironment(
         # Apply Docker Compose specific adaptations
         processed_commands = adapter.adapt_commands(processed_commands)
 
+        # Record the commands the entrypoint receives, after the execution
+        # environments and placeholder resolution, once per non-empty phase.
+        # Only the command audit needs these records, so they are sent only
+        # when one is registered; with none, no observer receives them. At the
+        # DEBUG log level the experiment's event export also keeps them.
+        event_manager = getattr(self, "event_manager", None)
+        if (
+            hasattr(service, "emit_command_generated")
+            and event_manager is not None
+            and event_manager.get_observer_by_type(CommandAuditObserver) is not None
+        ):
+            for phase_key, phase_commands in processed_commands.items():
+                text = _final_command_text(phase_commands)
+                if text:
+                    service.emit_command_generated(
+                        phase_key.removesuffix("_cmds").removesuffix("_cmd"),
+                        text,
+                        command_type="final",
+                        log_text=lambda commands=phase_commands: _final_command_text(
+                            masked_commands(commands)
+                        ),
+                    )
+
         # Get service-specific output file paths
         output_file_paths = {}
         output_redirections = {}
@@ -502,29 +1101,29 @@ class DockerComposeEnvironment(
                 f"Service {service.service_name} output paths: {output_file_paths}"
             )
 
-        # Get standard redirections
         if hasattr(service, "get_standard_redirections"):
             output_redirections = service.get_standard_redirections()
             self.logger.debug(
                 f"Service {service.service_name} redirections: {output_redirections}"
             )
 
-        for phase, pcommand in processed_commands.items():
-            if not isinstance(pcommand, list):
-                self.logger.debug(
-                    "Processing single command for service '%s' in phase '%s': %s",
-                    service.service_name,
-                    phase,
-                    pcommand,
-                )
-            else:
-                for command in pcommand:
+        if self.logger.isEnabledFor(logging.DEBUG):
+            for phase, pcommand in processed_commands.items():
+                if not isinstance(pcommand, list):
                     self.logger.debug(
-                        "Processing command for service '%s' in phase '%s': %s",
+                        "Processing single command for service '%s' in phase '%s': %s",
                         service.service_name,
                         phase,
-                        command,
+                        masked_command_text(pcommand),
                     )
+                else:
+                    for command in pcommand:
+                        self.logger.debug(
+                            "Processing command for service '%s' in phase '%s': %s",
+                            service.service_name,
+                            phase,
+                            masked_command_text(command),
+                        )
 
         # Render entrypoint template with structured arguments
         self.logger.debug(
@@ -532,6 +1131,39 @@ class DockerComposeEnvironment(
             service,
         )
 
+        # The status check compares the run time with the run timeout as GNU
+        # timeout reads it; timeout gets this reading's text as one quoted word.
+        run_command = processed_commands.get("run_cmd") or {}
+        run_timeout = run_command.get("timeout")
+        run_environment = run_command.get("environment") or {}
+        unexportable_names = self._names_the_shell_cannot_export(
+            service, run_environment
+        )
+        # What the entrypoint's logs, traces and environment dumps show in place
+        # of a secret; its commands keep the value.
+        exported = {
+            name: value
+            for name, value in run_environment.items()
+            if name not in unexportable_names
+        }
+        variables = _variables_as_written(service, exported, processed_commands)
+        secret_bearing = secret_bearing_names(variables)
+        # The copies of what docker prints hide the variables of every service
+        self.secret_bearing = self.secret_bearing | secret_bearing
+        self.output_manager.secret_bearing = self.secret_bearing
+        # A command that expands a variable shows a password in its address too
+        hiding_names = secret_bearing_names(variables, addresses=True)
+        hidden_commands, hiding_functions = _hidden_commands(
+            processed_commands, hiding_names
+        )
+        run_text = _run_command_text(run_command)
+        run_shown = shown_command(run_text, hiding_names)
+        if not run_shown and _names_one_of(hiding_functions, run_text):
+            run_shown = run_text
+        environment_dump = environment_dump_command(
+            (name for name, _ in variables), secret_bearing
+        )
+        stops_on_request = writes_reports_after_its_command(service)
         self.generate_from_template(
             "entrypoint.sh.jinja",
             paths,
@@ -542,7 +1174,43 @@ class DockerComposeEnvironment(
             structured_commands=processed_commands,
             output_file_paths=output_file_paths,
             output_redirections=output_redirections,
+            service_mtu=self._service_mtu(service),
+            compose_file_environment_keys=COMPOSE_FILE_ENVIRONMENT_KEYS,
+            unexportable_names=unexportable_names,
+            run_timeout=read_run_timeout(run_timeout) if run_timeout else None,
+            hidden_commands=hidden_commands,
+            hides_commands=any(
+                entry["untraced"]
+                for entries in hidden_commands.values()
+                for entry in entries
+            ),
+            run_shown=run_shown,
+            environment_dump=environment_dump,
+            stops_on_request=stops_on_request,
         )
+        # The collections go by this note: a teardown must not make commands
+        self.output_manager.stops_on_request[service.service_name] = stops_on_request
+
+    @staticmethod
+    def _service_mtu(service: IServiceManager) -> int | None:
+        """Return the MTU the service's config sets, or None when it sets none.
+
+        ``network.interface`` is not consulted: the MTU goes on the interface
+        that holds the service's panther_network address, not a named one.
+
+        Args:
+            service: The service manager whose ``service_config_to_test`` is read.
+
+        Returns:
+            The ``network.mtu`` integer, or None when the service has no
+            ``network`` section or its ``mtu`` is not an integer.
+        """
+        service_config = getattr(service, "service_config_to_test", None)
+        network = getattr(service_config, "network", None)
+        mtu = getattr(network, "mtu", None)
+        if isinstance(mtu, int) and not isinstance(mtu, bool):
+            return mtu
+        return None
 
     def _do_teardown_environment(self) -> None:
         """Implementation of environment teardown for Docker Compose."""
@@ -624,11 +1292,23 @@ class DockerComposeEnvironment(
                     f"(multiplier={multiplier})"
                 )
 
-        # Use a unique project name per test to prevent cross-test resource
-        # conflicts.  The output directory basename is already unique per test
-        # run, so we derive the project name from it and sanitize it for
-        # Docker naming rules (lowercase alphanumeric + hyphens).
-        experiment_name = str(self.output_dir).split("/")[-1]
+        # The Docker Compose project name: the configured network_name when one
+        # is set (a non-empty string; a mocked config counts as unset), else the
+        # output directory basename, "<index>_<test name>", which differs
+        # between the tests of one experiment but not between runs of one
+        # config. Either is sanitized for Docker naming rules (lowercase
+        # alphanumeric + hyphens); the config's validator admits only names
+        # the sanitizer leaves unchanged.
+        configured_name = getattr(self.env_config_to_test, "network_name", None)
+        self.network_name_is_set = (
+            isinstance(configured_name, str) and configured_name != ""
+        )
+        if self.network_name_is_set:
+            name_source = "network_name"
+            experiment_name = configured_name
+        else:
+            name_source = "output dir"
+            experiment_name = str(self.output_dir).split("/")[-1]
         sanitized_name = re.sub(r"[^a-z0-9-]", "-", experiment_name.lower())
         sanitized_name = re.sub(r"^[^a-z0-9]+", "", sanitized_name)
         sanitized_name = re.sub(r"-+", "-", sanitized_name).rstrip("-")
@@ -650,8 +1330,9 @@ class DockerComposeEnvironment(
                 )
             self.network_name = sanitized_name
             self.logger.debug(
-                "Docker Compose project name set to '%s' (from output dir: %s)",
+                "Docker Compose project name set to '%s' (from %s: %s)",
                 self.network_name,
+                name_source,
                 experiment_name,
             )
 
@@ -668,6 +1349,7 @@ class DockerComposeEnvironment(
                 port_manager=self.port_manager,
                 output_manager=self.output_manager,
                 logger=self.logger,
+                sweep_by_prefix=not self.network_name_is_set,
             )
             self.logger.debug("Lifecycle manager initialized")
         else:
@@ -676,49 +1358,49 @@ class DockerComposeEnvironment(
             )
 
     def handle_event(self, event):
-        """Handle events for Docker Compose environment."""
+        """Handle an event for the Docker Compose environment.
+
+        The event's type (``event.get_type()``) decides: a deployment completed
+        event starts background monitoring; a run end event (one of
+        ``RUN_END_EVENT_TYPES``) stops the background monitor and unsubscribes
+        the environment from its event manager; any other event is ignored.
+
+        Args:
+            event: The event received.
+        """
         self.logger.debug(
             f"DockerCompose handle_event called with event: {getattr(event, 'name', 'unknown')} (type: {type(event).__name__})"
         )
+        event_type = event.get_type()
 
         # Check for deployment completed event to start background monitoring
-        if (
-            hasattr(event, "get_full_name")
-            and event.get_full_name() == "environment.deployment_completed"
-        ):
+        if event_type == "environment.deployment_completed":
             self.logger.info(f"Received deployment_completed event: {event}")
             self._start_background_monitoring_after_deployment()
-        # Check for experiment completion events to stop background monitoring
-        elif hasattr(event, "get_full_name") and event.get_full_name() in [
-            "experiment.completed",
-            "experiment.failed",
-            "experiment.finished_early",
-        ]:
+        # The run's end events stop background monitoring
+        elif event_type in RUN_END_EVENT_TYPES:
             self.logger.info(
-                f"Received experiment end event: {event.get_full_name()} - stopping background monitoring"
+                f"Received experiment end event: {event_type} - "
+                "stopping background monitoring"
             )
             self._stop_background_monitoring_on_experiment_end()
-        # Also check by event type name for broader compatibility
-        elif (
-            hasattr(event, "event_type")
-            and hasattr(event.event_type, "value")
-            and event.event_type.value in ["completed", "failed", "finished_early"]
-        ):
-            self.logger.info(
-                f"Received experiment end event type: {event.event_type.value} - stopping background monitoring"
-            )
-            self._stop_background_monitoring_on_experiment_end()
+            self._unsubscribe_from_events()
         else:
-            # Log all events to see what we're getting
-            event_name = getattr(
-                event, "get_full_name", lambda: getattr(event, "name", "unknown")
-            )()
-            self.logger.debug(f"Ignoring event: {event_name}")
+            self.logger.debug(f"Ignoring event: {event_type}")
         # No other special event handling needed beyond base class
 
     def on_event(self, event: BaseEvent):
         """IObserver interface method - delegates to handle_event."""
         self.handle_event(event)
+
+    def teardown_environment(self) -> None:
+        """Tear the environment down, once the test is graded or has failed.
+
+        The output manager is told first: from then on it may ask any command
+        under a reporting tool to stop.
+        """
+        self.output_manager.test_is_over = True
+        super().teardown_environment()
 
     def _teardown_environment(self) -> None:
         """Perform Docker Compose specific teardown with background monitor cleanup."""
@@ -731,6 +1413,10 @@ class DockerComposeEnvironment(
         if hasattr(self, "background_monitor") and self.background_monitor:
             self.logger.info("Stopping background service monitoring...")
             self.background_monitor.stop_monitoring()
+
+        # Before the compose teardown, which can fail, so that a torn-down
+        # environment hears no later event
+        self._unsubscribe_from_events()
 
         if os.path.exists(self.rendered_services_network_config_file_path):
             try:
@@ -797,6 +1483,31 @@ class DockerComposeEnvironment(
                 "No background service monitor to stop for Docker Compose services"
             )
 
+    def end_wait_on_completion(self, reason: str) -> None:
+        """End the test's wait because a service finished, sending no error.
+
+        A tester's exit, or a planned exit in a test with no tester, completes
+        the test. The executor's wait ends as it does for an early-termination
+        request (see :meth:`should_terminate_early`), but no
+        ``early_termination`` environment error is sent, so the run is not
+        marked as finished early. A failure still ends the wait through
+        ``request_early_termination``, which sends that error.
+
+        Args:
+            reason: Why the wait ends, such as "Tester 'x' exited (code 0)".
+        """
+        self._completion_reason = reason
+
+    def should_terminate_early(self) -> bool:
+        """Whether the test's wait ends now.
+
+        Returns:
+            True once a service's exit completed the test (see
+            :meth:`end_wait_on_completion`) or an early termination was
+            requested.
+        """
+        return self._completion_reason is not None or super().should_terminate_early()
+
     def _stop_background_monitoring_on_experiment_end(self) -> None:
         """Stop background monitoring when experiment ends.
 
@@ -820,12 +1531,33 @@ class DockerComposeEnvironment(
         else:
             self.logger.debug("No background monitor active to stop on experiment end")
 
+    def _unsubscribe_from_events(self) -> None:
+        """Unsubscribe the environment from the event manager it registered with.
+
+        A second call does nothing, nor does a call on an environment that
+        never registered.
+        """
+        event_manager = getattr(self, "_subscribed_event_manager", None)
+        if event_manager is None:
+            return
+        event_manager.unregister_observer(self)
+        self._subscribed_event_manager = None
+        self.logger.debug("DockerComposeEnvironment unsubscribed from events")
+
     def _start_background_monitoring_after_deployment(self) -> None:
         """Start background monitoring after deployment is completed.
 
         This method is called when deployment_completed event is received
         to ensure containers are fully ready before health checks begin.
+        An environment whose services were never set (its initialize() raised,
+        so it was never set up) starts no monitor.
         """
+        if self.services_managers is None:
+            self.logger.debug(
+                "Deployment completed event for an environment that was never "
+                "set up: no background monitor started"
+            )
+            return
         enable_background = self.env_config_to_test.enable_background_monitoring
 
         if (
@@ -845,6 +1577,9 @@ class DockerComposeEnvironment(
                 docker_compose_env=self,
                 services=[sm.service_name for sm in self.services_managers],
                 config=self.config.network_environment,
+                testers=[
+                    sm.service_name for sm in self.services_managers if sm.is_tester()
+                ],
             )
             self.background_monitor.start_monitoring()
         else:
@@ -904,6 +1639,7 @@ class DockerComposeEnvironment(
             port_manager=self.port_manager,
             output_manager=self.output_manager,
             logger=self.logger,
+            sweep_by_prefix=not self.network_name_is_set,
         )
         self.logger.debug("Lifecycle manager initialized on-demand")
 
@@ -968,68 +1704,9 @@ class DockerComposeEnvironment(
                 "docker_compose", service_managers
             )
 
-            # Populate service network information
             self.network_resolver.populate_service_network_info(context)
 
-            # Resolve placeholders in each command phase
-            resolved_commands = {}
-            for phase, command_data in commands.items():
-                if phase == "run_cmd" and isinstance(command_data, dict):
-                    # Special handling for run_cmd dict structure
-                    resolved_commands[phase] = {}
-                    for key, value in command_data.items():
-                        if key == "command_args" and isinstance(value, str):
-                            # Resolve placeholders in command args
-                            resolved_commands[phase][key] = (
-                                self._resolve_placeholders_in_command(value, context)
-                            )
-                        elif key == "command_binary" and isinstance(value, str):
-                            # Also resolve placeholders in command binary if present
-                            resolved_commands[phase][key] = (
-                                self._resolve_placeholders_in_command(value, context)
-                            )
-                        elif key == "working_dir" and isinstance(value, str):
-                            # Resolve placeholders in working directory
-                            resolved_commands[phase][key] = (
-                                self._resolve_placeholders_in_command(value, context)
-                            )
-                        elif key == "environment" and isinstance(value, dict):
-                            # Resolve placeholders in environment variables
-                            resolved_env = {}
-                            for env_key, env_value in value.items():
-                                if isinstance(env_value, str):
-                                    resolved_env[env_key] = (
-                                        self._resolve_placeholders_in_command(
-                                            env_value, context
-                                        )
-                                    )
-                                else:
-                                    resolved_env[env_key] = env_value
-                            resolved_commands[phase][key] = resolved_env
-                        else:
-                            # Keep other fields as-is
-                            resolved_commands[phase][key] = value
-                else:
-                    # Normal list processing for other phases
-                    resolved_commands[phase] = []
-                    if isinstance(command_data, list):
-                        for command in command_data:
-                            if isinstance(command, str):
-                                resolved_command = (
-                                    self._resolve_placeholders_in_command(
-                                        command, context
-                                    )
-                                )
-                                resolved_commands[phase].append(resolved_command)
-                            else:
-                                # Non-string commands pass through unchanged
-                                resolved_commands[phase].append(command)
-                    else:
-                        # If it's not a list, log warning and keep as-is
-                        self.logger.warning(
-                            f"Unexpected command data type for phase {phase}: {type(command_data)}"
-                        )
-                        resolved_commands[phase] = command_data
+            resolved_commands = self._resolve_placeholders_in_phases(commands, context)
 
             self.logger.debug(
                 f"Resolved network placeholders for service {service.service_name}"
@@ -1071,11 +1748,17 @@ class DockerComposeEnvironment(
                 placeholder, value = result.to_substitution_pair()
                 resolved_command = resolved_command.replace(placeholder, value)
 
-            self.logger.debug(f"Resolved command: {command} -> {resolved_command}")
+            if self.logger.isEnabledFor(logging.DEBUG):
+                self.logger.debug(
+                    "Resolved command: %s -> %s",
+                    masked_command_text(command),
+                    masked_command_text(resolved_command),
+                )
             return resolved_command
 
         except Exception as e:
             self.logger.warning(
-                f"Failed to resolve placeholders in command '{command}': {e}"
+                "Failed to resolve placeholders in command "
+                f"'{masked_command_text(command)}': {e}"
             )
             return command

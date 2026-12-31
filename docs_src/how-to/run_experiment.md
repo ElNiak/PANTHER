@@ -4,6 +4,8 @@ How to execute PANTHER experiments and inspect results.
 
 ## Quick Run
 
+From the root of a clone of the repository, with PANTHER installed from it in editable mode (see [Installation](../INSTALL.md)):
+
 ```bash
 panther run --config experiment-config/base/experiment_config_example_minimal_docker.yaml
 ```
@@ -25,7 +27,7 @@ PANTHER experiments follow a four-phase model:
 
 ## Inspecting Results
 
-Results are stored in `outputs/<date>/<experiment_id>/`:
+Each run writes one folder, `outputs/<date>_<time>/`, such as `outputs/2025-01-31_14-30-00/`. A name given with `--experiment-name` is added to the folder's name:
 
 ```bash
 ls outputs/          # List experiment runs
@@ -36,7 +38,7 @@ ls outputs/          # List experiment runs
 | Option | Description |
 |--------|-------------|
 | `--config` | Path to experiment YAML |
-| `--debug` | Enable debug logging |
+| `--debug` | Enable debug logging; it goes before the command: `panther --debug run ...` |
 | `--verbose` | Verbose output |
 
 ## Troubleshooting

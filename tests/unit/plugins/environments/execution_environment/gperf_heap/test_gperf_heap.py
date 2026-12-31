@@ -3,11 +3,18 @@
 Tests memory heap profiling functionality, configuration handling, and command generation.
 """
 
+import logging
+import os
+import subprocess
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
+from panther.config.core.models import ProtocolRole
+from panther.config.core.models.experiment import TestConfig
 from panther.config.core.models.global_config import GlobalConfig
+from panther.config.core.models.service import ImplementationConfig
 from panther.core.observer.management.event_manager import EventManager
 from panther.plugins.environments.execution_environment.gperf_heap.config_schema import (
     GperfHeapConfig,
@@ -159,28 +166,6 @@ class TestGperfHeapEnvironmentVariableGeneration:
     @patch(
         "panther.plugins.environments.execution_environment.base_execution_environment.BaseExecutionEnvironment.standardized_environment_initialization"
     )
-    def test_build_heap_environment_vars_with_profile_only_peak(
-        self, mock_std_init, temp_output_dir, event_manager
-    ):
-        """Test environment variable generation with profile only peak option."""
-        config = GperfHeapConfig(profile_only_peak=True)
-
-        env = GperfHeapEnvironment(
-            env_config_to_test=config,
-            output_dir=temp_output_dir,
-            env_type="execution",
-            env_sub_type="gperf_heap",
-            event_manager=event_manager,
-        )
-
-        env_vars = env._build_heap_environment_vars("/tmp/heap.prof")
-
-        assert "HEAP_PROFILE_ONLY_PEAK" in env_vars
-        assert env_vars["HEAP_PROFILE_ONLY_PEAK"] == "1"
-
-    @patch(
-        "panther.plugins.environments.execution_environment.base_execution_environment.BaseExecutionEnvironment.standardized_environment_initialization"
-    )
     def test_build_heap_environment_vars_typed_config(
         self, mock_std_init, temp_output_dir, event_manager
     ):
@@ -188,7 +173,6 @@ class TestGperfHeapEnvironmentVariableGeneration:
         config = GperfHeapConfig(
             heap_profile_allocation_interval=4096,
             heap_check_type="normal",
-            profile_only_peak=True,
         )
 
         env = GperfHeapEnvironment(
@@ -205,8 +189,6 @@ class TestGperfHeapEnvironmentVariableGeneration:
         assert env_vars["HEAP_PROFILE_ALLOCATION_INTERVAL"] == "4096"
         assert "HEAPCHECK" in env_vars
         assert env_vars["HEAPCHECK"] == "normal"
-        assert "HEAP_PROFILE_ONLY_PEAK" in env_vars
-        assert env_vars["HEAP_PROFILE_ONLY_PEAK"] == "1"
 
 
 class TestGperfHeapPostProcessingCommand:
@@ -237,10 +219,10 @@ class TestGperfHeapPostProcessingCommand:
         assert "/tmp/heap.prof" in command
         assert "/tmp/heap_analysis.txt" in command
         assert "test_service" in command
-        assert "pprof --text --lines" in command
-        assert "pprof --tree --lines" in command
+        assert "report=$(google-pprof --text --lines " in command
+        assert "--tree" not in command
         assert "Top Memory Consumers" in command
-        assert "Memory Allocation Tree" in command
+        assert "Memory Allocation Tree" not in command
 
     @patch(
         "panther.plugins.environments.execution_environment.base_execution_environment.BaseExecutionEnvironment.standardized_environment_initialization"
@@ -264,8 +246,7 @@ class TestGperfHeapPostProcessingCommand:
         )
 
         # Should use custom pprof binary
-        assert "/custom/bin/pprof --text --lines" in command
-        assert "/custom/bin/pprof --tree --lines" in command
+        assert "report=$(/custom/bin/pprof --text --lines " in command
 
     @patch(
         "panther.plugins.environments.execution_environment.base_execution_environment.BaseExecutionEnvironment.standardized_environment_initialization"
@@ -288,7 +269,7 @@ class TestGperfHeapPostProcessingCommand:
         )
 
         # Should use typed config pprof binary
-        assert "/typed/bin/pprof --text --lines" in command
+        assert "report=$(/typed/bin/pprof --text --lines " in command
 
     @patch(
         "panther.plugins.environments.execution_environment.base_execution_environment.BaseExecutionEnvironment.standardized_environment_initialization"
@@ -310,8 +291,8 @@ class TestGperfHeapPostProcessingCommand:
             "/tmp/heap.prof", "/tmp/heap_analysis.txt", "test_service"
         )
 
-        # Should use default "pprof"
-        assert "pprof --text --lines" in command
+        # Should use the name the profile image installs pprof under
+        assert "report=$(google-pprof --text --lines " in command
         assert "/typed/bin/pprof" not in command
 
 
@@ -375,7 +356,6 @@ class TestGperfHeapCommandGeneration:
         config = GperfHeapConfig(
             heap_profile_allocation_interval=1024,
             heap_check_type="strict",
-            profile_only_peak=True,
         )
 
         env = GperfHeapEnvironment(
@@ -393,7 +373,6 @@ class TestGperfHeapCommandGeneration:
         assert "LD_PRELOAD=" in command
         assert "HEAP_PROFILE_ALLOCATION_INTERVAL=1024" in command
         assert "HEAPCHECK=strict" in command
-        assert "HEAP_PROFILE_ONLY_PEAK=1" in command
 
 
 class TestGperfHeapPluginSpecificSetup:
@@ -432,12 +411,12 @@ class TestGperfHeapPluginSpecificSetup:
         mock_cmd_builder.register_output_file.side_effect = [
             "/tmp/heap.prof",
             "/tmp/heap_analysis.txt",
+            "/tmp/heap_profile.pdf",
         ]
         mock_cmd_builder.service_name = "test_service"
         mock_cmd_builder.build_and_apply.return_value = ["command1", "command2"]
         mock_builder.return_value = mock_cmd_builder
 
-        # Create mock service
         service = self.create_mock_service()
 
         env._setup_plugin_specific_environment([service], "test_timestamp")
@@ -452,7 +431,7 @@ class TestGperfHeapPluginSpecificSetup:
         )
 
         # Verify output files were registered
-        assert mock_cmd_builder.register_output_file.call_count == 2
+        assert mock_cmd_builder.register_output_file.call_count == 3
 
         # Verify first call for heap profile
         first_call = mock_cmd_builder.register_output_file.call_args_list[0]
@@ -464,14 +443,21 @@ class TestGperfHeapPluginSpecificSetup:
         assert second_call[1]["file_type"] == "heap_analysis"
         assert second_call[1]["extension"] == "txt"
 
+        # Verify third call for the PDF, which generate_pdf adds by default
+        third_call = mock_cmd_builder.register_output_file.call_args_list[2]
+        assert third_call[1]["file_type"] == "heap_profile_pdf"
+        assert third_call[1]["extension"] == "pdf"
+
         # Verify wrapper command was added
         mock_cmd_builder.add_wrapper_command.assert_called_once()
 
-        # Verify post-processing was added
-        mock_cmd_builder.add_post_processing.assert_called_once()
+        # Verify the analysis and the PDF post-processing steps were added
+        assert mock_cmd_builder.add_post_processing.call_count == 2
 
         # Verify build_and_apply was called
-        mock_cmd_builder.build_and_apply.assert_called_once_with(env)
+        mock_cmd_builder.build_and_apply.assert_called_once_with(
+            env.modify_service_commands
+        )
 
     @patch(
         "panther.plugins.environments.execution_environment.base_execution_environment.BaseExecutionEnvironment.standardized_environment_initialization"
@@ -543,9 +529,11 @@ class TestGperfHeapPluginSpecificSetup:
         mock_cmd_builder = Mock()
         mock_cmd_builder.register_output_file.side_effect = [
             "/tmp/heap.prof",
-            "/tmp/heap_analysis.txt",  # First service
+            "/tmp/heap_analysis.txt",
+            "/tmp/heap_profile.pdf",  # First service
             "/tmp/heap2.prof",
-            "/tmp/heap2_analysis.txt",  # Third service
+            "/tmp/heap2_analysis.txt",
+            "/tmp/heap2_profile.pdf",  # Third service
         ]
         mock_builder.return_value = mock_cmd_builder
 
@@ -679,7 +667,6 @@ class TestGperfHeapErrorHandling:
         assert "HEAP_PROFILE_ALLOCATION_INTERVAL=" not in command
 
 
-@pytest.mark.unit
 class TestGperfHeapIntegration:
     """Integration-like tests within unit test scope."""
 
@@ -728,7 +715,6 @@ class TestGperfHeapIntegration:
 
         assert "GPerf Heap Analysis" in post_cmd
         assert "Top Memory Consumers" in post_cmd
-        assert "Memory Allocation Tree" in post_cmd
 
         # Test environment update
         env.update_environment(
@@ -741,3 +727,441 @@ class TestGperfHeapIntegration:
 
         # Should complete without errors
         assert True
+
+
+PROFILE_PREFIX = "/app/logs/server_heap_profile_ts1.prof"
+ANALYSIS_FILE = "/app/logs/server_heap_analysis_ts1.txt"
+
+
+def _service_with(implementation):
+    """Return a service manager whose implementation is the given config."""
+    return SimpleNamespace(
+        service_name="server",
+        role=ProtocolRole.SERVER,
+        run_cmd={"pre_run_cmds": [], "post_run_cmds": []},
+        environments={},
+        service_config_to_test=SimpleNamespace(implementation=implementation),
+    )
+
+
+def _set_up(tmp_path, service, config=None):
+    """Set gperf_heap up for one service with the real command builder."""
+    env = GperfHeapEnvironment(
+        config or GperfHeapConfig(),
+        str(tmp_path),
+        "execution_environment",
+        "gperf_heap",
+        EventManager(),
+    )
+    env.setup_environment(
+        services_managers=[service],
+        test_config=MagicMock(spec=TestConfig),
+        global_config=GlobalConfig(),
+        timestamp="ts1",
+        plugin_manager=MagicMock(),
+    )
+    return env
+
+
+def _wrapper_writes(service):
+    return [
+        command
+        for command in service.run_cmd["pre_run_cmds"]
+        if "cat > /app/logs/server_exec_env_wrappers.txt" in command
+    ]
+
+
+class TestGperfHeapProfilesByDefault:
+    """An implementation profiles unless it sets gperf_compatible to false."""
+
+    def test_an_implementation_that_does_not_set_the_field_is_profiled(self, tmp_path):
+        service = _service_with(ImplementationConfig(name="picoquic", type="iut"))
+
+        env = _set_up(tmp_path, service)
+
+        writes = _wrapper_writes(service)
+        assert len(writes) == 1
+        assert f'\n{env.to_command(output_file=PROFILE_PREFIX)} "$@"\nEOF\n' in (
+            writes[0]
+        )
+
+    def test_gperf_compatible_false_still_skips_the_service(self, tmp_path):
+        service = _service_with(
+            ImplementationConfig(name="picoquic", type="iut", gperf_compatible=False)
+        )
+
+        _set_up(tmp_path, service)
+
+        assert service.run_cmd == {"pre_run_cmds": [], "post_run_cmds": []}
+        assert service.environments == {}
+
+
+#: The memory map of a dump: the program's read-only mapping, an anonymous one and
+#: [vdso] come before the program's executable mapping, a library's after it.
+MAP = """
+MAPPED_LIBRARIES:
+55d0c0a00000-55d0c0a01000 r--p 00000000 08:01 1234                       {program}
+7f0000000000-7f0000001000 r-xp 00000000 00:00 0
+7ffd00000000-7ffd00002000 r-xp 00000000 00:00 0                          [vdso]
+55d0c0a01000-55d0c0a02000 r-xp 00001000 08:01 1234                       {program}
+7f1200000000-7f1200178000 r-xp 00022000 08:01 99      /usr/lib/libc-2.31.so
+"""
+
+
+class TestGperfHeapAnalysisAfterTheRun:
+    """The heap analysis runs after the service, on gperftools' numbered dumps."""
+
+    def _post_run(self, tmp_path, **fields):
+        service = _service_with(SimpleNamespace())
+        _set_up(tmp_path, service, GperfHeapConfig(**fields))
+        assert not any(
+            "GPerf Heap Analysis" in command
+            for command in service.run_cmd["pre_run_cmds"]
+        )
+        [command] = [
+            command
+            for command in service.run_cmd["post_run_cmds"]
+            if command.startswith("# GPerf heap analysis for server\n")
+        ]
+        return command
+
+    def test_pprof_binary_is_a_declared_field(self):
+        assert GperfHeapConfig.model_fields["pprof_binary"].default == "google-pprof"
+
+    def test_the_analysis_waits_for_the_first_numbered_dump(self, tmp_path):
+        command = self._post_run(tmp_path)
+
+        assert f'if [ -f "{PROFILE_PREFIX}.0001.heap" ]; then' in command
+        assert f'echo "=== GPerf Heap Analysis ===" > {ANALYSIS_FILE}' in command
+        subprocess.run(["bash", "-n", "-c", command], check=True)
+
+    def test_the_analysis_reads_the_latest_dump_with_pprof(self, tmp_path):
+        logs = tmp_path / "logs"
+        logs.mkdir()
+        pprof = tmp_path / "pprof"
+        pprof.write_text('#!/bin/sh\necho "stand-in pprof $*"\n')
+        pprof.chmod(0o755)
+        for number in ("0001", "0002"):
+            (logs / f"server_heap_profile_ts1.prof.{number}.heap").write_text("")
+        command = self._post_run(tmp_path, pprof_binary=str(pprof))
+
+        subprocess.run(
+            ["bash", "-c", command.replace("/app/logs", str(logs))],
+            check=True,
+            capture_output=True,
+        )
+
+        latest = logs / "server_heap_profile_ts1.prof.0002.heap"
+        analysis = (logs / "server_heap_analysis_ts1.txt").read_text()
+        assert f"Analyzing profile: {latest}" in analysis
+        assert f"stand-in pprof --text --lines {latest}" in analysis
+        setup_log = (logs / "server_exec_env_setup.log").read_text()
+        assert (
+            f"Generated GPerf heap analysis: {logs}/server_heap_analysis_ts1.txt"
+            in setup_log
+        )
+
+    @pytest.mark.parametrize(
+        "program",
+        ["/usr/local/bin/picoquicdemo", "/opt/my server/bin/picoquic demo"],
+        ids=["plain", "with_spaces"],
+    )
+    def test_google_pprof_gets_the_program_the_dump_names(self, tmp_path, program):
+        logs = tmp_path / "logs"
+        logs.mkdir()
+        tools = tmp_path / "tools"
+        tools.mkdir()
+        pprof = tools / "google-pprof"
+        pprof.write_text('#!/bin/sh\necho "$# arguments"\nprintf "<%s>\\n" "$@"\n')
+        pprof.chmod(0o755)
+        dump = logs / "server_heap_profile_ts1.prof.0001.heap"
+        dump.write_text("heap profile: 1: 8 [1: 8] @ heapprofile\n")
+        with dump.open("a") as stream:
+            stream.write(MAP.format(program=program))
+        command = self._post_run(tmp_path)
+
+        subprocess.run(
+            ["bash", "-c", command.replace("/app/logs", str(logs))],
+            check=True,
+            capture_output=True,
+            env={**os.environ, "PATH": f"{tools}:{os.environ['PATH']}"},
+        )
+
+        analysis = (logs / "server_heap_analysis_ts1.txt").read_text()
+        report = analysis.split("=== Top Memory Consumers ===\n", 1)[1]
+        assert report.splitlines() == [
+            "4 arguments",
+            "<--text>",
+            "<--lines>",
+            f"<{program}>",
+            f"<{dump}>",
+        ]
+
+    def test_the_analysis_skips_a_child_process_dump(self, tmp_path):
+        # A forked child writes <prefix>_<pid>.NNNN.heap, which a version sort
+        # places after the main process's numbered dumps.
+        logs = tmp_path / "logs"
+        logs.mkdir()
+        pprof = tmp_path / "pprof"
+        pprof.write_text('#!/bin/sh\necho "stand-in pprof $*"\n')
+        pprof.chmod(0o755)
+        for number in ("0001", "0002", "0003"):
+            (logs / f"server_heap_profile_ts1.prof.{number}.heap").write_text("")
+        (logs / "server_heap_profile_ts1.prof_4242.0001.heap").write_text("")
+        command = self._post_run(tmp_path, pprof_binary=str(pprof))
+
+        subprocess.run(
+            ["bash", "-c", command.replace("/app/logs", str(logs))],
+            check=True,
+            capture_output=True,
+        )
+
+        latest = logs / "server_heap_profile_ts1.prof.0003.heap"
+        analysis = (logs / "server_heap_analysis_ts1.txt").read_text()
+        assert f"Analyzing profile: {latest}" in analysis
+        assert f"stand-in pprof --text --lines {latest}" in analysis
+        assert "_4242" not in analysis
+
+    def _analysis_with(self, tmp_path, pprof_script=None):
+        """Run the post-run step on one numbered dump; return the analysis text."""
+        logs = tmp_path / "logs"
+        logs.mkdir()
+        pprof = tmp_path / "pprof"
+        if pprof_script is not None:
+            pprof.write_text(pprof_script)
+            pprof.chmod(0o755)
+        (logs / "server_heap_profile_ts1.prof.0001.heap").write_text("")
+        command = self._post_run(tmp_path, pprof_binary=str(pprof))
+
+        subprocess.run(
+            ["bash", "-c", command.replace("/app/logs", str(logs))],
+            check=True,
+            capture_output=True,
+        )
+
+        return (logs / "server_heap_analysis_ts1.txt").read_text()
+
+    @pytest.mark.parametrize(
+        ("pprof_script", "status"),
+        [(None, 127), ('#!/bin/sh\necho "pprof: bad profile" >&2\nexit 1\n', 1)],
+        ids=["missing", "failing"],
+    )
+    def test_a_pprof_that_cannot_run_is_reported_in_the_analysis(
+        self, tmp_path, pprof_script, status
+    ):
+        analysis = self._analysis_with(tmp_path, pprof_script)
+
+        assert f"Failed to generate text report (pprof exit status {status})" in (
+            analysis
+        )
+
+    def test_a_successful_report_holds_only_what_pprof_writes_to_stdout(self, tmp_path):
+        analysis = self._analysis_with(
+            tmp_path,
+            '#!/bin/sh\necho "Using local file profile." >&2\n'
+            'echo "Total: 5.0 MB"\n',
+        )
+
+        assert analysis.count("Total: 5.0 MB") == 1
+        assert "Using local file" not in analysis
+        assert "Failed to generate" not in analysis
+
+    def test_without_a_dump_the_analysis_is_skipped(self, tmp_path):
+        logs = tmp_path / "logs"
+        logs.mkdir()
+        command = self._post_run(tmp_path)
+
+        subprocess.run(
+            ["bash", "-c", command.replace("/app/logs", str(logs))],
+            check=True,
+            capture_output=True,
+        )
+
+        assert not (logs / "server_heap_analysis_ts1.txt").exists()
+        assert (logs / "server_exec_env_setup.log").read_text() == (
+            f"Input file not found: {logs}/server_heap_profile_ts1.prof.0001.heap\n"
+        )
+
+
+DEFAULT_PRELOAD = (
+    "LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc_and_profiler.so.4:$LD_PRELOAD"
+)
+DEFAULT_INTERVAL = "HEAP_PROFILE_TIME_INTERVAL=10"
+LEAK_REPORT_PPROF = "PPROF_PATH=/usr/bin/google-pprof"
+
+
+class TestGperfHeapFieldsReachTheWrapper:
+    """Each heap field becomes its gperftools variable in the service's wrapper."""
+
+    def _wrapper(self, tmp_path, **fields):
+        service = _service_with(SimpleNamespace())
+        env = _set_up(tmp_path, service, GperfHeapConfig(**fields))
+        [write] = _wrapper_writes(service)
+        wrapper = write.split("<< 'EOF'\n", 1)[1].split("\nEOF\n", 1)[0]
+        assert wrapper == env.to_command(output_file=PROFILE_PREFIX) + ' "$@"'
+        return wrapper
+
+    def test_the_default_wrapper_sets_the_profile_the_preload_and_the_interval(
+        self, tmp_path
+    ):
+        assert self._wrapper(tmp_path) == (
+            f"env HEAPPROFILE={PROFILE_PREFIX} {DEFAULT_PRELOAD} "
+            f'{DEFAULT_INTERVAL} "$@"'
+        )
+
+    @pytest.mark.parametrize("interval", [None, 0])
+    def test_a_null_or_zero_time_interval_sets_none(self, tmp_path, interval):
+        assert self._wrapper(tmp_path, heap_profile_time_interval=interval) == (
+            f'env HEAPPROFILE={PROFILE_PREFIX} {DEFAULT_PRELOAD} "$@"'
+        )
+
+    def test_tcmalloc_library_is_the_preloaded_library(self, tmp_path):
+        wrapper = self._wrapper(tmp_path, tcmalloc_library="/opt/lib/libtcmalloc.so.4")
+
+        assert wrapper == (
+            f"env HEAPPROFILE={PROFILE_PREFIX} "
+            "LD_PRELOAD=/opt/lib/libtcmalloc.so.4:$LD_PRELOAD "
+            f'{DEFAULT_INTERVAL} "$@"'
+        )
+
+    def test_the_inuse_and_time_intervals_are_passed(self, tmp_path):
+        wrapper = self._wrapper(
+            tmp_path,
+            heap_profile_inuse_interval="1048576",
+            heap_profile_time_interval=30,
+        )
+
+        assert wrapper == (
+            f"env HEAPPROFILE={PROFILE_PREFIX} {DEFAULT_PRELOAD} "
+            'HEAP_PROFILE_INUSE_INTERVAL=1048576 HEAP_PROFILE_TIME_INTERVAL=30 "$@"'
+        )
+
+    @pytest.mark.parametrize(
+        "fields, heapcheck",
+        [
+            ({"enable_leak_check": True}, "normal"),
+            ({"enable_leak_check": True, "leak_check_at_exit": False}, "local"),
+            ({"enable_leak_check": True, "heap_check_type": "strict"}, "strict"),
+            (
+                {
+                    "enable_leak_check": True,
+                    "leak_check_at_exit": False,
+                    "heap_check_type": "draconian",
+                },
+                "draconian",
+            ),
+            ({"heap_check_type": "strict"}, "strict"),
+        ],
+    )
+    def test_the_leak_check_sets_heapcheck_and_an_explicit_type_wins(
+        self, tmp_path, fields, heapcheck
+    ):
+        wrapper = self._wrapper(tmp_path, **fields)
+
+        # PPROF_PATH lets the leak report name each frame.
+        assert wrapper == (
+            f"env HEAPPROFILE={PROFILE_PREFIX} {DEFAULT_PRELOAD} "
+            f'{DEFAULT_INTERVAL} HEAPCHECK={heapcheck} {LEAK_REPORT_PPROF} "$@"'
+        )
+
+    def test_leak_check_at_exit_alone_sets_no_heapcheck(self, tmp_path):
+        wrapper = self._wrapper(tmp_path, leak_check_at_exit=False)
+
+        assert "HEAPCHECK" not in wrapper
+        assert "PPROF_PATH" not in wrapper
+
+    def test_the_leak_report_runs_google_pprof_whatever_pprof_binary_names(
+        self, tmp_path
+    ):
+        wrapper = self._wrapper(
+            tmp_path, enable_leak_check=True, pprof_binary="/opt/bin/pprof"
+        )
+
+        assert f" HEAPCHECK=normal {LEAK_REPORT_PPROF} " in wrapper
+        assert "/opt/bin/pprof" not in wrapper
+
+    def test_the_mmap_options_are_passed(self, tmp_path):
+        wrapper = self._wrapper(tmp_path, profile_mmap=True, only_mmap_profile=True)
+
+        assert wrapper == (
+            f"env HEAPPROFILE={PROFILE_PREFIX} {DEFAULT_PRELOAD} "
+            f"{DEFAULT_INTERVAL} "
+            'HEAP_PROFILE_MMAP=true HEAP_PROFILE_ONLY_MMAP=true "$@"'
+        )
+
+
+class TestGperfHeapWarnsOfTheLeakCheck:
+    """A leak check warns once for each service it wraps, at setup."""
+
+    def _warnings(self, tmp_path, caplog, **fields):
+        """Set an IUT up, then a tester, as docker_compose does: one at a time."""
+        iut = SimpleNamespace(
+            service_name="picoquic_server",
+            role=ProtocolRole.SERVER,
+            run_cmd={"pre_run_cmds": [], "post_run_cmds": []},
+            environments={},
+            service_config_to_test=SimpleNamespace(
+                implementation=ImplementationConfig(name="picoquic", type="iut")
+            ),
+        )
+        tester = SimpleNamespace(
+            service_name="ivy_client",
+            role=ProtocolRole.CLIENT,
+            run_cmd={"pre_run_cmds": [], "post_run_cmds": []},
+            environments={},
+            service_config_to_test=SimpleNamespace(
+                implementation=ImplementationConfig(name="panther_ivy", type="testers")
+            ),
+        )
+        env = GperfHeapEnvironment(
+            GperfHeapConfig(**fields),
+            str(tmp_path),
+            "execution_environment",
+            "gperf_heap",
+            EventManager(),
+        )
+        # The environment's logger does not propagate, so caplog's handler is
+        # attached to it; caplog puts the level it sets back. A record that
+        # reaches the handler twice is counted once.
+        caplog.set_level(logging.WARNING, logger=env.logger.name)
+        env.logger.addHandler(caplog.handler)
+        try:
+            for service in (iut, tester):
+                env.setup_environment(
+                    services_managers=[service],
+                    test_config=MagicMock(spec=TestConfig),
+                    global_config=GlobalConfig(),
+                    timestamp="ts1",
+                    plugin_manager=MagicMock(),
+                )
+        finally:
+            env.logger.removeHandler(caplog.handler)
+        assert iut.run_cmd["pre_run_cmds"] and not tester.run_cmd["pre_run_cmds"]
+        records = {id(record): record for record in caplog.records}.values()
+        return [
+            record.getMessage()
+            for record in records
+            if record.name == env.logger.name and record.levelno >= logging.WARNING
+        ]
+
+    @pytest.mark.parametrize(
+        "fields, heapcheck",
+        [
+            ({"enable_leak_check": True}, "normal"),
+            ({"enable_leak_check": True, "leak_check_at_exit": False}, "local"),
+            ({"heap_check_type": "strict"}, "strict"),
+        ],
+    )
+    def test_the_leak_check_warns_once_naming_the_wrapped_service(
+        self, tmp_path, caplog, fields, heapcheck
+    ):
+        [warning] = self._warnings(tmp_path, caplog, **fields)
+
+        assert "picoquic_server" in warning
+        assert "ivy_client" not in warning
+        assert f"HEAPCHECK={heapcheck}" in warning
+        assert "exit with status 1" in warning
+        assert "ends the run early" in warning
+
+    def test_without_a_leak_check_nothing_warns(self, tmp_path, caplog):
+        assert self._warnings(tmp_path, caplog) == []

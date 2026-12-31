@@ -43,7 +43,6 @@ Usage:
 __version__ = "1.0.0"
 __author__ = "PANTHER Team"
 
-# Test configuration
 TEST_CONFIG = {
     "timeout": 300,  # 5 minutes default timeout
     "temp_dir_prefix": "panther_cli_test_",

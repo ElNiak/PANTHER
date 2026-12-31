@@ -1,7 +1,9 @@
+"""The service manager interface that every PANTHER service plugin implements."""
+
 import logging
 import os
 import shlex
-from abc import abstractmethod
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
@@ -9,17 +11,36 @@ import yaml
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from panther.config.core.models import ProtocolConfig
-from panther.core.command_processor import ShellCommand
+from panther.config.core.utils.sensitive_keys import (
+    is_sensitive_key,
+    mask_addresses,
+    secret_bearing_names,
+)
+from panther.core.command_processor import ShellCommand, masked_command_text
 from panther.core.events.service.emitter import ServiceEventEmitter
 from panther.core.observer.management.event_manager import EventManager
 from panther.core.utils import CommandEventMixin
 
 # PluginManager functionality now integrated into PluginManager
 from panther.plugins.plugin_interface import IPlugin
+from panther.plugins.services.command_templates import (
+    command_template_folder,
+    protocol_folder_name,
+)
 
 # Use TYPE_CHECKING to avoid circular imports
 if TYPE_CHECKING:
     from panther.plugins.plugin_manager import PluginManager
+
+# The environment keys PANTHER computes for a service, which win over the
+# service's YAML environment on an IUT
+_COMPUTED_ENVIRONMENT_KEYS = (
+    "ROLE",
+    "IS_CLIENT",
+    "PROOTPATH",
+    "ROOTPATH",
+    "MODEL_TYPE",
+)
 
 
 def quote_shell(s: str) -> str:
@@ -91,11 +112,18 @@ class IServiceManager(IPlugin, CommandEventMixin):
         role (str): Role of the service.
         environments (dict): Environment variables for the service.
         run_cmd (dict): Dictionary containing commands for various stages of service execution.
+        container_status (Optional[str]): The container's State.Status as last
+            read at teardown, or None when it was not read.
+        container_exit_code (Optional[int]): The container's State.ExitCode as
+            last read at teardown, kept only for an exited or dead container.
+        container_restart_count (Optional[int]): How many times Docker restarted
+            the container, as last read at teardown, or None when it was not read.
+        container_last_exit_code (Optional[int]): The code of the container's
+            last exit as last read at teardown, kept for a container between two
+            restarts too, or None while the container is up or has not started.
 
     Methods:
         render_commands(params, template_name): Renders a command using a Jinja2 template with the provided parameters.
-        get_service_name() -> str: Returns the name of the service.
-        initialize_commands(): Initializes the commands to be executed.
         generate_pre_compile_commands(): Generates pre-compile commands.
         generate_compile_commands(): Generates compile commands.
         generate_post_compile_commands(): Generates post-compile commands.
@@ -104,10 +132,23 @@ class IServiceManager(IPlugin, CommandEventMixin):
         generate_post_run_commands(): Generates post-run commands.
         get_implementation_name() -> str: Returns the name of the service implementation.
         is_tester() -> bool: Returns True if the service type is "testers".
-        prepare(plugin_manager: Optional[Any] = None): Abstract method to build the Docker image for the implementation.
-        generate_deployment_commands() -> str: Abstract method to generate deployment commands based on service parameters.
+        handle_event(event): Abstract; handles a dispatched event.
+        prepare(plugin_manager): Not defined here; managers that inherit
+            ServiceManagerDockerMixin get it from that mixin.
+        initialize_commands(): Not defined here; managers that inherit
+            ServiceManagerMixin get it from that mixin.
         get_output_patterns() -> List[Tuple[str, str]]: Returns service-specific output patterns.
+        record_container_state(status, exit_code, restart_count): Keeps the
+            container state read at teardown.
+        container_stop_details() -> Dict[str, Any]: Returns the exit code and
+            reason the stopped event reports for that state.
     """
+
+    # Class-level, so managers built without __init__ read "not read" too
+    container_status: Optional[str] = None
+    container_exit_code: Optional[int] = None
+    container_restart_count: Optional[int] = None
+    container_last_exit_code: Optional[int] = None
 
     def __init__(
         self,
@@ -122,6 +163,19 @@ class IServiceManager(IPlugin, CommandEventMixin):
             Any
         ] = None,  # Reference to parent test case for execution environment access
     ):
+        """Initialize the service manager from its service configuration.
+
+        Args:
+            service_config_to_test: The service's configuration in the test.
+            service_type: The service type ("iut" or "testers"), a string or
+                an enum member.
+            protocol: The protocol configuration the service runs.
+            implementation_name: The name of the service implementation.
+            event_manager: The event manager the service's events go to.
+            emitter_registry: The emitter registry, if the caller has one.
+            global_config: The experiment's global configuration.
+            test_case: The test case the service belongs to.
+        """
         super().__init__()
         CommandEventMixin.__init__(self)  # Initialize the CommandEventMixin
 
@@ -143,12 +197,16 @@ class IServiceManager(IPlugin, CommandEventMixin):
         # Always use lowercase in paths for consistency with directory structure
         service_type_path = self.service_type.lower()
 
+        self.templates_dir = command_template_folder(
+            service_type_path, protocol.name, implementation_name
+        )
+        protocol_folder = protocol_folder_name(
+            service_type_path, protocol.name, implementation_name
+        )
         if self.service_type_normalized == "TESTERS":
-            self.templates_dir = f"{os.path.dirname(__file__)}/{service_type_path}/{implementation_name}/templates/{protocol.name}/"
-            self.config_versions_dir = f"{os.path.dirname(__file__)}/{service_type_path}/{implementation_name}/version_configs/{protocol.name}/"
+            self.config_versions_dir = f"{os.path.dirname(__file__)}/{service_type_path}/{implementation_name}/version_configs/{protocol_folder}/"
         else:
-            self.templates_dir = f"{os.path.dirname(__file__)}/{service_type_path}/{protocol.name}/{implementation_name}/templates/"
-            self.config_versions_dir = f"{os.path.dirname(__file__)}/{service_type_path}/{protocol.name}/{implementation_name}/version_configs/"
+            self.config_versions_dir = f"{os.path.dirname(__file__)}/{service_type_path}/{protocol_folder}/{implementation_name}/version_configs/"
 
         if not os.path.isdir(self.templates_dir):
             self.logger.error(
@@ -204,14 +262,17 @@ class IServiceManager(IPlugin, CommandEventMixin):
         self.role = self.service_config_to_test.protocol.role
         self.environments = {}
 
-        # Load environment variables from version_config
+        # Load environment variables from version_config and the service's YAML
         self._load_version_environment_variables()
+        # After any override of the loader, so a tester's own writes count
+        self._warn_replaced_config_environment_variables()
 
         volumes = [
             "shared_logs:/app/sync_logs",
         ]
 
         self.volumes.extend(volumes)
+        self.volumes.extend(self._config_volumes())
 
         # Default output patterns for this service
         self._output_patterns = self._get_default_output_patterns()
@@ -242,8 +303,7 @@ class IServiceManager(IPlugin, CommandEventMixin):
         self.docker_image_tag = ""
 
     def set_test_context(self, test_name: str) -> None:
-        """
-        Set the test context for this service manager.
+        """Set the test context for this service manager.
 
         Args:
             test_name: Name of the test this service belongs to
@@ -254,8 +314,7 @@ class IServiceManager(IPlugin, CommandEventMixin):
         )
 
     def get_test_context(self) -> Optional[str]:
-        """
-        Get the test context for this service manager.
+        """Get the test context for this service manager.
 
         Returns:
             The test name this service belongs to, or None if not set
@@ -265,8 +324,12 @@ class IServiceManager(IPlugin, CommandEventMixin):
     def render_commands(
         self, params, template_name, command_args=None, env_vars=None, extra_fields=None
     ):
-        """
-        Renders a command using a Jinja2 template with the provided parameters.
+        """Renders a command using a Jinja2 template with the provided parameters.
+
+        The template is one of the service's protocol, from ``templates_dir``. A
+        plugin in PANTHER's package that renders its start command here sets
+        ``RENDERS_PROTOCOL_TEMPLATES`` to True in its config class: a protocol
+        that it has no such folder for is then refused at the load.
 
         Args:
             params: Dictionary containing regular parameters for template rendering.
@@ -278,11 +341,12 @@ class IServiceManager(IPlugin, CommandEventMixin):
         Returns:
             str: The rendered command string.
         """
-        self.logger.debug(
-            "Rendering command using template '%s' with parameters: %s",
-            template_name,
-            params,
-        )
+        if self.logger.isEnabledFor(logging.DEBUG):
+            self.logger.debug(
+                "Rendering command using template '%s' with parameters: %s",
+                template_name,
+                masked_command_text(params),
+            )
 
         # Register the quoting filters for shell and YAML
         self.jinja_env.filters["quote_shell"] = quote_shell
@@ -308,19 +372,31 @@ class IServiceManager(IPlugin, CommandEventMixin):
             command_str = command
 
         service_name = self.service_config_to_test.name
-        self.logger.debug("Generated command for '%s': %s", service_name, command_str)
+        if self.logger.isEnabledFor(logging.DEBUG):
+            self.logger.debug(
+                "Generated command for '%s': %s",
+                service_name,
+                masked_command_text(command_str),
+            )
         return command_str
 
-    def get_service_name(self) -> str:
-        return self.service_name
-
     def _load_version_environment_variables(self):
-        """
-        Load environment variables from version_config into self.environments.
+        """Load environment variables from version_config into self.environments.
 
         Extracts environment variables from the 'env' section of version_config
         and makes them available for Docker Compose environment generation.
         Also adds dynamic environment variables based on service role and configuration.
+        Every service whose ``protocol.role`` is not None gets ROLE (the
+        lowercase role) and IS_CLIENT, with or without a version_config; the
+        entrypoint writes its ``server_ready_<service>`` marker only when ROLE
+        is "server".
+
+        The layers, from earliest to latest (a later one wins): the version
+        file's ``env``; the service's YAML ``environment``; ROLE and
+        IS_CLIENT; then, only when a version_config is present, PROOTPATH and
+        ROOTPATH (the merged SOURCE_DIR, else /opt) and MODEL_TYPE. A version
+        file whose ``env`` is not a mapping (null or a list) is read as having
+        none, with a WARNING, and the later layers still apply.
         """
         try:
             self.logger.debug(
@@ -333,6 +409,8 @@ class IServiceManager(IPlugin, CommandEventMixin):
                 self.logger.debug(
                     f"No implementation config found for service {self.service_name}"
                 )
+                self._load_config_environment_variables()
+                self._load_role_environment_variables()
                 return
 
             version_config = getattr(impl_config, "version_config", None)
@@ -340,50 +418,60 @@ class IServiceManager(IPlugin, CommandEventMixin):
                 self.logger.debug(
                     f"No version_config found for service {self.service_name}"
                 )
+                self._load_config_environment_variables()
+                self._load_role_environment_variables()
                 return
 
-            # Extract environment variables from the 'env' section
+            # Extract environment variables from the 'env' section. An env
+            # that is not a mapping (an empty "env:" reads as None) is read as
+            # empty, so the YAML merge and the computed keys below still run.
             env_vars = version_config.get("env", {})
+            if not isinstance(env_vars, Mapping):
+                self.logger.warning(
+                    "The version configuration of service %s has an env that is "
+                    "not a mapping (%s); PANTHER reads it as empty",
+                    self.service_name,
+                    "null" if env_vars is None else type(env_vars).__name__,
+                )
+                env_vars = {}
             if not env_vars:
                 self.logger.debug(
                     f"No environment variables in version_config for service {self.service_name}"
                 )
                 # Don't return here - we still want to add dynamic variables
 
-            # Process environment variables, handling variable substitution
+            # Process environment variables, handling variable substitution.
+            # The DEBUG line masks the value of a sensitive name, that of a variable
+            # that takes in such a one, and the user part of an address.
+            secret_bearing = secret_bearing_names(env_vars.items())
             for env_name, env_value in env_vars.items():
+                hidden = is_sensitive_key(env_name) or env_name in secret_bearing
                 if isinstance(env_value, str):
                     # Handle $SOURCE_DIR substitution and other common patterns
                     processed_value = env_value.replace("$SOURCE_DIR", "/opt")
                     self.environments[env_name] = processed_value
                     self.logger.debug(
-                        f"Set environment variable {env_name}={processed_value} for service {self.service_name}"
+                        "Set environment variable %s=%s for service %s",
+                        env_name,
+                        "<masked>" if hidden else mask_addresses(processed_value),
+                        self.service_name,
                     )
                 else:
                     # Handle non-string values by converting to string
                     self.environments[env_name] = str(env_value)
                     self.logger.debug(
-                        f"Set environment variable {env_name}={env_value} for service {self.service_name}"
+                        "Set environment variable %s=%s for service %s",
+                        env_name,
+                        "<masked>" if hidden else mask_addresses(str(env_value)),
+                        self.service_name,
                     )
 
+            # The service's YAML environment beats the version file's env
+            self._load_config_environment_variables()
+
             # Add dynamic environment variables
-            # 1. IS_CLIENT based on service role
-            if hasattr(self.service_config_to_test, "protocol") and hasattr(
-                self.service_config_to_test.protocol, "role"
-            ):
-                role = self.service_config_to_test.protocol.role
-                # Handle both enum and string values for role
-                if hasattr(role, "value"):
-                    role_str = role.value.lower()
-                else:
-                    role_str = str(role).lower()
-                # Set IS_CLIENT: "1" for client role, "0" for server role
-                is_client = "1" if role_str == "client" else "0"
-                self.environments["IS_CLIENT"] = is_client
-                self.role = role_str  # Set the role attribute
-                self.logger.debug(
-                    f"Set IS_CLIENT={is_client} based on role '{role}' for service {self.service_name}"
-                )
+            # 1. ROLE and IS_CLIENT based on service role
+            self._load_role_environment_variables()
 
             # 2. PROOTPATH and ROOTPATH - these should match the processed SOURCE_DIR
             # If SOURCE_DIR was already set from version config, use its processed value
@@ -397,7 +485,7 @@ class IServiceManager(IPlugin, CommandEventMixin):
                 f"Set PROOTPATH={source_dir} and ROOTPATH={source_dir} for service {self.service_name}"
             )
 
-            if use_system_models := getattr(impl_config, "use_system_models", False):
+            if getattr(impl_config, "use_system_models", False):
                 # For system models, we might need different paths
                 self.environments["MODEL_TYPE"] = "system"
                 self.logger.debug(
@@ -418,114 +506,140 @@ class IServiceManager(IPlugin, CommandEventMixin):
                 f"Failed to load environment variables from version_config for service {self.service_name}: {e}"
             )
 
-    def _resolve_environment_variables(self, cmd_str: str) -> str:
-        """
-        Replace ${VAR} patterns with actual values from self.environments.
+    def _load_role_environment_variables(self):
+        """Set ROLE and IS_CLIENT in self.environments from ``protocol.role``.
 
-        Args:
-            cmd_str: Command string potentially containing ${VAR} patterns
+        ROLE is the lowercase role, whether ``protocol.role`` is a
+        ``ProtocolRole`` member or a str, and IS_CLIENT is "1" for a client and
+        "0" otherwise. The role attribute takes the same lowercase value. A
+        service whose ``protocol.role`` is None gets neither variable, and its
+        role attribute keeps the None that ``IServiceManager.__init__`` set,
+        which the ``role`` property reads as "client".
+
+        The guard for a configuration without ``protocol`` or without
+        ``protocol.role`` is never reached from ``IServiceManager.__init__``,
+        which reads ``service_config_to_test.protocol.role`` before it calls
+        ``_load_version_environment_variables``, the only caller of this
+        method. It is reached when this method, or
+        ``_load_version_environment_variables``, is called after
+        ``service_config_to_test`` was replaced by a configuration without
+        ``protocol`` or without ``protocol.role``.
+        """
+        if not (
+            hasattr(self.service_config_to_test, "protocol")
+            and hasattr(self.service_config_to_test.protocol, "role")
+        ):
+            return
+        role = self.service_config_to_test.protocol.role
+        if role is None:
+            return
+        # Handle both enum and string values for role
+        if hasattr(role, "value"):
+            role_str = role.value.lower()
+        else:
+            role_str = str(role).lower()
+        # Set IS_CLIENT: "1" for client role, "0" for server role
+        is_client = "1" if role_str == "client" else "0"
+        self.environments["ROLE"] = role_str
+        self.environments["IS_CLIENT"] = is_client
+        self.role = role_str  # Set the role attribute
+        self.logger.debug(
+            "Set ROLE=%s and IS_CLIENT=%s based on role '%s' for service %s",
+            role_str,
+            is_client,
+            role,
+            self.service_name,
+        )
+
+    def _config_environment(self) -> Dict[str, str]:
+        """Return the service's YAML ``environment`` with str values.
 
         Returns:
-            Command string with variables resolved
+            A new dict, empty when the configuration has no ``environment``
+            dict.
         """
-        if not isinstance(cmd_str, str):
-            return cmd_str
+        config_env = getattr(self.service_config_to_test, "environment", None)
+        if not isinstance(config_env, dict):
+            return {}
+        return {str(name): str(value) for name, value in config_env.items()}
 
-        # Replace ${VAR} patterns with values from self.environments
-        import re
+    def _config_volumes(self) -> List[str]:
+        """Return the service's YAML ``volumes`` with absolute host paths.
 
-        pattern = r"\$\{([^}]+)\}"
-
-        def replacer(match):
-            var_name = match.group(1)
-            if var_name in self.environments:
-                return self.environments[var_name]
-            # Keep original if not found
-            return match.group(0)
-
-        resolved = re.sub(pattern, replacer, cmd_str)
-
-        # Also handle $VAR patterns (without braces)
-        pattern2 = r"\$([A-Z_][A-Z0-9_]*)"
-
-        def replacer2(match):
-            var_name = match.group(1)
-            if var_name in self.environments:
-                return self.environments[var_name]
-            # Keep original if not found
-            return match.group(0)
-
-        resolved = re.sub(pattern2, replacer2, resolved)
-
-        return resolved
-
-    def _apply_network_substitutions(self, cmd_dict: Dict) -> Dict:
-        """
-        Apply environment variable substitutions to all command phases.
-
-        Args:
-            cmd_dict: Dictionary containing command phases
+        A host part that starts with '.', '~' or '/' is made absolute against
+        the directory panther runs from, '~' read as the user's home; the
+        container path and any ':mode' suffix stay as written. An entry with no
+        host part (an anonymous volume) is kept as written.
 
         Returns:
-            Dictionary with substitutions applied
+            A new list, empty when the configuration has no ``volumes`` list.
         """
-        if not self.environments:
-            # No substitutions to apply
-            return cmd_dict
+        config_volumes = getattr(self.service_config_to_test, "volumes", None)
+        if not isinstance(config_volumes, list):
+            return []
+        mounts = []
+        for volume in config_volumes:
+            host, separator, rest = str(volume).partition(":")
+            if separator and host.startswith((".", "~", "/")):
+                host = os.path.abspath(os.path.expanduser(host))
+            mounts.append(f"{host}{separator}{rest}")
+        return mounts
 
-        # Process each command phase
-        for phase in [
-            "pre_compile_cmds",
-            "compile_cmds",
-            "post_compile_cmds",
-            "pre_run_cmds",
-            "post_run_cmds",
-        ]:
-            if phase in cmd_dict and isinstance(cmd_dict[phase], list):
-                resolved_cmds = []
-                for cmd in cmd_dict[phase]:
-                    if isinstance(cmd, str):
-                        resolved_cmds.append(self._resolve_environment_variables(cmd))
-                    elif isinstance(cmd, ShellCommand):
-                        # Update the command string in ShellCommand
-                        cmd.command = self._resolve_environment_variables(cmd.command)
-                        resolved_cmds.append(cmd)
-                    else:
-                        resolved_cmds.append(cmd)
-                cmd_dict[phase] = resolved_cmds
+    def _load_config_environment_variables(self) -> None:
+        """Copy the service's YAML ``environment`` into ``self.environments``.
 
-        # Process run_cmd
-        if "run_cmd" in cmd_dict and isinstance(cmd_dict["run_cmd"], dict):
-            if "command_args" in cmd_dict["run_cmd"]:
-                if isinstance(cmd_dict["run_cmd"]["command_args"], str):
-                    cmd_dict["run_cmd"]["command_args"] = (
-                        self._resolve_environment_variables(
-                            cmd_dict["run_cmd"]["command_args"]
-                        )
-                    )
-                elif isinstance(cmd_dict["run_cmd"]["command_args"], list):
-                    cmd_dict["run_cmd"]["command_args"] = [
-                        (
-                            self._resolve_environment_variables(arg)
-                            if isinstance(arg, str)
-                            else arg
-                        )
-                        for arg in cmd_dict["run_cmd"]["command_args"]
-                    ]
+        A YAML value replaces the version file's value for the same name.
+        Unlike a version file's value, it gets no ``$SOURCE_DIR`` substitution:
+        the value kept here holds its ``$`` as written. Under Docker Compose,
+        Compose interpolates a ``$`` in the compose file from the docker compose
+        command's environment, which PANTHER fills from every service's
+        variables. The compose file leaves out a value that leads to a
+        variable that names itself, or to a name another service sets
+        otherwise. The entrypoint's shell then exports each text as written,
+        after those it refers to, expanding it in the container, and that is
+        what the process sees.
+        Shadow passes it to the process as written. The DEBUG line names the
+        keys, never their values.
+        """
+        config_env = self._config_environment()
+        if not config_env:
+            return
+        self.environments.update(config_env)
+        self.logger.debug(
+            "Set environment variables %s from the YAML environment of service %s",
+            ", ".join(config_env),
+            self.service_name,
+        )
 
-            # Also process environment variables in the run_cmd environment
-            if "environment" in cmd_dict["run_cmd"]:
-                for key, value in cmd_dict["run_cmd"]["environment"].items():
-                    if isinstance(value, str):
-                        cmd_dict["run_cmd"]["environment"][key] = (
-                            self._resolve_environment_variables(value)
-                        )
+    def _warn_replaced_config_environment_variables(self) -> None:
+        """Log one WARNING naming each YAML key whose value PANTHER replaced.
 
-        return cmd_dict
+        Only the keys PANTHER computes (ROLE, IS_CLIENT, PROOTPATH, ROOTPATH
+        and MODEL_TYPE) are checked, against the final ``self.environments``.
+        A key counts only when ``self.environments`` holds it with a value
+        that differs from the YAML one, so a key that a tester's own loader
+        writes back from its YAML, a path that is not computed without a
+        version_config, or a key the loader never wrote because it failed, is
+        not named. The line names keys, never values.
+        """
+        config_env = self._config_environment()
+        replaced = [
+            name
+            for name in _COMPUTED_ENVIRONMENT_KEYS
+            if name in config_env
+            and name in self.environments
+            and self.environments[name] != config_env[name]
+        ]
+        if replaced:
+            self.logger.warning(
+                "Service %s sets %s in its YAML environment; PANTHER replaces "
+                "each value with its own",
+                self.service_name,
+                ", ".join(replaced),
+            )
 
     def generate_pre_compile_commands(self) -> List[Union[str, ShellCommand]]:
-        """
-        Generates a list of shell commands to be executed before compilation.
+        """Generates a list of shell commands to be executed before compilation.
 
         Returns:
             list: A list of either string commands or ShellCommand objects if available
@@ -535,9 +649,7 @@ class IServiceManager(IPlugin, CommandEventMixin):
         return []
 
     def generate_compile_commands(self) -> List[Union[str, ShellCommand]]:
-        """
-        This method generates and returns a list of compile commands.
-        Generates compile commands.
+        """Generate and return a list of compile commands.
 
         Returns:
             list: An empty list representing the compile commands.
@@ -551,10 +663,11 @@ class IServiceManager(IPlugin, CommandEventMixin):
         return commands
 
     def generate_post_compile_commands(self) -> List[Union[str, ShellCommand]]:
-        """
-        Generate a list of post-compile commands.
+        """Generate a list of post-compile commands.
+
         This method returns an empty list of strings representing commands
         to be executed after the compilation process.
+
         Returns:
             List[str]: An empty list of post-compile commands.
         """
@@ -569,10 +682,11 @@ class IServiceManager(IPlugin, CommandEventMixin):
         return commands
 
     def generate_pre_run_commands(self) -> List[Union[str, ShellCommand]]:
-        """
-        Generates a list of pre-run commands.
+        """Generates a list of pre-run commands.
+
         This method returns an empty list of strings, which can be overridden by subclasses
         to provide specific pre-run commands required for their execution context.
+
         Returns:
             List[str]: An empty list of strings representing pre-run commands.
         """
@@ -585,8 +699,8 @@ class IServiceManager(IPlugin, CommandEventMixin):
         return commands
 
     def generate_run_command(self) -> Dict[str, Any]:
-        """
-        Generates a dictionary containing the run command configuration.
+        """Generates a dictionary containing the run command configuration.
+
         Returns:
             dict: A dictionary with the following keys:
             - "working_dir" (str): The working directory for the command.
@@ -615,9 +729,7 @@ class IServiceManager(IPlugin, CommandEventMixin):
         return run_cmd
 
     def generate_post_run_commands(self) -> List[Union[str, ShellCommand]]:
-        """
-        Generates post-run commands.
-        """
+        """Generates post-run commands."""
         # Emit command generation started event
         self.emit_command_generation_started("post_run")
         commands = []
@@ -629,18 +741,39 @@ class IServiceManager(IPlugin, CommandEventMixin):
         return commands
 
     def get_implementation_name(self) -> str:
+        """Return the name of the implementation this manager runs.
+
+        Returns:
+            str: The implementation name.
+        """
         return self.implementation_name
 
+    def get_supported_features(self) -> Dict[str, bool]:
+        """Return the feature flags of the implementation this manager runs.
+
+        Service bases override this with their implementation's flags; a
+        manager that declares none reports an empty dict. The deployment
+        metadata carries these flags under ``"features"``.
+
+        Returns:
+            Dict[str, bool]: Feature name to whether it is supported.
+        """
+        return {}
+
     def is_tester(self):
-        """
-        Returns True if this service is a tester (as opposed to an IUT implementation).
-        """
+        """Return True if this service is a tester, not an IUT implementation."""
         return self.service_type_normalized == "TESTERS"
 
     @property
     def role(self) -> str:
-        """Get the service role (client/server)."""
-        return self._role
+        """Get the service role (client/server).
+
+        Returns:
+            str: The configured role as it was set, or "client" when no role
+            is set.
+        """
+        role = getattr(self, "_role", None)
+        return "client" if role is None else role
 
     @role.setter
     def role(self, value) -> None:
@@ -660,97 +793,8 @@ class IServiceManager(IPlugin, CommandEventMixin):
         """Check if this service is a server."""
         return self.role.lower() == "server"
 
-    @abstractmethod
-    def generate_deployment_commands(self) -> str:
-        """
-        Generates deployment commands based on the service configuration
-        """
-        raise NotImplementedError()
-
-    def build_command_args(self, command_args):
-        """
-        Builds a list of command arguments with proper escaping
-
-        Args:
-            command_args: List of command arguments or a single string.
-                If a string is provided, it will be split on spaces, respecting quoted sections.
-
-        Returns:
-            list: A properly escaped list of command arguments
-        """
-        if command_args is None:
-            return []
-
-        if isinstance(command_args, str):
-            # Split the string on spaces, respecting quoted sections
-            try:
-                args = [arg for arg in shlex.split(command_args) if arg.strip()]
-                # Remove newline characters from each argument
-                args = [arg.replace("\n", "") for arg in args if arg is not None]
-            except ValueError as e:
-                self.logger.warning("Error splitting command: %s. Using as-is.", e)
-                args = [command_args]
-        elif isinstance(command_args, list):
-            # Ensure all items in the list are strings
-            args = [str(arg) for arg in command_args if arg is not None]
-        else:
-            args = [str(command_args)]
-
-        return args
-
-    def build_env_vars(self, env_dict):
-        """
-        Builds a dictionary of environment variables with proper escaping
-
-        Args:
-            env_dict: Dictionary of environment variables
-
-        Returns:
-            dict: A properly escaped dictionary of environment variables
-        """
-        if not isinstance(env_dict, dict):
-            self.logger.warning(
-                "Expected dict for env_vars, got %s. Using empty dict.", type(env_dict)
-            )
-            return {}
-
-        # Ensure all values are strings
-        return {k: str(v) for k, v in env_dict.items()}
-
-    def render_template_with_structured_args(
-        self,
-        template_name,
-        params=None,
-        command_args=None,
-        env_vars=None,
-        extra_fields=None,
-    ):
-        """
-        Renders a template with structured parameters for proper quoting
-
-        Args:
-            template_name: Name of the template file
-            params: Additional parameters to pass to the template
-            command_args: List of command arguments or a string to be split
-            env_vars: Dictionary of environment variables
-            extra_fields: String with additional YAML fragments
-
-        Returns:
-            str: The rendered template with properly quoted values
-        """
-        params = params or {}
-        processed_args = (
-            self.build_command_args(command_args) if command_args is not None else None
-        )
-        processed_env = self.build_env_vars(env_vars) if env_vars is not None else None
-
-        return self.render_commands(
-            params, template_name, processed_args, processed_env, extra_fields
-        )
-
     def set_event_manager(self, event_manager: EventManager):
-        """
-        Set the event manager for this service manager.
+        """Set the event manager for this service manager.
 
         Args:
             event_manager: The event manager to set
@@ -759,8 +803,7 @@ class IServiceManager(IPlugin, CommandEventMixin):
         self.event_emitter = ServiceEventEmitter(event_manager)
 
     def _do_prepare(self, plugin_manager: "Optional[PluginManager]" = None):
-        """
-        Prepare the service with proper event notifications.
+        """Prepare the service with proper event notifications.
 
         Args:
             plugin_manager: Plugin manager for creating dependencies
@@ -844,11 +887,12 @@ class IServiceManager(IPlugin, CommandEventMixin):
             raise
 
     def stop(self):
-        """
-        Stop the service.
+        """Stop the service.
 
         This default implementation just handles event notification.
         Subclasses should override _do_stop to implement actual stop logic.
+        The stopped event carries the container exit code and reason that
+        container_stop_details returns; a failed stop keeps its own reason.
         """
         self.logger.debug("Stopping service %s", self.service_name)
 
@@ -866,10 +910,12 @@ class IServiceManager(IPlugin, CommandEventMixin):
             # Actual stop logic should be implemented in _do_stop
             result = self._do_stop()
 
-            # Notify success
+            # Notify success, with the container's exit code and reason when
+            # its state was read
             details = {
                 "implementation": self.implementation_name,
                 "clean_shutdown": True,
+                **self.container_stop_details(),
             }
             self.notify_service_stopped(True, details)
 
@@ -881,15 +927,87 @@ class IServiceManager(IPlugin, CommandEventMixin):
                 "implementation": self.implementation_name,
                 "exception_type": type(e).__name__,
             }
-            self.notify_service_stopped(False, details)
+            # The stopped event keeps the stop failure as its reason and carries
+            # the container's exit code when one was read
+            self.notify_service_stopped(
+                False,
+                {
+                    **details,
+                    "exit_code": self.container_stop_details().get("exit_code"),
+                },
+            )
             self.notify_service_error(
                 error_type="stop_failed", error_message=str(e), details=details
             )
             raise
 
-    def _do_stop(self):
+    def record_container_state(
+        self,
+        status: Optional[str],
+        exit_code: Optional[int],
+        restart_count: Optional[int] = None,
+    ) -> None:
+        """Keep the container state read for this service at teardown.
+
+        The exit code is kept only for a container that has exited or is dead,
+        and only when it is an integer that is not a boolean; a running
+        container has no exit code yet. ``container_last_exit_code`` keeps it
+        for every container that has started and is not up, one Docker is about
+        to restart included. The restart count is kept when it is an integer that
+        is not a boolean. Recording ``None`` as the status clears an earlier
+        reading.
+
+        Args:
+            status: The container's ``State.Status``, or None when nothing was
+                read.
+            exit_code: The container's ``State.ExitCode``, or None.
+            restart_count: The container's ``RestartCount``, or None.
         """
-        Perform the actual service stop work.
+        if not isinstance(exit_code, int) or isinstance(exit_code, bool):
+            exit_code = None
+        self.container_status = status
+        self.container_exit_code = exit_code if status in ("exited", "dead") else None
+        # ExitCode is 0 before the first exit, and Docker resets it at a start
+        self.container_last_exit_code = (
+            exit_code if status not in (None, "created", "running", "paused") else None
+        )
+        self.container_restart_count = (
+            restart_count
+            if status is not None
+            and isinstance(restart_count, int)
+            and not isinstance(restart_count, bool)
+            else None
+        )
+
+    def container_stop_details(self) -> Dict[str, Any]:
+        """Return the exit code and reason the stopped event reports.
+
+        Returns:
+            An empty dict when no container state was read. Otherwise a dict
+            with ``exit_code`` (the container's code, or None while it has
+            none) and ``reason``: "Container <status> with code <code>" for an
+            exited or dead container with an integer code (not a boolean),
+            "Container still running at teardown" for a running one, and
+            "Container in state <status> at teardown" otherwise.
+        """
+        status = self.container_status
+        if status is None:
+            return {}
+        exit_code = self.container_exit_code
+        if exit_code is not None:
+            return {
+                "exit_code": exit_code,
+                "reason": f"Container {status} with code {exit_code}",
+            }
+        if status == "running":
+            return {"exit_code": None, "reason": "Container still running at teardown"}
+        return {
+            "exit_code": None,
+            "reason": f"Container in state {status} at teardown",
+        }
+
+    def _do_stop(self):
+        """Perform the actual service stop work.
 
         To be implemented by subclasses. The default implementation just returns True.
 
@@ -903,8 +1021,7 @@ class IServiceManager(IPlugin, CommandEventMixin):
         return True
 
     def _get_default_output_patterns(self) -> List[Tuple[str, str]]:
-        """
-        Get default output patterns based on service type and protocol.
+        """Get default output patterns based on service type and protocol.
 
         Returns:
             List of (output_type, filename_pattern) tuples
@@ -937,8 +1054,7 @@ class IServiceManager(IPlugin, CommandEventMixin):
         return base_patterns
 
     def _get_protocol_specific_patterns(self, protocol: str) -> List[Tuple[str, str]]:
-        """
-        Get protocol-specific output patterns.
+        """Get protocol-specific output patterns.
 
         Args:
             protocol: Protocol name (e.g., 'quic', 'tcp', 'http')
@@ -976,8 +1092,7 @@ class IServiceManager(IPlugin, CommandEventMixin):
         return protocol_patterns.get(protocol.lower(), [])
 
     def get_output_patterns(self) -> List[Tuple[str, str]]:
-        """
-        Get output patterns for this service.
+        """Get output patterns for this service.
 
         This method can be overridden by subclasses to provide custom patterns.
 
@@ -988,33 +1103,8 @@ class IServiceManager(IPlugin, CommandEventMixin):
         """
         return self._output_patterns
 
-    def add_output_pattern(self, output_type: str, filename_pattern: str):
-        """
-        Add a custom output pattern for this service.
-
-        Args:
-            output_type: Type/category of the output
-            filename_pattern: File pattern (can include {service_name} placeholder)
-        """
-        self._output_patterns.append((output_type, filename_pattern))
-        self.logger.debug(f"Added output pattern: {output_type} -> {filename_pattern}")
-
-    def configure_environment_outputs(self, env_type: str) -> None:
-        """
-        Configure output patterns based on the environment type.
-
-        This method allows services to customize their output patterns based on
-        which execution environment they're running in.
-
-        Args:
-            env_type: Type of execution environment (e.g., 'strace', 'memcheck', 'gperf')
-        """
-        # Override in subclasses to add environment-specific outputs
-        pass
-
     def get_additional_output_discovery_patterns(self) -> Dict[str, List[str]]:
-        """
-        Get additional patterns for discovering outputs not covered by standard patterns.
+        """Get additional patterns for discovering outputs not covered by standard patterns.
 
         Override this in subclasses to provide custom discovery patterns.
 
@@ -1024,8 +1114,7 @@ class IServiceManager(IPlugin, CommandEventMixin):
         return {}
 
     def get_output_file_paths(self, log_base_path: str = "/app/logs") -> Dict[str, str]:
-        """
-        Get the actual output file paths that will be used by this service.
+        """Get the actual output file paths that will be used by this service.
 
         This method converts output patterns into concrete file paths that can be
         used in entrypoint scripts for redirecting output.
@@ -1054,8 +1143,7 @@ class IServiceManager(IPlugin, CommandEventMixin):
         return output_paths
 
     def get_standard_redirections(self) -> Dict[str, str]:
-        """
-        Get standard I/O redirections for command execution.
+        """Get standard I/O redirections for command execution.
 
         Returns:
             Dict with 'stdout' and 'stderr' paths, or empty dict if using defaults

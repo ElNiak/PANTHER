@@ -80,7 +80,7 @@ def create_time_string_validator(
         Validator function for time string conversion
 
     Example:
-        @validator('stop_time', pre=True)
+        @field_validator('stop_time', mode='before')
         time_validator = create_time_string_validator(default_unit="s")
     """
     if valid_units is None:

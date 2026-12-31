@@ -1,5 +1,4 @@
-"""
-Comprehensive tests for the fast-fail implementation in PANTHER.
+"""Comprehensive tests for the fast-fail implementation in PANTHER.
 
 This module tests the actual fast-fail system implementation including:
 - FastFailHandler
@@ -9,8 +8,7 @@ This module tests the actual fast-fail system implementation including:
 """
 
 import logging
-from typing import Optional
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -30,6 +28,16 @@ from panther.core.exceptions.fast_fail import (
     PluginLoadException,
     ServiceStartException,
 )
+
+
+def _fields(error):
+    """Return what the handler's copy of an error shares with the error.
+
+    The handler keeps a copy of an error without its traceback; the copy has
+    the error's class, arguments and attributes (severity, category, context
+    and timestamp).
+    """
+    return type(error), error.args, vars(error)
 
 
 class TestPantherException:
@@ -172,7 +180,7 @@ class TestFastFailHandler:
 
         assert exc_info.value == error
         assert handler.error_count == 1
-        assert handler.critical_error == error
+        assert _fields(handler.critical_error) == _fields(error)
         handler.logger.critical.assert_called_once()
 
     def test_handle_error_critical_disabled(self):
@@ -361,40 +369,28 @@ class TestErrorHandlerMixinIntegration:
             mock_handle.assert_called_once()
             assert mock_handle.call_args[0][0] == error
 
-    def test_safe_execute_with_fast_fail(self, test_instance):
-        """Test safe_execute integration with fast-fail."""
+    def test_handle_error_names_the_component_in_a_converted_error(self, test_instance):
+        """A converted error's context names the failing class."""
+        error = ValueError("Test error")
 
-        def failing_operation():
-            raise ValueError("Operation failed")
+        with patch.object(
+            test_instance.fast_fail_handler, "handle_error"
+        ) as mock_handle:
+            mock_handle.return_value = True
 
-        result = test_instance.safe_execute(
-            failing_operation,
-            "test operation",
-            error_return="error",
-            severity=ErrorSeverity.MEDIUM,
-            category=ErrorCategory.COMMAND_EXECUTION,
-        )
+            test_instance.handle_error(
+                error,
+                "test operation",
+                reraise=False,
+                additional_context={"step": 3},
+            )
 
-        assert result == "error"
-        assert test_instance.fast_fail_handler.error_count == 1
-
-    def test_with_error_handling_decorator(self, test_instance):
-        """Test with_error_handling decorator with fast-fail."""
-
-        @test_instance.with_error_handling(
-            "test method",
-            severity=ErrorSeverity.LOW,
-            category=ErrorCategory.COMMAND_EXECUTION,
-            reraise=False,
-            error_return="failed",
-        )
-        def test_method():
-            raise RuntimeError("Method failed")
-
-        result = test_method()
-
-        assert result == "failed"
-        assert test_instance.fast_fail_handler.error_count == 1
+        panther_error = mock_handle.call_args[0][0]
+        assert panther_error.context == {
+            "operation": "test operation",
+            "component": "TestClass",
+            "additional_context": {"step": 3},
+        }
 
 
 class TestExperimentExceptionsIntegration:
@@ -457,7 +453,7 @@ class TestFastFailScenarios:
         with pytest.raises(DockerBuildException) as exc_info:
             handler.handle_error(error, raise_on_critical=True)
 
-        assert handler.critical_error == error
+        assert _fields(handler.critical_error) == _fields(error)
         assert exc_info.value.should_terminate() is True
 
     def test_plugin_cascade_failure(self):
@@ -517,7 +513,7 @@ class TestFastFailScenarios:
             handler.handle_error(critical_error, raise_on_critical=True)
 
         assert handler.error_count == 3
-        assert handler.critical_error == critical_error
+        assert _fields(handler.critical_error) == _fields(critical_error)
 
 
 if __name__ == "__main__":

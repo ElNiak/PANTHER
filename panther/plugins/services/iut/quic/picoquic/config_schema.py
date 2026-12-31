@@ -6,7 +6,6 @@ from pydantic import Field
 
 from panther.config.core.models.service import (
     ImplementationConfig,
-    ImplementationType,
     ProtocolConfig,
     ServiceConfig,
     VersionBase,
@@ -59,6 +58,9 @@ class PicoquicConfig(ServiceConfig):
               role: server
     """
 
+    # The start command is rendered from the templates of the service's protocol
+    RENDERS_PROTOCOL_TEMPLATES: ClassVar[bool] = True
+
     VERSION_CLASS: ClassVar[Optional[type]] = PicoquicVersion
 
     # Override required fields with plugin-specific defaults
@@ -79,12 +81,3 @@ class PicoquicConfig(ServiceConfig):
 
     # QUIC-specific parameters
     alpn: Optional[str] = Field(default=None, description="ALPN protocol identifier")
-    initial_rtt: Optional[int] = Field(
-        default=None, description="Initial RTT in milliseconds"
-    )
-    max_stream_data: Optional[int] = Field(
-        default=None, description="Maximum stream data in bytes"
-    )
-    max_data: Optional[int] = Field(
-        default=None, description="Maximum connection data in bytes"
-    )

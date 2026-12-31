@@ -2,6 +2,7 @@
 
 import logging
 import re
+import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, List, Optional
@@ -11,20 +12,62 @@ from colorlog import ColoredFormatter
 from panther.config.core.models.experiment import TestConfig
 from panther.config.core.models.global_config import GlobalConfig
 from panther.core.exceptions.fast_fail import FastFailHandler, TimeoutCascadeException
-from panther.core.observer.factory import (
-    create_logger,
-    create_metrics,
-    create_storage,
-    get_observer_factory,
-)
-from panther.core.observer.impl.experiment_observer import ExperimentObserver
 from panther.core.observer.management.event_manager import EventManager
 from panther.core.test_cases.test_interface_impl import ITestCase
+from panther.core.utils.logger_factory import (
+    LoggerFactory,
+    _LogFileHandler,
+    _RebindingConsoleHandler,
+    _stream_is_closed,
+    level_number,
+)
 from panther.plugins.plugin_manager import PluginManager
+
+
+class _StderrConsoleHandler(_RebindingConsoleHandler):
+    """A test case's console handler: on stderr, moved off a stream that closes.
+
+    It writes to the ``sys.stderr`` it was made with, as a plain
+    ``logging.StreamHandler`` does, until that stream is closed or detached,
+    as the error output of an in-process CLI run is once the run ends. Then,
+    like the logger factory's console handlers, its next record moves it to
+    the console stream, which for this handler is stderr: the stream
+    ``LoggerFactory.console_to`` was given while that block runs, or else
+    ``sys.stderr``. From then on it follows that stream. A handler whose
+    stream never closes is never moved. It carries no ``_panther_factory``
+    mark, so the logger factory handles it as the test case's own handler,
+    as it did the plain stream handler it replaces.
+    """
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Write the record, first moving to the console stream when it must.
+
+        Args:
+            record: The record to write.
+        """
+        if self._follows_console or _stream_is_closed(self.stream):
+            target = LoggerFactory._console_stream or sys.stderr
+            if (
+                target is not None
+                and not _stream_is_closed(target)
+                and target is not self.stream
+            ):
+                self.stream = target
+                self._follows_console = True
+        # Skip the parent's emit, whose console stream is stdout
+        logging.StreamHandler.emit(self, record)
 
 
 class TestCaseBase(ITestCase):
     """Base class providing core initialization and configuration for test cases."""
+
+    # Which run of its test this case is, counted from 1, how many runs the
+    # test's ``iterations`` asks for, and that test as it is configured. The
+    # experiment manager sets them once the case is built; a service manager
+    # reads the numbers from its ``test_case``
+    replay_number: int = 1
+    replay_count: int = 1
+    configured_test: Optional[TestConfig] = None
 
     def __init__(  # noqa: D107
         self,
@@ -61,7 +104,7 @@ class TestCaseBase(ITestCase):
         else:
             level_name = str(self.global_config.logging.level).upper()
 
-        self.log_level = getattr(logging, level_name, logging.INFO)
+        self.log_level = level_number(level_name, default=logging.INFO)
         self.log_format = self.global_config.logging.format
 
         # Test identification
@@ -121,7 +164,11 @@ class TestCaseBase(ITestCase):
         self.logger = logging.getLogger(self.test_name)
         self.logger.setLevel(self.log_level)
 
-        # Configure formatter based on color preference
+        # The log files are plain. The console's lines have colors, by preference,
+        # while its stream is a terminal
+        plain_formatter = logging.Formatter(
+            self.log_format, datefmt="%Y-%m-%d %H:%M:%S"
+        )
         if getattr(self.global_config.logging, "enable_colors", True):
             formatter = ColoredFormatter(
                 "%(log_color)s" + self.log_format,
@@ -137,7 +184,7 @@ class TestCaseBase(ITestCase):
                 style="%",
             )
         else:
-            formatter = logging.Formatter(self.log_format, datefmt="%Y-%m-%d %H:%M:%S")
+            formatter = plain_formatter
 
         if not self.logger.hasHandlers():
             # Prevent duplicate handlers if logger is already configured
@@ -149,14 +196,17 @@ class TestCaseBase(ITestCase):
         # Create file handler for logging
         self.test_experiment_dir.mkdir(parents=True, exist_ok=True)
         self.logger.debug("Creating log directory at '%s'", self.test_experiment_dir)
-        file_handler = logging.FileHandler(self.test_experiment_dir / "test.log")
+        # The file is closed between two tests; when it cannot be opened again,
+        # the line is lost with a note, not the code that wrote it
+        file_handler = _LogFileHandler(self.test_experiment_dir / "test.log")
         file_handler.setLevel(self.log_level)
-        file_handler.setFormatter(formatter)
+        file_handler.setFormatter(plain_formatter)
 
-        # Add console handler for colored output
-        console_handler = logging.StreamHandler()
+        # Add console handler for colored output, on stderr; it moves off a
+        # stream that closes, such as an in-process CLI run's
+        console_handler = _StderrConsoleHandler(sys.stderr)
         console_handler.setLevel(self.log_level)
-        console_handler.setFormatter(formatter)
+        console_handler.setFormatter(formatter, plain=plain_formatter)
 
         # Add both handlers to the logger
         self.logger.addHandler(file_handler)
@@ -164,9 +214,7 @@ class TestCaseBase(ITestCase):
 
         # Add file handler if specified
         if hasattr(self.global_config.logging, "file_path"):
-            file_handler = logging.FileHandler(
-                self.test_experiment_dir / "test_case.log"
-            )
+            file_handler = _LogFileHandler(self.test_experiment_dir / "test_case.log")
             file_handler.setLevel(self.log_level)
             file_handler.setFormatter(logging.Formatter(self.log_format))
             self.logger.addHandler(file_handler)
@@ -201,9 +249,6 @@ class TestCaseBase(ITestCase):
             enabled=fast_fail_enabled, logger=self.logger
         )
 
-        # Keep backward compatibility
-        self._fail_on_error = fast_fail_enabled
-
         self.logger.debug(
             "Initialized fast-fail handler for test '%s': enabled=%s",
             test_config.name,
@@ -211,7 +256,22 @@ class TestCaseBase(ITestCase):
         )
 
     def _check_timeout_cascade(self, service_name: str) -> None:
-        """Check for timeout cascade and raise exception if detected."""
+        """Check for timeout cascade and raise exception if detected.
+
+        With the global configuration's ``fast_fail.timeout_cascades`` false
+        the check is skipped: the timeout is not recorded and nothing is
+        raised. Nothing in PANTHER calls this check yet, so neither value
+        changes a run.
+
+        Args:
+            service_name: The service whose run timed out.
+
+        Raises:
+            TimeoutCascadeException: If the timeouts of the last five minutes
+                reach ``fast_fail.timeout_cascade_threshold``.
+        """
+        if not self.global_config.fast_fail.timeout_cascades:
+            return
         now = datetime.now()
         self.timeout_history.append((now, service_name))
 

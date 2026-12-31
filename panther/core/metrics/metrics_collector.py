@@ -36,9 +36,10 @@ and operational health across the entire PANTHER testing lifecycle.
 **Thread Safety Implementation**:
 ```
 MetricsCollector
-├── metrics_lock (RLock)     # Protects metrics list
-├── timers_lock (RLock)      # Protects active timers dict
-└── collection_thread        # Optional background monitoring
+├── metrics_lock (Lock)       # Protects metrics list
+├── timers_lock (Lock)        # Protects active timers dict
+├── _collection_lock (RLock)  # Protects the collection thread's start and stop
+└── collection_thread         # Optional background monitoring
 ```
 
 **Integration Points**:
@@ -74,7 +75,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from panther.core.metrics.enums import MetricType, Phase
 from panther.core.utils.logging_mixin import LoggerMixin
@@ -147,6 +148,19 @@ class Metric:
         labels: Optional[Dict[str, str]] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ):
+        """Initialize a metric record.
+
+        Args:
+            name: Metric name
+            metric_type: Kind of metric
+            value: Recorded value
+            timestamp: Time the value was recorded, in seconds since the epoch
+            phase: Experiment phase
+            test_case: Test case name
+            component: Component name
+            labels: Additional labels; None gives an empty dict
+            metadata: Additional metadata; None gives an empty dict
+        """
         self.name = name
         self.metric_type = metric_type
         self.value = value
@@ -160,8 +174,7 @@ class Metric:
 
 @dataclass
 class TimingContext:
-    """
-    Context manager data structure for timing operations.
+    """Context manager data structure for timing operations.
 
     Stores metadata for active timing operations, supporting both manual
     timer management and automatic context manager patterns.
@@ -188,8 +201,7 @@ class TimingContext:
 
 
 class MetricsCollector(LoggerMixin):
-    """
-    Central metrics collection system for PANTHER experiments.
+    """Central metrics collection system for PANTHER experiments.
 
     Provides comprehensive metrics collection, monitoring, and analysis capabilities
     for PANTHER experiment execution. Implements sophisticated patterns for performance
@@ -261,12 +273,14 @@ class MetricsCollector(LoggerMixin):
     def __init__(
         self, experiment_name: str, output_dir: Path, collection_interval: float = 5.0
     ):
-        """
-        Initialize the metrics collector.
+        """Initialize the metrics collector.
 
         Args:
             experiment_name: Name of the experiment
-            output_dir: Directory where metrics will be stored
+            output_dir: Directory the collector keeps as ``output_dir``; it
+                writes nothing there and makes no folder (the experiment's
+                cleanup exports the metrics to the experiment directory)
+            collection_interval: Seconds between background collection passes
         """
         super().__init__()
         self.experiment_name = experiment_name
@@ -277,18 +291,23 @@ class MetricsCollector(LoggerMixin):
         self.metrics_lock = threading.Lock()
         self.timers_lock = threading.Lock()
 
-        # Thread management
+        # Thread management. Each start makes a stop event of its own, which
+        # its thread reads, so a thread that outlives a stop stays stopped
+        # when collection starts again. The lock covers a start's and a stop's
+        # look at the flag and their change of the flag and the event, so calls
+        # from two threads at once cannot leave a thread whose event no stop
+        # would set. It is re-entrant, since a signal handler may stop
+        # collection on the thread that is inside a start; any other stop waits
+        # for the thread only after it has released the lock
+        self._collection_lock = threading.RLock()
         self.collection_thread = None
         self.collection_running = False
+        self._collection_stopped = threading.Event()
         self.collection_interval = collection_interval
 
         # Initialize experiment start time
         self.experiment_start_time = time.time()
         self._finalized = False
-
-        # Create metrics output directory
-        self.metrics_dir = output_dir / "metrics"
-        self.metrics_dir.mkdir(parents=True, exist_ok=True)
 
         # Record experiment start
         self.record_metric(
@@ -304,43 +323,90 @@ class MetricsCollector(LoggerMixin):
         )
 
     def start_collection_thread(self, interval: float = 1.0):
-        """
-        Start metrics collection in a separate thread.
+        """Start metrics collection in a separate thread.
 
         Args:
             interval: Collection interval in seconds
+
+        Raises:
+            RuntimeError: If the thread cannot be started; collection is then
+                off, and a later call starts it.
         """
-        if self.collection_running:
+        with self._collection_lock:
+            already_running = self.collection_running
+            if not already_running:
+                self.collection_interval = interval
+                stopped = threading.Event()
+                self._collection_stopped = stopped
+                self.collection_running = True
+                self.collection_thread = threading.Thread(
+                    target=self._collection_loop,
+                    args=(stopped,),
+                    daemon=True,
+                    name="MetricsCollector",
+                )
+                try:
+                    self.collection_thread.start()
+                except Exception:
+                    # No thread runs: left on, the flag would make every later
+                    # start return at once
+                    self.collection_running = False
+                    raise
+
+        if already_running:
             self.logger.warning("Metrics collection thread is already running")
             return
 
-        self.collection_interval = interval
-        self.collection_running = True
-        self.collection_thread = threading.Thread(
-            target=self._collection_loop, daemon=True, name="MetricsCollector"
-        )
-        self.collection_thread.start()
         self.logger.info(
             "Metrics collection thread started with interval %ss", interval
         )
 
     def stop_collection_thread(self):
         """Stop the metrics collection thread."""
-        if not self.collection_running:
-            self.logger.debug("No metrics collection thread to stop")
-            return
+        finish = self.begin_stop()
+        finish()
 
-        self.collection_running = False
-        if self.collection_thread and self.collection_thread.is_alive():
-            self.collection_thread.join(timeout=self.collection_interval + 1)
+    def begin_stop(self) -> Callable[[], None]:
+        """Tell the collection thread to end, without waiting for it.
 
-        self.logger.info("Metrics collection thread stopped")
+        A caller that holds a lock of its own calls this under it, and the
+        returned function once it has released it. A start that comes in between
+        makes a thread of its own, which this stop neither ends nor waits for.
 
-    def _collection_loop(self):
-        """Background loop for periodic metrics collection."""
+        Returns:
+            The rest of the stop: it waits for the thread, at most the
+            collection interval plus one second, and logs that collection
+            stopped. When none was running, it only says so at DEBUG.
+        """
+        with self._collection_lock:
+            was_running = self.collection_running
+            thread = self.collection_thread
+            interval = self.collection_interval
+            if was_running:
+                self.collection_running = False
+                self._collection_stopped.set()
+
+        def finish() -> None:
+            if not was_running:
+                self.logger.debug("No metrics collection thread to stop")
+                return
+            if thread and thread.is_alive():
+                thread.join(timeout=interval + 1)
+            self.logger.info("Metrics collection thread stopped")
+
+        return finish
+
+    def _collection_loop(self, stopped: threading.Event):
+        """Background loop for periodic metrics collection.
+
+        Args:
+            stopped: The stop event of the start that made this loop; the loop
+                ends once it is set, even if collection has started again
+                meanwhile.
+        """
         self.logger.debug("Metrics collection loop started")
 
-        while self.collection_running:
+        while not stopped.is_set():
             start_time = time.time()
 
             try:
@@ -357,7 +423,7 @@ class MetricsCollector(LoggerMixin):
 
             # Sleep in small increments to allow quick shutdown
             sleep_time = 0
-            while sleep_time < sleep_duration and self.collection_running:
+            while sleep_time < sleep_duration and not stopped.is_set():
                 time.sleep(min(0.1, sleep_duration - sleep_time))
                 sleep_time += 0.1
 
@@ -409,8 +475,7 @@ class MetricsCollector(LoggerMixin):
         labels: Optional[Dict[str, str]] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """
-        Record a metric with thread-safe storage.
+        """Record a metric with thread-safe storage.
 
         Args:
             name: Metric name
@@ -449,8 +514,7 @@ class MetricsCollector(LoggerMixin):
         component: Optional[str] = None,
         labels: Optional[Dict[str, str]] = None,
     ) -> None:
-        """
-        Start a timing operation.
+        """Start a timing operation.
 
         Args:
             name: Timer name
@@ -488,8 +552,7 @@ class MetricsCollector(LoggerMixin):
         test_case: Optional[str] = None,
         component: Optional[str] = None,
     ) -> Optional[float]:
-        """
-        Stop a timing operation and record the duration.
+        """Stop a timing operation and record the duration.
 
         Args:
             name: Timer name
@@ -538,29 +601,10 @@ class MetricsCollector(LoggerMixin):
         component: Optional[str] = None,
         labels: Optional[Dict[str, str]] = None,
     ):
-        """
-        Context manager for timing operations.
+        """Context manager for timing operations.
 
         Usage:
             with collector.timing_context("operation_name"):
-                # Timed operation
-                pass
-        """
-        return TimingContextManager(self, name, phase, test_case, component, labels)
-
-    def time_operation(
-        self,
-        name: str,
-        phase: Optional[Phase] = None,
-        test_case: Optional[str] = None,
-        component: Optional[str] = None,
-        labels: Optional[Dict[str, str]] = None,
-    ):
-        """
-        Context manager for timing operations.
-
-        Usage:
-            with collector.time_operation("operation_name"):
                 # Timed operation
                 pass
         """
@@ -575,8 +619,7 @@ class MetricsCollector(LoggerMixin):
         component: Optional[str] = None,
         labels: Optional[Dict[str, str]] = None,
     ) -> None:
-        """
-        Increment a counter metric.
+        """Increment a counter metric.
 
         Args:
             name: Counter name
@@ -605,38 +648,7 @@ class MetricsCollector(LoggerMixin):
         component: Optional[str] = None,
         labels: Optional[Dict[str, str]] = None,
     ) -> None:
-        """
-        Record a gauge metric (point-in-time value).
-
-        Args:
-            name: Gauge name
-            value: Gauge value
-            phase: Experiment phase
-            test_case: Test case name
-            component: Component name
-            labels: Additional labels
-        """
-        self.record_metric(
-            name=name,
-            metric_type=MetricType.GAUGE,
-            value=value,
-            phase=phase,
-            test_case=test_case,
-            component=component,
-            labels=labels,
-        )
-
-    def set_gauge(
-        self,
-        name: str,
-        value: float,
-        phase: Optional[Phase] = None,
-        test_case: Optional[str] = None,
-        component: Optional[str] = None,
-        labels: Optional[Dict[str, str]] = None,
-    ) -> None:
-        """
-        Record a gauge metric (point-in-time value).
+        """Record a gauge metric (point-in-time value).
 
         Args:
             name: Gauge name
@@ -668,8 +680,7 @@ class MetricsCollector(LoggerMixin):
         details: Optional[Dict[str, Any]] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """
-        Record an error occurrence.
+        """Record an error occurrence.
 
         Args:
             error_type: Type/category of error
@@ -801,8 +812,7 @@ class MetricsCollector(LoggerMixin):
         test_case: Optional[str] = None,
         component: Optional[str] = None,
     ) -> None:
-        """
-        Record information about generated artifacts.
+        """Record information about generated artifacts.
 
         Args:
             artifact_type: Type of artifact (log, result, output, etc.)
@@ -834,8 +844,7 @@ class MetricsCollector(LoggerMixin):
         test_case: Optional[str] = None,
         component: Optional[str] = None,
     ) -> List[Metric]:
-        """
-        Retrieve metrics with optional filtering.
+        """Retrieve metrics with optional filtering.
 
         Args:
             metric_type: Filter by metric type
@@ -865,8 +874,7 @@ class MetricsCollector(LoggerMixin):
         return filtered_metrics
 
     def get_summary_stats(self) -> Dict[str, Any]:
-        """
-        Get summary statistics of collected metrics.
+        """Get summary statistics of collected metrics.
 
         Returns:
             Dictionary containing summary statistics
@@ -937,8 +945,7 @@ class MetricsCollector(LoggerMixin):
         return stats
 
     def get_counter(self, counter_name: str) -> int:
-        """
-        Get the current value of a counter metric.
+        """Get the current value of a counter metric.
 
         Args:
             counter_name: Name of the counter to retrieve
@@ -957,8 +964,7 @@ class MetricsCollector(LoggerMixin):
             return total
 
     def get_gauge(self, gauge_name: str) -> Optional[float]:
-        """
-        Get the latest value of a gauge metric.
+        """Get the latest value of a gauge metric.
 
         Args:
             gauge_name: Name of the gauge to retrieve
@@ -980,8 +986,7 @@ class MetricsCollector(LoggerMixin):
             return latest_value
 
     def get_timing_metric(self, timing_name: str) -> Optional[float]:
-        """
-        Get the latest timing metric value.
+        """Get the latest timing metric value.
 
         Args:
             timing_name: Name of the timing metric to retrieve
@@ -1004,8 +1009,7 @@ class MetricsCollector(LoggerMixin):
 
     @property
     def timing_metrics(self) -> Dict[str, float]:
-        """
-        Get all timing metrics as a dictionary.
+        """Get all timing metrics as a dictionary.
 
         Returns:
             Dictionary mapping timing metric names to their latest values
@@ -1026,8 +1030,7 @@ class MetricsCollector(LoggerMixin):
 
     @property
     def errors(self) -> List[Metric]:
-        """
-        Get all error metrics.
+        """Get all error metrics.
 
         Returns:
             List of error metrics
@@ -1041,8 +1044,7 @@ class MetricsCollector(LoggerMixin):
 
     @property
     def resource_metrics(self) -> List[Dict[str, Any]]:
-        """
-        Get all resource metrics as a list of dictionaries.
+        """Get all resource metrics as a list of dictionaries.
 
         Returns:
             List of resource usage samples
@@ -1060,8 +1062,7 @@ class MetricsCollector(LoggerMixin):
 
     @property
     def counters(self) -> Dict[str, int]:
-        """
-        Get all counter metrics as a dictionary.
+        """Get all counter metrics as a dictionary.
 
         Returns:
             Dictionary mapping counter names to their total values
@@ -1077,8 +1078,7 @@ class MetricsCollector(LoggerMixin):
 
     @property
     def gauges(self) -> Dict[str, float]:
-        """
-        Get all gauge metrics as a dictionary with their latest values.
+        """Get all gauge metrics as a dictionary with their latest values.
 
         Returns:
             Dictionary mapping gauge names to their latest values
@@ -1099,8 +1099,7 @@ class MetricsCollector(LoggerMixin):
 
     @property
     def histograms(self) -> Dict[str, List[float]]:
-        """
-        Get all histogram metrics as a dictionary.
+        """Get all histogram metrics as a dictionary.
 
         Returns:
             Dictionary mapping histogram names to lists of values
@@ -1115,8 +1114,7 @@ class MetricsCollector(LoggerMixin):
             return histogram_data
 
     def finalize(self) -> None:
-        """
-        Finalize metrics collection and record experiment completion.
+        """Finalize metrics collection and record experiment completion.
 
         Idempotent: calling finalize() multiple times has no additional effect.
         """
@@ -1179,8 +1177,7 @@ class MetricsCollector(LoggerMixin):
         component: Optional[str] = None,
         labels: Optional[Dict[str, str]] = None,
     ):
-        """
-        Start a timing operation. Alias for start_timer for backward compatibility.
+        """Start a timing operation. Alias for start_timer for backward compatibility.
 
         Args:
             name: Timer name
@@ -1211,6 +1208,16 @@ class TimingContextManager:
         component: Optional[str] = None,
         labels: Optional[Dict[str, str]] = None,
     ):
+        """Initialize the timing context; the timer starts on entry.
+
+        Args:
+            collector: Collector that records the timing
+            name: Timer name
+            phase: Experiment phase
+            test_case: Test case name
+            component: Component name
+            labels: Additional labels
+        """
         self.collector = collector
         self.name = name
         self.phase = phase
@@ -1220,8 +1227,8 @@ class TimingContextManager:
         self.timer_started = False
 
     def stop(self):
-        """
-        Manually stop the timer if it was started.
+        """Manually stop the timer if it was started.
+
         This method allows direct timer stopping without using the context manager.
         """
         if (
@@ -1246,6 +1253,7 @@ class TimingContextManager:
                 )
 
     def __enter__(self):
+        """Start the timer; a failure to start is logged, never raised."""
         try:
             self.collector.start_timer(
                 self.name, self.phase, self.test_case, self.component, self.labels
@@ -1257,6 +1265,10 @@ class TimingContextManager:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
+        """Stop the timer and record an error if the block raised.
+
+        Its own failures are logged; the block's exception still propagates.
+        """
         try:
             # Stop the timer directly
             self.stop()

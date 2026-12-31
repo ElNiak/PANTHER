@@ -4,12 +4,9 @@ Verifies that click.Path() string return values are properly
 converted to pathlib.Path before calling Path methods.
 """
 
-import pytest
-
 from panther.cli.core.main import cli
 
 
-@pytest.mark.unit
 class TestConfigDesignPathType:
     """Verify config design handles click.Path() str correctly."""
 
@@ -82,7 +79,6 @@ class TestConfigDesignPathType:
         assert output_file.exists()
 
 
-@pytest.mark.unit
 class TestTutorialPathType:
     """Verify tutorial.py has the Path conversion fix."""
 

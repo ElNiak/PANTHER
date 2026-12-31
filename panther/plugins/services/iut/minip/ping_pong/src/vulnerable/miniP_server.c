@@ -65,7 +65,7 @@ int main(int argc, char* argv[])
     start_time =  (start.tv_sec)*1000LL +  (start.tv_usec)/1000;
     char *ip = NULL;
     int port = 0;
-    char opt;
+    int opt;
     while ((opt = getopt(argc, argv, "i:p:")) != -1) {
         switch (opt) {
         case 'i': ip = optarg; break;

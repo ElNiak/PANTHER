@@ -1,16 +1,19 @@
 """Docker Registry Management for PANTHER.
 
-This module provides a registry system to track Docker images, containers,
-and build cache information for PANTHER experiments.
+This module provides a registry system to track the Docker resources of PANTHER
+experiments, such as the images it built.
 """
 
 import json
+import logging
+import stat
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from panther.core.utils.file_utils import FileUtils
 from panther.core.utils.logging_mixin import LoggerMixin
 
 
@@ -50,50 +53,70 @@ class DockerResource:
         return cls(**data)
 
 
-@dataclass
-class BuildCacheEntry:
-    """Represents a Docker build cache entry."""
+def delete_earlier_build_record(logger: logging.Logger) -> None:
+    """Delete ``~/.panther/docker_build_cache.json``, which PANTHER no longer uses.
 
-    cache_key: str
-    image_id: str
-    image_tag: str
-    build_time: str
-    dockerfile_hash: str
-    context_hash: str
-    size_bytes: int
-    layers: List[str]
-    build_args: Dict[str, str]
-    metadata: Dict[str, Any]
+    Earlier versions kept a record of the images they built there; it could hold
+    build arguments in clear text. It is called just before a build starts. The
+    file is never opened, a link goes without what it points to, and a folder of
+    that name stays. A file that cannot be deleted stops no build. Each of these
+    is a WARNING; a file that is not there draws no line.
 
-    def is_valid(self, dockerfile_hash: str, context_hash: str) -> bool:
-        """Check if cache entry is still valid."""
-        return (
-            self.dockerfile_hash == dockerfile_hash
-            and self.context_hash == context_hash
+    Args:
+        logger: The logger of the class that starts the build.
+    """
+    try:
+        record = Path.home() / ".panther" / "docker_build_cache.json"
+    except RuntimeError:
+        return  # no home folder, so no record in it
+
+    text = (
+        "the record that earlier versions of PANTHER kept of the images they built. "
+        "It is no longer used, and it could hold build arguments in clear text"
+    )
+    try:
+        mode = record.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            logger.warning(
+                "%s is a folder, not the record that earlier versions of PANTHER "
+                "kept there: it is left as it is",
+                record,
+            )
+            return
+        record.unlink()
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    except OSError as e:
+        logger.warning("Could not delete %s, %s: %s", record, text, e)
+        return
+
+    if stat.S_ISLNK(mode):
+        logger.warning(
+            "Deleted the link %s to %s. What the link points to is left as it is",
+            record,
+            text,
         )
+    else:
+        logger.warning("Deleted %s, %s", record, text)
 
 
 class DockerRegistry(LoggerMixin):
     """Manages Docker resource registry for PANTHER.
 
-    Tracks Docker images, containers, volumes, and build cache
+    Tracks Docker images, containers and volumes
     to provide better resource management and cleanup.
 
     The DockerRegistry class is the central, persistent store for anything Panther does with Docker. Its core responsibilities are:
 
     Resource Tracking
-    – Keeps a JSON-backed registry of all Docker resources (images, containers, volumes, networks) that Panther creates or caches.
-    – Lets you register/unregister resources, query by type, experiment ID or tags, clean up stale entries, and get high-level stats.
-
-    Build Cache Management
-    – Maintains a separate “build cache” JSON file of BuildCacheEntry records (keyed by Dockerfile+context hashes and build-args).
-    – Supports finding a valid cached build, adding new cache entries after a successful build, and pruning old entries.
-    – Exposed in code via the DockerCacheMixin (which under the covers calls DockerRegistry.find_cached_build and add_build_cache) to speed up rebuilds.
+    – Keeps a JSON-backed registry of all Docker resources (images, containers, volumes, networks) that Panther creates.
+    – Lets you register/unregister resources, query by type, clean up stale entries, and get high-level stats.
 
     CLI Integration
     – Powers the panther admin commands for:
     • Showing registry stats (_show_docker_registry)
-    • Pruning build cache (_prune_docker_cache)
+    • Pruning stale registry entries (_prune_docker_cache)
+    • Unregistering the images it removes (_remove_panther_images_all / _remove_panther_images_services)
     • Exporting/importing the entire registry (_export_docker_registry / _import_docker_registry)
     """
 
@@ -111,30 +134,23 @@ class DockerRegistry(LoggerMixin):
         # Load or initialize registry
         self.registry: Dict[str, Dict] = self._load_registry()
 
-        # Build cache
-        self.build_cache: Dict[str, BuildCacheEntry] = {}
-        self._load_build_cache()
-
         self.logger.info(f"Docker registry initialized at: {self.registry_path}")
 
     def _load_registry(self) -> Dict[str, Dict]:
         """Load registry from file or create new one."""
         if self.registry_path.exists():
             try:
-                with open(self.registry_path, "r") as f:
-                    data = json.load(f)
-                    # Convert to DockerResource objects
-                    registry = {}
-                    for resource_id, resource_data in data.get("resources", {}).items():
-                        try:
-                            registry[resource_id] = DockerResource.from_dict(
-                                resource_data
-                            )
-                        except Exception as e:
-                            self.logger.warning(
-                                f"Failed to load resource {resource_id}: {e}"
-                            )
-                    return {"resources": registry, "metadata": data.get("metadata", {})}
+                data = FileUtils.read_json_file(self.registry_path)
+                # Convert to DockerResource objects
+                registry = {}
+                for resource_id, resource_data in data.get("resources", {}).items():
+                    try:
+                        registry[resource_id] = DockerResource.from_dict(resource_data)
+                    except Exception as e:
+                        self.logger.warning(
+                            f"Failed to load resource {resource_id}: {e}"
+                        )
+                return {"resources": registry, "metadata": data.get("metadata", {})}
             except Exception as e:
                 self.logger.error(f"Failed to load registry: {e}")
                 return self._create_new_registry()
@@ -172,29 +188,7 @@ class DockerRegistry(LoggerMixin):
 
             self.logger.debug("Registry saved successfully")
         except Exception as e:
-            self.logger.error(f"Failed to save registry: {e}")
-
-    def _load_build_cache(self) -> None:
-        """Load build cache from registry."""
-        cache_file = self.registry_path.parent / "docker_build_cache.json"
-        if cache_file.exists():
-            try:
-                with open(cache_file, "r") as f:
-                    data = json.load(f)
-                    for key, entry_data in data.items():
-                        self.build_cache[key] = BuildCacheEntry(**entry_data)
-            except Exception as e:
-                self.logger.warning(f"Failed to load build cache: {e}")
-
-    def _save_build_cache(self) -> None:
-        """Save build cache to file."""
-        cache_file = self.registry_path.parent / "docker_build_cache.json"
-        try:
-            data = {key: asdict(entry) for key, entry in self.build_cache.items()}
-            with open(cache_file, "w") as f:
-                json.dump(data, f, indent=2)
-        except Exception as e:
-            self.logger.error(f"Failed to save build cache: {e}")
+            self.logger.warning(f"Failed to save registry: {e}")
 
     def register_resource(self, resource: DockerResource) -> None:
         """Register a Docker resource."""
@@ -221,78 +215,6 @@ class DockerRegistry(LoggerMixin):
             if res.resource_type == resource_type
         ]
 
-    def get_resources_by_experiment(self, experiment_id: str) -> List[DockerResource]:
-        """Get all resources associated with an experiment."""
-        return [
-            res
-            for res in self.registry["resources"].values()
-            if res.experiment_id == experiment_id
-        ]
-
-    def get_resources_by_tag(
-        self, tag_key: str, tag_value: Optional[str] = None
-    ) -> List[DockerResource]:
-        """Get resources by tag."""
-        resources = []
-        for res in self.registry["resources"].values():
-            if tag_key in res.tags:
-                if tag_value is None or res.tags[tag_key] == tag_value:
-                    resources.append(res)
-        return resources
-
-    def add_build_cache(self, cache_entry: BuildCacheEntry) -> None:
-        """Add a build cache entry."""
-        self.build_cache[cache_entry.cache_key] = cache_entry
-        self._save_build_cache()
-        self.logger.info(f"Added build cache entry: {cache_entry.cache_key}")
-
-    def get_build_cache(self, cache_key: str) -> Optional[BuildCacheEntry]:
-        """Get a build cache entry."""
-        return self.build_cache.get(cache_key)
-
-    def find_cached_build(
-        self, dockerfile_hash: str, context_hash: str, build_args: Dict[str, str]
-    ) -> Optional[BuildCacheEntry]:
-        """Find a cached build matching the given parameters."""
-        # Create cache key from parameters
-        cache_key = self._generate_cache_key(dockerfile_hash, context_hash, build_args)
-
-        # Check if we have a direct match
-        if cache_key in self.build_cache:
-            entry = self.build_cache[cache_key]
-            if entry.is_valid(dockerfile_hash, context_hash):
-                return entry
-
-        # Check for compatible builds (same dockerfile/context, compatible args)
-        for entry in self.build_cache.values():
-            if entry.is_valid(dockerfile_hash, context_hash):
-                # Check if build args are compatible
-                if self._are_build_args_compatible(entry.build_args, build_args):
-                    return entry
-
-        return None
-
-    def _generate_cache_key(
-        self, dockerfile_hash: str, context_hash: str, build_args: Dict[str, str]
-    ) -> str:
-        """Generate a cache key for a build."""
-        import hashlib
-
-        # Sort build args for consistent hashing
-        args_str = json.dumps(build_args, sort_keys=True)
-
-        # Create composite hash
-        composite = f"{dockerfile_hash}:{context_hash}:{args_str}"
-        return hashlib.sha256(composite.encode()).hexdigest()[:16]
-
-    def _are_build_args_compatible(
-        self, cached_args: Dict[str, str], requested_args: Dict[str, str]
-    ) -> bool:
-        """Check if build args are compatible for cache reuse."""
-        # For now, require exact match
-        # Could be enhanced to allow compatible variations
-        return cached_args == requested_args
-
     def cleanup_stale_resources(self, max_age_days: int = 7) -> List[str]:
         """Clean up stale resources older than max_age_days."""
         cleaned = []
@@ -318,7 +240,6 @@ class DockerRegistry(LoggerMixin):
         stats = {
             "total_resources": len(self.registry["resources"]),
             "by_type": {},
-            "cache_entries": len(self.build_cache),
             "registry_size_kb": (
                 self.registry_path.stat().st_size / 1024
                 if self.registry_path.exists()

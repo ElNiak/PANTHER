@@ -51,7 +51,11 @@ class IEnvironmentPlugin(IPlugin, EnvironmentPluginEventMixin):
         services_managers: Coordinated service management instances.
         test_config: Current test case configuration.
         global_config: Framework-wide configuration settings.
+        test_interrupted: Whether Ctrl-C, or an exit request, ended the test.
+            The test case then sets it, before it tears the environment down.
     """
+
+    test_interrupted: bool = False
 
     def __init__(
         self,

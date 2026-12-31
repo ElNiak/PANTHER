@@ -1,14 +1,7 @@
 """Integration tests for localhost network resolution in environment context."""
 
-from pathlib import Path
-from unittest.mock import MagicMock, Mock
+from unittest.mock import Mock
 
-import pytest
-
-from panther.config.core.models.network_resolution import (
-    NetworkResolutionContext,
-    NetworkServiceInfo,
-)
 from panther.plugins.environments.network_environment.localhost_single_container.localhost_network_resolver import (
     LocalhostNetworkResolver,
 )
@@ -267,8 +260,8 @@ class TestLocalhostNetworkResolutionIntegration:
         resolver2.register_services(["service_x", "service_y", "service_z"])
 
         # Assert: Registries should be independent
-        registry1 = resolver1.get_service_registry()
-        registry2 = resolver2.get_service_registry()
+        registry1 = resolver1.service_registry
+        registry2 = resolver2.service_registry
 
         assert len(registry1) == 2
         assert len(registry2) == 3

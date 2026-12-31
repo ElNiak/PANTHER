@@ -12,7 +12,7 @@ Available Plugins:
     - **strace** -- system-call tracing
     - **memcheck** -- Valgrind memory error detection
     - **helgrind** -- Valgrind thread-safety analysis
-    - **iterations** -- repeated execution for statistical analysis
+    - **iterations** -- runs a service's command several times in its container
 
 All plugins inherit from ``BaseExecutionEnvironment`` and implement
 ``IExecutionEnvironment``. Configuration uses Pydantic schemas in
@@ -28,8 +28,16 @@ Creating a New Execution Environment Plugin:
 
     Key methods to implement:
         - ``setup_environment()`` -- install/configure the tool in the container
-        - ``is_service_compatible()`` -- check if a service can use this env
+        - ``is_service_compatible()`` -- return False for a selected service
+          the tool cannot wrap; ``setup_environment`` calls it on each selected
+          service and sets up only the ones it accepts (``gdb``,
+          ``gperf_cpu`` and ``gperf_heap`` override it)
         - ``generate_command()`` -- wrap the service command with instrumentation
+
+    The services an environment sets up are selected before its own setup: a
+    ``services`` list in its config names them; without one, testers are left
+    out unless the class sets ``wraps_testers_by_default`` (``iterations``
+    does).
 
     Subclasses access configuration directly via ``self.env_config_to_test``
     (the typed config object). The convenience helper ``_get_config_value()``

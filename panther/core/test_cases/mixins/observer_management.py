@@ -35,7 +35,9 @@ class ObserverManagementMixin:
 
     def _setup_logger_observer(self) -> None:
         """Set up the logger observer."""
-        if not self.global_config.observers.logger.enabled:
+        # A null observers.logger counts as disabled, as in get_enabled_observers
+        logger_config = self.global_config.observers.logger
+        if logger_config is None or not logger_config.enabled:
             return
 
         try:
@@ -76,7 +78,6 @@ class ObserverManagementMixin:
                     correlation_tracking=True,
                 )
 
-                # Register the observer
                 self.event_manager.register_observer_once(
                     observer=observer,
                     observer_id=logger_id,
@@ -95,7 +96,9 @@ class ObserverManagementMixin:
 
     def _setup_metrics_observer(self) -> None:
         """Set up the metrics observer."""
-        if not self.global_config.observers.metrics.enabled:
+        # A null observers.metrics counts as disabled, as in get_enabled_observers
+        metrics_config = self.global_config.observers.metrics
+        if metrics_config is None or not metrics_config.enabled:
             return
 
         try:
@@ -125,19 +128,16 @@ class ObserverManagementMixin:
                 metrics_dir = self.test_experiment_dir / "metrics"
                 metrics_dir.mkdir(parents=True, exist_ok=True)
 
+                # The other settings come from observers.metrics, as for the
+                # experiment-level metrics observer
                 observer = create_metrics(
                     name=metrics_id,
                     global_config=self.global_config,
                     auto_register=False,
-                    publish_metrics=True,
-                    collect_system_metrics=True,
                     output_dir=str(metrics_dir),
-                    publish_interval=30,
-                    enable_real_time_monitoring=True,
                     log_level=metrics_log_level,
                 )
 
-                # Register the observer
                 self.event_manager.register_observer_once(
                     observer=observer,
                     observer_id=metrics_id,
@@ -156,7 +156,9 @@ class ObserverManagementMixin:
 
     def _setup_storage_observer(self) -> None:
         """Set up the storage observer."""
-        if not self.global_config.observers.storage.enabled:
+        # A null observers.storage counts as disabled, as in get_enabled_observers
+        storage_config = self.global_config.observers.storage
+        if storage_config is None or not storage_config.enabled:
             return
 
         try:
@@ -171,13 +173,8 @@ class ObserverManagementMixin:
                     global_config=self.global_config,
                     auto_register=False,
                     storage_path=str(self.test_experiment_dir),
-                    enable_compression=True,
-                    auto_backup=True,
-                    retention_days=30,
-                    batch_size=100,
                 )
 
-                # Register the observer
                 self.event_manager.register_observer_once(
                     observer=observer,
                     observer_id=storage_id,
@@ -195,20 +192,38 @@ class ObserverManagementMixin:
             self.logger.warning(f"Failed to create storage observer: {e}")
 
     def teardown_observers(self) -> None:
-        """Unregister all observers registered by this test case.
+        """Flush the test's storage observer, then unregister and close each observer.
 
-        This method should be called in the finally block of the test run.
+        The test's storage observer writes its results and statistics (and a
+        backup when auto_backup is on) before any observer is unregistered or
+        closed. An observer that has a ``close`` method is closed once it is
+        unregistered: the logger observer closes its log files, the storage
+        observer its storage_observer.log, and the metrics observer stops its
+        monitoring and removes its metrics_observer.log handler from the
+        shared 'MetricsObserver' logger. This method should be called in the
+        finally block of the test run.
         """
+        self._flush_storage_observer()
         try:
             factory = get_observer_factory()
 
             for observer_name in self.registered_observers:
+                observer = factory.get_observer(observer_name)
                 if factory.unregister_observer(observer_name):
                     self.logger.debug(f"Unregistered observer '{observer_name}'")
                 else:
                     self.logger.warning(
                         f"Failed to unregister observer '{observer_name}'"
                     )
+                close = getattr(observer, "close", None)
+                if callable(close):
+                    # A close that fails must not stop the other observers' teardown
+                    try:
+                        close()
+                    except Exception as close_error:
+                        self.logger.warning(
+                            f"Failed to close observer '{observer_name}': {close_error}"
+                        )
 
             self.registered_observers.clear()
             self.logger.debug("Unregistered all observers after test completion")
@@ -216,6 +231,24 @@ class ObserverManagementMixin:
         except Exception as e:
             self.logger.error(f"Error during observer cleanup: {e}")
             # Continue with cleanup even if observer unregistration fails
+
+    def _flush_storage_observer(self) -> None:
+        """Flush the test's storage observer, then back it up when auto_backup is on.
+
+        A flush or backup that fails is logged at WARNING and does not stop the
+        teardown.
+        """
+        try:
+            storage_id = f"test_storage_{self.test_name}"
+            registered = self.event_manager.get_registered_observer(storage_id)
+            if registered is None:
+                return
+            storage_observer = registered[0]
+            storage_observer.flush_all()
+            if storage_observer.auto_backup:
+                storage_observer.backup_data()
+        except Exception as e:
+            self.logger.warning(f"Failed to flush the test's storage observer: {e}")
 
     def get_experiment_observer(self) -> ExperimentObserver:
         """Get the ExperimentObserver instance from the event manager.
@@ -234,6 +267,15 @@ class ObserverManagementMixin:
         )
 
         if experiment_observer is None:
-            self.logger.warning("No ExperimentObserver found in event_manager")
+            # A null observers.experiment counts as disabled, as in
+            # get_enabled_observers
+            experiment_config = self.global_config.observers.experiment
+            if experiment_config is not None and experiment_config.enabled:
+                self.logger.warning("No ExperimentObserver found in event_manager")
+            else:
+                # Turned off in observers.experiment: its absence is expected
+                self.logger.debug(
+                    "No ExperimentObserver: observers.experiment is disabled"
+                )
 
         return experiment_observer

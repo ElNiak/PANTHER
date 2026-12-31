@@ -102,7 +102,6 @@ class INetworkResolver(ABC):
         context = NetworkResolutionContext(
             environment_type=environment_type,
             available_services={},
-            resolution_config={},
         )
 
         # If service managers provided, extract basic service info

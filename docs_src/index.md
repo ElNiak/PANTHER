@@ -54,8 +54,14 @@ Docker environments, and get structured results with formal verification support
 
 ## Quick Start
 
+The example configurations and the sources of the Ivy tester's image are in the repository, not in the installed
+package, so clone it and install from it in editable mode:
+
 ```bash
-pip install panther-net
+git clone --recurse-submodules https://github.com/ElNiak/PANTHER.git
+cd PANTHER
+python -m venv .venv && source .venv/bin/activate
+pip install -e .
 panther run --config experiment-config/base/experiment_config_example_minimal.yaml
 ```
 

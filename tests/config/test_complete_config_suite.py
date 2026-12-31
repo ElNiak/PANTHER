@@ -10,19 +10,16 @@ This module tests every configuration class discovered through Serena analysis:
 
 import json
 import os
-import sys
 import tempfile
-from pathlib import Path
 
 import pytest
 import yaml
 from pydantic import ValidationError
 
+from panther.config import ConfigurationManager
 from panther.config.core.models.global_config import (
     DockerConfig,
-    DockerUserMappingConfig,
     FastFailConfig,
-    FeatureLogLevelsConfig,
     GlobalConfig,
     LoggingConfig,
     LoggingLevel,
@@ -37,9 +34,31 @@ from panther.config.core.models.observer import (
     ObserversConfig,
     StorageObserverConfig,
 )
+from panther.core.observer.impl.storage_observer import StorageObserver
 
 # Add PANTHER to Python path
 # PANTHER is now available in Python path since we're in the PANTHER project
+
+# One docker_compose test with a picoquic server: what the storage cap
+# tests load besides their observers section
+ONE_TEST = {
+    "tests": [
+        {
+            "name": "test1",
+            "network_environment": {"type": "docker_compose"},
+            "services": {
+                "server": {
+                    "implementation": {"name": "picoquic", "type": "iut"},
+                    "protocol": {
+                        "name": "quic",
+                        "version": "rfc9000",
+                        "role": "server",
+                    },
+                }
+            },
+        }
+    ]
+}
 
 
 class TestObserverConfigurations:
@@ -91,7 +110,6 @@ class TestObserverConfigurations:
         assert config.priority == 100
         assert config.collect_system_metrics is True
         assert config.publish_interval == 30
-        assert config.export_format == "json"
         assert config.include_histograms is True
         assert config.include_percentiles is True
         assert config.percentiles == [50, 90, 95, 99]
@@ -103,7 +121,6 @@ class TestObserverConfigurations:
         config = MetricsObserverConfig(
             enabled=False,
             publish_interval=60,
-            export_format="yaml",
             include_histograms=False,
             percentiles=[75, 90, 99],
             resource_collection_interval=10,
@@ -111,7 +128,6 @@ class TestObserverConfigurations:
 
         assert config.enabled is False
         assert config.publish_interval == 60
-        assert config.export_format == "yaml"
         assert config.include_histograms is False
         assert config.percentiles == [75, 90, 99]
         assert config.resource_collection_interval == 10
@@ -123,11 +139,9 @@ class TestObserverConfigurations:
         assert config.enabled is True
         assert config.storage_path == "outputs/storage"
         assert config.enable_compression is False
-        assert config.retention_days == 30
         assert config.storage_format == "json"
         assert config.buffer_size == 1000
         assert config.flush_interval == 60
-        assert config.create_indexes is True
         assert config.auto_backup is True
         assert config.backup_interval == 3600
         assert config.batch_size == 100
@@ -138,7 +152,6 @@ class TestObserverConfigurations:
             enabled=False,
             storage_path="/custom/storage",
             enable_compression=True,
-            retention_days=60,
             storage_format="csv",
             buffer_size=2000,
             batch_size=200,
@@ -147,10 +160,120 @@ class TestObserverConfigurations:
         assert config.enabled is False
         assert config.storage_path == "/custom/storage"
         assert config.enable_compression is True
-        assert config.retention_days == 60
         assert config.storage_format == "csv"
         assert config.buffer_size == 2000
         assert config.batch_size == 200
+
+    def test_storage_observer_config_has_no_retention_field(self):
+        """No storage field keeps data for some days: nothing deletes old data."""
+        assert "storage_path" in StorageObserverConfig.model_fields
+        assert "retention_days" not in StorageObserverConfig.model_fields
+
+    @pytest.mark.parametrize("size", [None, 0, 1, 10_000_000])
+    def test_storage_observer_config_max_storage_size_accepts_no_cap_or_bytes(
+        self, size
+    ):
+        """None and 0 mean no cap; a positive size is a cap in bytes."""
+        assert StorageObserverConfig(max_storage_size=size).max_storage_size == size
+
+    @pytest.mark.parametrize("size", [-1, -1024])
+    def test_storage_observer_config_max_storage_size_refuses_negative(self, size):
+        """A negative max_storage_size fails at load instead of storing nothing."""
+        with pytest.raises(ValidationError, match="max_storage_size"):
+            StorageObserverConfig(max_storage_size=size)
+
+    @pytest.mark.parametrize("flag", [True, False])
+    def test_storage_observer_config_max_storage_size_refuses_a_boolean(self, flag):
+        """True or false is refused, not read as a 1-byte cap or no cap."""
+        with pytest.raises(ValidationError, match="max_storage_size"):
+            StorageObserverConfig(max_storage_size=flag)
+
+    @pytest.mark.parametrize("size", [-1, 0])
+    def test_a_yaml_max_storage_size_is_checked_when_the_config_loads(
+        self, tmp_path, monkeypatch, size
+    ):
+        """Loading a YAML refuses a negative storage cap and accepts 0 (no cap)."""
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        data = {"observers": {"storage": {"max_storage_size": size}}, **ONE_TEST}
+        path = tmp_path / "experiment.yaml"
+        path.write_text(yaml.safe_dump(data))
+        if size < 0:
+            # The loader re-raises the model's ValidationError as a ValueError.
+            with pytest.raises(
+                ValueError, match="Failed to build global configuration"
+            ) as excinfo:
+                ConfigurationManager().load_full_config(str(path))
+            assert "max_storage_size" in str(excinfo.value)
+        else:
+            global_config, _ = ConfigurationManager().load_full_config(str(path))
+            assert global_config.observers.storage.max_storage_size == 0
+
+    def test_storage_observer_defaults_compression_off_as_the_config(self, tmp_path):
+        """A StorageObserver built directly has the config's compression default."""
+        StorageObserver.clear_instances()
+        try:
+            observer = StorageObserver(storage_path=str(tmp_path / "storage"))
+            assert observer.enable_compression is False
+            assert (
+                observer.enable_compression
+                == StorageObserverConfig().enable_compression
+            )
+        finally:
+            StorageObserver.clear_instances()
+
+    @pytest.mark.parametrize("size", [-1, -1024])
+    def test_storage_observer_refuses_a_negative_max_storage_size(self, tmp_path, size):
+        """A StorageObserver built directly refuses a negative cap, as the config."""
+        StorageObserver.clear_instances()
+        try:
+            with pytest.raises(ValueError, match="max_storage_size"):
+                StorageObserver(
+                    storage_path=str(tmp_path / "storage"), max_storage_size=size
+                )
+        finally:
+            StorageObserver.clear_instances()
+
+    @pytest.mark.parametrize("size", [True, False])
+    def test_storage_observer_refuses_a_boolean_max_storage_size(self, tmp_path, size):
+        """A bool is refused with ValueError, not read as a cap of 1 or 0."""
+        StorageObserver.clear_instances()
+        try:
+            with pytest.raises(ValueError, match="max_storage_size"):
+                StorageObserver(
+                    storage_path=str(tmp_path / "storage"), max_storage_size=size
+                )
+        finally:
+            StorageObserver.clear_instances()
+
+    @pytest.mark.parametrize("size", [None, 0, 1024])
+    def test_storage_observer_accepts_no_cap_or_bytes(self, tmp_path, size):
+        """None and 0 mean no cap; a positive size is a cap in bytes."""
+        StorageObserver.clear_instances()
+        try:
+            observer = StorageObserver(
+                storage_path=str(tmp_path / "storage"), max_storage_size=size
+            )
+            assert observer.max_storage_size == size
+        finally:
+            StorageObserver.clear_instances()
+
+    @pytest.mark.parametrize("size", [-1, True, False, 1.5, float("nan")])
+    def test_a_refused_max_storage_size_leaves_the_registry_as_it_was(
+        self, tmp_path, size
+    ):
+        """A refused cap registers nothing, at a new path or at one in use."""
+        StorageObserver.clear_instances()
+        try:
+            in_use = str(tmp_path / "in_use")
+            observer = StorageObserver(storage_path=in_use, max_storage_size=10)
+            for path in (str(tmp_path / "new"), in_use):
+                with pytest.raises(ValueError, match="max_storage_size"):
+                    StorageObserver(storage_path=path, max_storage_size=size)
+                assert StorageObserver.get_instance_count() == 1
+            assert StorageObserver(storage_path=in_use) is observer
+            assert observer.max_storage_size == 10
+        finally:
+            StorageObserver.clear_instances()
 
     def test_experiment_observer_config_defaults(self):
         """Test ExperimentObserverConfig defaults."""
@@ -162,7 +285,6 @@ class TestObserverConfigurations:
         assert config.generate_report is True
         assert config.report_format == "markdown"
         assert config.include_graphs is True
-        assert config.capture_screenshots is False
         assert config.detailed_errors is True
 
     def test_experiment_observer_config_custom(self):
@@ -171,18 +293,16 @@ class TestObserverConfigurations:
             enabled=False,
             track_timing=False,
             generate_report=False,
-            report_format="html",
+            report_format="json",
             include_graphs=False,
-            capture_screenshots=True,
             detailed_errors=False,
         )
 
         assert config.enabled is False
         assert config.track_timing is False
         assert config.generate_report is False
-        assert config.report_format == "html"
+        assert config.report_format == "json"
         assert config.include_graphs is False
-        assert config.capture_screenshots is True
         assert config.detailed_errors is False
 
     def test_observers_config_integration(self):
@@ -190,7 +310,7 @@ class TestObserverConfigurations:
         logger_config = LoggerObserverConfig(log_level="ERROR")
         metrics_config = MetricsObserverConfig(publish_interval=120)
         storage_config = StorageObserverConfig(storage_path="/test/storage")
-        experiment_config = ExperimentObserverConfig(report_format="html")
+        experiment_config = ExperimentObserverConfig(report_format="json")
 
         config = ObserversConfig(
             logger=logger_config,
@@ -202,7 +322,7 @@ class TestObserverConfigurations:
         assert config.logger.log_level == "ERROR"
         assert config.metrics.publish_interval == 120
         assert config.storage.storage_path == "/test/storage"
-        assert config.experiment.report_format == "html"
+        assert config.experiment.report_format == "json"
 
 
 class TestCompleteGlobalConfig:
@@ -245,7 +365,6 @@ class TestCompleteGlobalConfig:
         # Paths defaults
         assert config.paths.output_dir == "outputs"
         assert config.paths.plugin_dir == "panther/plugins"
-        assert config.paths.temp_dir == "/tmp/panther"
 
         # Docker defaults
         assert config.docker.force_build_docker_image is True
@@ -263,9 +382,9 @@ class TestCompleteGlobalConfig:
         assert config.fast_fail.timeout_cascade_threshold == 1
 
         # Metrics defaults
-        assert config.metrics.enabled is True
+        assert config.metrics.enabled is False
+        assert config.metrics.collection_interval == 1
         assert config.metrics.export_format == "json"
-        assert config.metrics.retention_days == 30
 
         # Observer defaults
         assert config.observers.logger.enabled is True
@@ -303,7 +422,7 @@ class TestCompleteGlobalConfig:
         )
 
         metrics_config = MetricsConfig(
-            enabled=False, export_format="csv", retention_days=7
+            enabled=True, collection_interval=5, export_format="csv"
         )
 
         # Create custom observer configs
@@ -334,7 +453,8 @@ class TestCompleteGlobalConfig:
         assert config.docker.network_mode == "host"
         assert config.progress.enable_progress_bar is False
         assert config.fast_fail.enabled is False
-        assert config.metrics.enabled is False
+        assert config.metrics.enabled is True
+        assert config.metrics.collection_interval == 5
         assert config.observers.logger.log_level == "ERROR"
 
     def test_global_config_paths_merge(self):
@@ -360,7 +480,7 @@ class TestCompleteGlobalConfig:
             "logging": {
                 "level": "ERROR",
                 "feature_levels": {
-                    "docker_build": "DEBUG",
+                    "docker_operations": "DEBUG",
                     "test_execution": "WARNING",
                 },
             },
@@ -385,22 +505,23 @@ class TestCompleteGlobalConfig:
             merged.logging.format
             == "%(asctime)s [%(levelname)s] - %(module)s - %(message)s"
         )  # Unchanged
-        assert merged.logging.feature_levels.docker_build == "DEBUG"
+        assert merged.logging.feature_levels.docker_operations == "DEBUG"
         assert merged.logging.feature_levels.test_execution == "WARNING"
+        # The merged keys are declared fields, not extras that keep raw values
+        assert merged.logging.feature_levels.model_extra == {}
 
         # Check nested docker merge
         assert merged.docker.force_build_docker_image is False
         assert merged.docker.log_docker_image_build is True  # Unchanged
         assert merged.docker.user_mapping.run_as_host_user is True
         assert merged.docker.user_mapping.custom_uid == 1000
-        assert merged.docker.user_mapping.user_name == "panther"  # Unchanged
+        assert merged.docker.user_mapping.fallback_to_root is True  # Unchanged
 
         # Check nested observers merge
         assert merged.observers.logger.log_level == "CRITICAL"
         assert merged.observers.logger.max_file_size == "200MB"
         assert merged.observers.logger.enabled is True  # Unchanged
         assert merged.observers.metrics.publish_interval == 60
-        assert merged.observers.metrics.export_format == "json"  # Unchanged
 
     def test_global_config_serialization_complete(self):
         """Test complete serialization/deserialization cycle."""

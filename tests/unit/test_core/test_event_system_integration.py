@@ -1,22 +1,20 @@
 """Tests for the new event-driven architecture integration."""
 
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
 
 from panther.core.events.experiment.events import (
-    ExperimentEvent,
     ExperimentEventType,
     ExperimentExecutionStartedEvent,
 )
 from panther.core.events.service.events import (
     ServiceDeploymentCompletedEvent,
-    ServiceEvent,
     ServiceEventType,
 )
-from panther.core.events.test.events import TestCompletedEvent, TestEvent, TestEventType
+from panther.core.events.test.events import TestCompletedEvent, TestEventType
 
-pytestmark = [pytest.mark.unit, pytest.mark.event_system]
+pytestmark = [pytest.mark.event_system]
 
 
 @pytest.fixture
@@ -70,11 +68,9 @@ class TestEventSystemIntegration:
         assert event.data["test_name"] == "test_case"
         assert event.data["summary"]["result"] == "success"
 
-    @patch("panther.core.observer.management.event_manager.EventManager")
-    def test_event_propagation(self, mock_manager_class):
+    def test_event_propagation(self):
         """Test that events are properly propagated through the system."""
         mock_manager = Mock()
-        mock_manager_class.return_value = mock_manager
 
         # Simulate event emission
         event = ExperimentExecutionStartedEvent(experiment_id="test_experiment")
@@ -106,7 +102,6 @@ class TestEventSystemIntegration:
         mock_event_manager.emit_event.assert_called_with(event)
 
 
-@pytest.mark.integration
 class TestEventCommandProcessorIntegration:
     """Test integration between event system and command processor."""
 
@@ -114,7 +109,6 @@ class TestEventCommandProcessorIntegration:
         self, mock_event_manager, mock_command_processor
     ):
         """Test that command generation emits appropriate events."""
-        # Mock command generation
         mock_command_processor.generate_commands.return_value = {
             "run_cmd": {"command_binary": "test", "command_args": "--test"}
         }
@@ -130,7 +124,6 @@ class TestEventCommandProcessorIntegration:
         self, mock_event_manager, mock_command_processor
     ):
         """Test that command validation emits events."""
-        # Mock validation
         mock_command_processor.validate_command.return_value = True
 
         test_command = {"command_binary": "test", "timeout": 60}

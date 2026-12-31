@@ -11,11 +11,7 @@ Requirements:
 
 import pytest
 
-pytestmark = [
-    pytest.mark.integration,
-    pytest.mark.requires_mcp,
-    pytest.mark.requires_ivy,
-]
+pytestmark = [pytest.mark.requires_mcp, pytest.mark.requires_ivy]
 
 
 class TestIvyCheck:

@@ -18,9 +18,15 @@ Usage::
 
 import logging
 import os
-from typing import Any, Dict
+from pathlib import Path
+from typing import Any, Dict, Optional
 
 import yaml
+
+from panther.plugins.environments.network_environment.link_safe_copy import (
+    RefusedPlaceError,
+    opener_below,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -34,19 +40,27 @@ def save_experiment_result(output_dir: str, result_data: Dict[str, Any]) -> str:
 
     Returns:
         Path to the written YAML file.
+
+    Raises:
+        yaml.representer.RepresenterError: When ``result_data`` holds a value
+            plain YAML cannot represent, such as a ``Path`` or an ``Enum``.
     """
     os.makedirs(output_dir, exist_ok=True)
     results_file = os.path.join(output_dir, "experiment_result.yaml")
     with open(results_file, "w") as f:
-        yaml.dump(result_data, f)
+        yaml.safe_dump(result_data, f)
     logger.info("Experiment results saved to %s.", results_file)
     return results_file
 
 
 def save_test_result(
     output_dir: str, test_name: str, result_data: Dict[str, Any]
-) -> str:
+) -> Optional[str]:
     """Save result data for a specific test case to a YAML file.
+
+    A container can write in the test's folder. When a link or anything else that
+    is no plain file stands in the file's place, the file is left out and a
+    WARNING names the place.
 
     Args:
         output_dir: Base output directory for the experiment.
@@ -54,13 +68,21 @@ def save_test_result(
         result_data: Test result dictionary.
 
     Returns:
-        Path to the written YAML file.
+        Path to the written YAML file, or None when it was left out.
+
+    Raises:
+        yaml.representer.RepresenterError: When ``result_data`` holds a value
+            plain YAML cannot represent, such as a ``Path`` or an ``Enum``.
     """
     test_output_dir = os.path.join(output_dir, test_name)
     os.makedirs(test_output_dir, exist_ok=True)
     results_file = os.path.join(test_output_dir, f"{test_name}_result.yaml")
-    with open(results_file, "w") as f:
-        yaml.dump(result_data, f)
+    try:
+        with open(results_file, "w", opener=opener_below(Path(test_output_dir))) as f:
+            yaml.safe_dump(result_data, f)
+    except RefusedPlaceError as e:
+        logger.warning("%s: the test's result file is left out", e.reason)
+        return None
     logger.info("Test results saved to %s.", results_file)
     return results_file
 

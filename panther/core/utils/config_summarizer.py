@@ -1,19 +1,12 @@
 # panther/core/utils/config_summarizer.py
-import json
-import re
-from typing import Any, Dict, Set
+"""Summarize configurations for concise, redacted log lines."""
+
+import logging
+from typing import Any, Dict
 
 
 class ConfigSummarizer:
     """Summarize configurations to reduce log verbosity."""
-
-    SENSITIVE_PATTERNS = [
-        (r"password.*", "<REDACTED>"),
-        (r"token.*", "<TOKEN>"),
-        (r"secret.*", "<SECRET>"),
-        (r"key.*", "<KEY>"),
-        (r"certificate.*", "<CERT>"),
-    ]
 
     DEFAULT_VALUES = {
         "timeout": 60,
@@ -80,37 +73,19 @@ class ConfigSummarizer:
 
     @classmethod
     def _sanitize_sensitive(cls, config: Dict[str, Any]) -> Dict[str, Any]:
-        """Mask sensitive configuration values."""
+        """Mask sensitive configuration values.
 
-        def _sanitize_value(key: str, value: Any) -> Any:
-            key_lower = key.lower()
-            for pattern, replacement in cls.SENSITIVE_PATTERNS:
-                if re.match(pattern, key_lower):
-                    return replacement
-            return value
+        The whole value of a sensitive key is masked, whatever its type, at any
+        depth, by the rule of ``panther.config.core.utils.sensitive_keys``. A
+        diff's changed sensitive value is masked the same way, old and new. The
+        secrets that ``masked_commands`` finds in any other text, such as the
+        word after ``--password`` in a service's parameters, are masked too. A
+        word ``key`` before a blank is ordinary text there.
+        """
+        # The command processor's own modules import this one
+        from panther.core.command_processor import masked_commands
 
-        result = {}
-        for key, value in config.items():
-            if isinstance(value, dict):
-                result[key] = cls._sanitize_sensitive(value)
-            elif isinstance(value, list):
-                # Don't expose lists that might contain sensitive data
-                if any(
-                    re.match(pattern[0], key.lower())
-                    for pattern in cls.SENSITIVE_PATTERNS
-                ):
-                    result[key] = f"<{len(value)} items>"
-                else:
-                    result[key] = value
-            else:
-                result[key] = _sanitize_value(key, value)
-        return result
-
-    @classmethod
-    def get_full_config(cls, config: Dict[str, Any]) -> str:
-        """Get full sanitized config for TRACE level logging."""
-        sanitized = cls._sanitize_sensitive(config)
-        return json.dumps(sanitized, indent=2, default=str)
+        return masked_commands(config, configuration=True)
 
     @classmethod
     def diff_configs(
@@ -154,17 +129,20 @@ def log_omega_config_summary(logger, config_name: str, config_data) -> None:
     This function replaces verbose patterns like:
         logger.debug("Test Config: %s", OmegaConf.to_yaml(test_config_dict))
 
-    With concise summaries that only show non-default values.
+    With concise summaries that only show non-default values. The summary is made
+    only when the logger is enabled for DEBUG.
 
     Args:
         logger: Logger instance
         config_name: Name/type of config (e.g., "Test Config", "Global Config")
         config_data: Configuration data (dict, OmegaConf, or Pydantic model)
     """
+    if not logger.isEnabledFor(logging.DEBUG):
+        return
     try:
         # Convert to dict if it's a Pydantic model
-        if hasattr(config_data, "dict"):
-            config_dict = config_data.dict()
+        if hasattr(config_data, "model_dump"):
+            config_dict = config_data.model_dump()
         elif hasattr(config_data, "_content"):  # OmegaConf DictConfig
             from omegaconf import OmegaConf
 
@@ -179,30 +157,3 @@ def log_omega_config_summary(logger, config_name: str, config_data) -> None:
     except Exception as e:
         # Fallback to basic logging if summarization fails
         logger.debug("%s: <summarization failed: %s>", config_name, str(e))
-
-
-def log_omega_config_full(logger, config_name: str, config_data) -> None:
-    """Log full OmegaConf configuration (use sparingly, for TRACE level).
-
-    Args:
-        logger: Logger instance
-        config_name: Name/type of config
-        config_data: Configuration data (dict, OmegaConf, or Pydantic model)
-    """
-    try:
-        # Convert to dict if it's a Pydantic model
-        if hasattr(config_data, "dict"):
-            config_dict = config_data.dict()
-        elif hasattr(config_data, "_content"):  # OmegaConf DictConfig
-            from omegaconf import OmegaConf
-
-            config_dict = OmegaConf.to_container(config_data, resolve=True)
-        else:
-            config_dict = config_data
-
-        # Use ConfigSummarizer for full sanitized output
-        full_config = ConfigSummarizer.get_full_config(config_dict)
-        logger.debug("%s (full):\n%s", config_name, full_config)
-
-    except Exception as e:
-        logger.debug("%s (full): <serialization failed: %s>", config_name, str(e))

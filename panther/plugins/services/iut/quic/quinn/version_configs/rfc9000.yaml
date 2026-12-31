@@ -1,82 +1,34 @@
 # TODO - the template should be defined in the plugin protocols
 
 version: "rfc9000"
-commit: ""
-server:
-  initial_version: ""
-  protocol:
-    alpn:
-      param: ""
-      value: "" # ALPN is omitted as it is handled dynamically
-    additional_parameters: ""
-  binary:
-    dir: "/opt/quinn/"
-    name: "./target/debug/examples/server"
-  network:
-    interface:
-      param: ""
-      value: ""
-    port: 4443
-    destination:
-      param: "--listen"
-      value: "11.0.0.1"
-  certificates:
-    cert:
-      param: ""
-      file: ""
-      local_file: ""
-    key:
-      param: ""
-      file: ""
-      local_file: ""
-    root_cert:
-      param: ""
-      file: ""
-  ticket_file:
-    param: ""
-    file: ""
-  logging:
-    log_path: "/app/logs/artifacts/server.log"
-    err_path: "/app/logs/artifacts/server.err.log"
-    qlog:
-      param: ""
-      path: ""
+# The quinn commit the image is built from. Both Dockerfiles name it in their
+# own checkout; PANTHER passes this key as the VERSION build argument, which
+# neither reads for the checkout.
+commit: "bb02a12a8435a7732a1d762783eeacbb7e50418e"
 
-client:
-  initial_version: ""
+# quinn's example server serves /var/www (where the image writes index.html),
+# listens on network.host and network.port (--listen, an IP address and a
+# port: it binds no name) and loads the certificate and key the compose
+# environment mounts. It offers the ALPN hq-29 only.
+server:
   protocol:
-    alpn:
-      param: ""
-      value: "" # ALPN is omitted as it is handled dynamically
     additional_parameters: ""
   binary:
-    dir: "/opt/quinn/"
-    name: "./target/debug/examples/client"
+    dir: "/opt/quinn"
+    name: "target/debug/examples/server"
   network:
-    interface:
-      param: ""
-      value: ""
+    host: "0.0.0.0"
     port: 4443
-    destination:
-      param: "--bind"
-      value: "11.0.0.1"
-  certificates:
-    cert:
-      param: ""
-      file: ""
-    key:
-      param: ""
-      file: ""
-      local_file: ""
-    root_cert:
-      param: ""
-      file: ""
-  ticket_file:
-    param: ""
-    file: ""
-  logging:
-    log_path: "" # Logging parameters are not provided in the .ini file
-    err_path: "" # Error logging is not explicitly handled
-    qlog:
-      param: ""
-      path: ""
+
+# quinn's example client requests /index.html from the service's
+# protocol.target. The image builds PANTHER's copy of the example client,
+# whose --insecure accepts any server certificate: the pinned client checks
+# the certificate and has no option to skip the check.
+client:
+  protocol:
+    additional_parameters: "--insecure"
+  binary:
+    dir: "/opt/quinn"
+    name: "target/debug/examples/client"
+  network:
+    port: 4443

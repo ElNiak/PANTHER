@@ -76,9 +76,6 @@ Example:
             service_type="iut", implementation="picoquic",
         )
 
-        # Cleanup after service teardown
-        registry.cleanup_service_state("svc-1")
-
     Creating custom event types (how-to)::
 
         from dataclasses import dataclass, field
@@ -116,7 +113,6 @@ from panther.core.events.assertion import (
 from panther.core.events.base.event_base import BaseEvent, EventType
 from panther.core.events.base.state_base import BaseState, StateManager
 from panther.core.events.environment import (  # Deployment Events; Network Environment Events; Execution Environment Events; Output Collection Events
-    EnvironmentConfigurationEvent,
     EnvironmentCreatedEvent,
     EnvironmentDeploymentCompletedEvent,
     EnvironmentDeploymentFailedEvent,
@@ -148,7 +144,6 @@ from panther.core.events.environment import (  # Deployment Events; Network Envi
     NetworkSetupStartedEvent,
     NetworkTeardownCompletedEvent,
     NetworkTeardownStartedEvent,
-    OutputCollectedEvent,
     OutputCollectionCompletedEvent,
     OutputCollectionStartedEvent,
 )
@@ -268,6 +263,17 @@ __all__ = [
     # Experiment
     "ExperimentEvent",
     "ExperimentEventEmitter",
+    "ExperimentInitializedEvent",
+    "ExperimentTestCasesInitializedEvent",
+    "ExperimentPluginLoadingStartedEvent",
+    "ExperimentPluginLoadingCompletedEvent",
+    "ExperimentPluginLoadingFailedEvent",
+    "ExperimentExecutionStartedEvent",
+    "ExperimentExecutionCompletedEvent",
+    "ExperimentExecutionFailedEvent",
+    "ExperimentFinishedEarlyEvent",
+    "ExperimentCompletedEvent",
+    "ExperimentFailedEvent",
     # Test
     "TestEvent",
     "TestEventEmitter",
@@ -339,7 +345,6 @@ __all__ = [
     "EnvironmentDestroyedEvent",
     "EnvironmentErrorEvent",
     "EnvironmentResourceEvent",
-    "EnvironmentConfigurationEvent",
     "EnvironmentMonitoringEvent",
     # Deployment
     "EnvironmentDeploymentStartedEvent",
@@ -360,7 +365,6 @@ __all__ = [
     "ExecutionEnvironmentLimitExceededEvent",
     # Output Collection
     "OutputCollectionStartedEvent",
-    "OutputCollectedEvent",
     "OutputCollectionCompletedEvent",
     # Metrics
     "MetricsEvent",

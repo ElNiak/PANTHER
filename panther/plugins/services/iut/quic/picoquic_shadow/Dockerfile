@@ -4,8 +4,10 @@ FROM ${BASE_IMAGE}
 ENV DEBIAN_FRONTEND=noninteractive
 # Define build arguments for version-specific configurations
 ARG VERSION=master
-ARG DEPENDENCIES="[]"  # JSON-formatted list of dependencies
-ARG USER_N=root  # Define USER_N with default value
+# JSON-formatted list of dependencies
+ARG DEPENDENCIES="[]"
+# Define USER_N with default value
+ARG USER_N=root
 ENV VERSION=${VERSION}
 ENV DEPENDENCIES=${DEPENDENCIES}
 
@@ -14,9 +16,16 @@ RUN echo install Test::TCP | perl -MCPAN -
 RUN echo install Scope::Guard | perl -MCPAN -
 
 # Install jq for JSON parsing
-RUN apt-get install --fix-missing -y jq libtest-tcp-perl
+RUN apt-get update && \
+    apt-get install --fix-missing -y jq libtest-tcp-perl && \
+    rm -rf /var/lib/apt/lists/*
 
 USER ${USER_N}
+
+# gdb's compile flags (-g, -O<level>), passed only when gdb wraps this IUT;
+# empty, the cmake calls below get no extra argument and build as before. As
+# CMake's Debug flags they come after the project's own, so their -O wins.
+ARG DEBUG_CFLAGS=""
 
 # Function to parse and build dependencies
 # TODO make more modular
@@ -32,7 +41,7 @@ RUN cd /opt && \
     cd "$DEP_NAME" && \
     git checkout "$DEP_COMMIT" && \
     git submodule update --init --recursive && \
-    OPENSSL_INCLUDE_DIR="/usr/include/openssl" cmake . && \
+    OPENSSL_INCLUDE_DIR="/usr/include/openssl" cmake . ${DEBUG_CFLAGS:+-DCMAKE_BUILD_TYPE=Debug "-DCMAKE_C_FLAGS_DEBUG=${DEBUG_CFLAGS}" "-DCMAKE_CXX_FLAGS_DEBUG=${DEBUG_CFLAGS}"} && \
     make && \
     make check && \
     echo "Successfully built dependency '$DEP_NAME'"; \
@@ -43,13 +52,18 @@ RUN cd /opt && \
     done
 
 
+# The repository picoquic is cloned from. PANTHER passes SOURCE_REPOSITORY
+# only when a repository is named (a service's source_repository or a
+# SOURCE_REPOSITORY build argument); otherwise this default applies.
+ARG SOURCE_REPOSITORY=https://github.com/ElNiak/picoquic.git
+# A failed clone or build fails the image; a failed test does not
 RUN cd /opt && \
-    git clone https://github.com/ElNiak/picoquic.git && \
+    git clone -- "${SOURCE_REPOSITORY}" picoquic && \
     cd /opt/picoquic && \
     git checkout ${VERSION} && \
-    cmake . && \
+    cmake . ${DEBUG_CFLAGS:+-DCMAKE_BUILD_TYPE=Debug "-DCMAKE_C_FLAGS_DEBUG=${DEBUG_CFLAGS}" "-DCMAKE_CXX_FLAGS_DEBUG=${DEBUG_CFLAGS}"} && \
     make && \
-    ./picoquic_ct || true
+    (./picoquic_ct || true)
 
 # Expose necessary ports
 EXPOSE 4443

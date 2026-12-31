@@ -1,6 +1,5 @@
 import os
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 from jinja2 import Environment, FileSystemLoader
@@ -58,10 +57,10 @@ def test_quote_shell():
 
 
 def test_quote_yaml():
-    """Test that the quote_yaml function correctly formats strings for YAML.
+    r"""Test that the quote_yaml function correctly formats strings for YAML.
 
     Note: quote_yaml currently uses yaml.safe_dump().strip(), which for plain
-    scalars appends a YAML document-end marker ('\\n...'). The assertions
+    scalars appends a YAML document-end marker ('\n...'). The assertions
     below intentionally depend on this implementation detail. If
     quote_yaml is refactored to strip or otherwise remove the document-end
     marker, these tests should be updated accordingly.
@@ -106,10 +105,6 @@ class TestServiceManager(IServiceManager):
         """No-op implementation of abstract prepare."""
         pass
 
-    def generate_deployment_commands(self, service_params, environment):
-        """No-op implementation of abstract generate_deployment_commands."""
-        return {}
-
     def handle_event(self, event):
         """No-op implementation of abstract handle_event."""
         pass
@@ -119,122 +114,6 @@ class TestServiceManager(IServiceManager):
 def service_manager():
     """Create a test service manager instance."""
     return TestServiceManager()
-
-
-def test_build_command_args(service_manager):
-    """Test that build_command_args correctly processes string and list inputs."""
-    # String input
-    assert service_manager.build_command_args("command arg1 arg2") == [
-        "command",
-        "arg1",
-        "arg2",
-    ]
-
-    # String with quotes
-    assert service_manager.build_command_args('echo "hello world"') == [
-        "echo",
-        "hello world",
-    ]
-
-    # List input
-    assert service_manager.build_command_args(["command", "arg1", "arg2"]) == [
-        "command",
-        "arg1",
-        "arg2",
-    ]
-
-    # Empty inputs
-    assert service_manager.build_command_args("") == []
-    assert service_manager.build_command_args([]) == []
-
-    # Non-string input
-    assert service_manager.build_command_args(123) == ["123"]
-
-
-def test_build_env_vars(service_manager):
-    """Test that build_env_vars correctly processes dict inputs."""
-    # Basic dict
-    assert service_manager.build_env_vars({"KEY": "value"}) == {"KEY": "value"}
-
-    # Dict with non-string values
-    assert service_manager.build_env_vars({"PORT": 8080}) == {"PORT": "8080"}
-
-    # Empty dict
-    assert service_manager.build_env_vars({}) == {}
-
-    # Non-dict input
-    assert service_manager.build_env_vars("not a dict") == {}
-
-
-def test_render_template_with_structured_args(service_manager, tmp_path):
-    """Test that render_template_with_structured_args correctly renders templates."""
-    # Create a test template
-    test_template = """
-    {# Environment variables #}
-    {% if env_vars %}
-    {% for key, value in env_vars.items() %}
-    export {{ key }}={{ value|quote_shell }}
-    {% endfor %}
-    {% endif %}
-
-    {# Command arguments #}
-    {% if command_args %}
-    {% for arg in command_args %}{{ arg|quote_shell }} {% endfor %}
-    {% else %}
-    echo "No command args"
-    {% endif %}
-
-    {# Extra fields #}
-    {% if extra_fields %}
-    {{ extra_fields }}
-    {% endif %}
-    """
-
-    # Write test template to temp file
-    template_path = tmp_path / "test_template.jinja"
-    with open(template_path, "w") as f:
-        f.write(test_template)
-
-    # Mock the render_commands method
-    with patch.object(service_manager, "render_commands") as mock_render:
-        # Set up the mock to return the rendered content
-        def side_effect(
-            params, template_name, cmd_args=None, env_vars=None, extra_fields=None
-        ):
-            return f"RENDERED: template={template_name}, args={cmd_args}, env={env_vars}, extra={extra_fields}"
-
-        mock_render.side_effect = side_effect
-
-        # Test with all parameters
-        result = service_manager.render_template_with_structured_args(
-            "test_template.jinja",
-            {"param": "value"},
-            ["command", "arg1", "arg2"],
-            {"ENV": "value"},
-            "extra: true",
-        )
-
-        # Verify correct parameters were passed
-        mock_render.assert_called_with(
-            {"param": "value"},
-            "test_template.jinja",
-            ["command", "arg1", "arg2"],
-            {"ENV": "value"},
-            "extra: true",
-        )
-
-        # Check result
-        assert "RENDERED" in result
-        assert "template=test_template.jinja" in result
-
-        # Test with minimal parameters
-        result = service_manager.render_template_with_structured_args(
-            "test_template.jinja"
-        )
-        assert "RENDERED" in result
-        assert "args=None" in result
-        assert "env=None" in result
-        assert "extra=None" in result
 
 
 def test_validate_structure_valid():

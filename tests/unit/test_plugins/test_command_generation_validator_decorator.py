@@ -6,7 +6,7 @@ from panther.plugins.services.service_manager_mixin import (
     validate_structure,
 )
 
-pytestmark = [pytest.mark.unit, pytest.mark.command_generation]
+pytestmark = [pytest.mark.command_generation]
 
 
 # Test data factories to eliminate duplication

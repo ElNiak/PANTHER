@@ -3,12 +3,17 @@
 import json
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional, Set
 
 from panther.core.outputs.output_aggregator import OutputAggregator
 from panther.core.outputs.service_health_analyzer import (
     ServiceHealth,
     ServiceHealthAnalyzer,
+)
+from panther.core.reporting.result_serialization import save_test_result
+from panther.plugins.environments.network_environment.link_safe_copy import (
+    RefusedPlaceError,
+    opener_below,
 )
 from panther.plugins.services.testers.tester_interface import ITesterManager
 
@@ -20,6 +25,10 @@ class OutputAnalyzer:
         """Initialize output analyzer with reference to parent test case."""
         self.test_case = test_case
         self.logger = test_case.logger
+        # What each tester's analysis gave, for the grade of the services
+        self._tester_results: Dict[str, Any] = {}
+        # The places a WARNING has named that keep analysis files from being written
+        self._refused_places: Set[str] = set()
 
     def collect_outputs(self) -> Dict[str, Any]:
         """Collect outputs from all execution environments."""
@@ -55,9 +64,11 @@ class OutputAnalyzer:
                 environment_emitter=env_emitter,
             )
 
-            # Collect outputs from execution environments (both network and execution environments)
+            # Collect outputs from execution environments (both network and execution
+            # environments)
             self.logger.info(
-                f"Getting environments from test_case.environment_plugin_manager: {len(self.test_case.environment_plugin_manager)} environments"
+                "Getting environments from test_case.environment_plugin_manager: "
+                f"{len(self.test_case.environment_plugin_manager)} environments"
             )
             all_environments = self.test_case.environment_plugin_manager.copy()
             self.logger.info(
@@ -101,7 +112,7 @@ class OutputAnalyzer:
         """Run analysis on collected outputs using configured testers."""
         self.logger.info("Running tester analysis on collected outputs")
 
-        analysis_results = {}
+        analysis_results = self._tester_results = {}
 
         try:
             # Get emitters if available
@@ -136,9 +147,6 @@ class OutputAnalyzer:
                     tester_name = tester.service_name
                     self.logger.info(f"Running analysis with tester: {tester_name}")
 
-                    # Prepare tester inputs
-                    tester_inputs = self._prepare_tester_inputs(tester, outputs)
-
                     # Set collected outputs on the tester
                     tester.set_collected_outputs(outputs)
 
@@ -154,7 +162,8 @@ class OutputAnalyzer:
                             "status": "completed",
                         }
                         self.logger.info(
-                            f"Tester {tester_name} analysis completed in {duration:.2f}s"
+                            f"Tester {tester_name} analysis completed "
+                            f"in {duration:.2f}s"
                         )
                     else:
                         analysis_results[tester_name] = {
@@ -177,11 +186,16 @@ class OutputAnalyzer:
 
             # Emit analysis completed
             if service_emitter:
+                # An analysis that completed can still have found a failure: a
+                # tester passed only when its results are a mapping whose
+                # "passed" is true
                 passed_count = len(
                     [
                         r
                         for r in analysis_results.values()
                         if r.get("status") == "completed"
+                        and isinstance(r["results"], Mapping)
+                        and r["results"].get("passed", False)
                     ]
                 )
                 service_emitter.emit_tester_analysis_completed(
@@ -190,7 +204,10 @@ class OutputAnalyzer:
                     test_name=self.test_case.test_name,
                     analysis_passed=passed_count == len(tester_managers),
                     findings=analysis_results,
-                    summary=f"Analysis completed: {passed_count}/{len(tester_managers)} testers passed",
+                    summary=(
+                        f"Analysis completed: {passed_count}/{len(tester_managers)} "
+                        "testers passed"
+                    ),
                     duration=time.time() - start_time,
                 )
 
@@ -211,43 +228,6 @@ class OutputAnalyzer:
                 )
             return analysis_results
 
-    def _prepare_tester_inputs(
-        self, tester: ITesterManager, outputs: Dict[str, Any]
-    ) -> Dict[str, Any]:
-        """Prepare inputs for tester analysis."""
-        # Extract relevant outputs for the tester
-        tester_inputs = {
-            "test_name": self.test_case.test_name,
-            "test_dir": str(self.test_case.test_experiment_dir),
-            "outputs": outputs,
-            "service_logs": {},
-            "network_captures": {},
-            "metrics": {},
-        }
-
-        # Add service-specific logs
-        for service_manager in self.test_case.service_managers:
-            service_name = service_manager.service_name
-            log_path = self.test_case.test_experiment_dir / service_name / "service.log"
-            if log_path.exists():
-                tester_inputs["service_logs"][service_name] = str(log_path)
-
-        # Add network captures if available
-        pcap_dir = self.test_case.test_experiment_dir / "pcaps"
-        if pcap_dir.exists():
-            for pcap_file in pcap_dir.glob("*.pcap"):
-                tester_inputs["network_captures"][pcap_file.stem] = str(pcap_file)
-
-        # Add metrics if available
-        metrics_file = self.test_case.test_experiment_dir / "metrics.json"
-        if metrics_file.exists():
-            import json
-
-            with open(metrics_file, "r") as f:
-                tester_inputs["metrics"] = json.load(f)
-
-        return tester_inputs
-
     def _register_outputs_before_collection(self):
         """Register outputs from all environments before collection starts.
 
@@ -258,7 +238,8 @@ class OutputAnalyzer:
         self.logger.debug("Pre-registering outputs before collection")
 
         # Get all environments that need output registration
-        # Use the actual environment plugin manager that contains all environment instances
+        # Use the actual environment plugin manager that contains all environment
+        # instances
         all_environments = self.test_case.environment_plugin_manager.copy()
 
         # Register outputs for each environment
@@ -273,43 +254,96 @@ class OutputAnalyzer:
                     )
                 except Exception as e:
                     self.logger.warning(
-                        f"Failed to pre-register outputs for {env.__class__.__name__}: {e}"
+                        "Failed to pre-register outputs for "
+                        f"{env.__class__.__name__}: {e}"
                     )
                     # Continue with other environments
 
         self.logger.debug("Pre-registration complete")
 
-    def _save_analysis_results(self, results: Dict[str, Any]) -> None:
-        """Save analysis results to disk."""
-        try:
-            import json
+    def _save_json(
+        self, path: Path, data: Any, default: Optional[Callable[[Any], Any]] = None
+    ) -> bool:
+        """Write a JSON file below the test's folder, through no link there.
 
+        A container can write in that folder. When a link, or anything else that is
+        no plain file, stands in the file's place or a link stands in the place of
+        the folder that holds it, the file is left out. A WARNING names the place,
+        once for all the files that it keeps out.
+
+        Args:
+            path: The file. The folder that holds it is made when it is missing.
+            data: What to write.
+            default: As for ``json.dump``.
+
+        Returns:
+            Whether the file was written.
+        """
+        test_dir = self.test_case.test_experiment_dir
+        try:
+            with open(path, "w", opener=opener_below(test_dir)) as f:
+                json.dump(data, f, indent=2, default=default)
+        except RefusedPlaceError as e:
+            if e.reason not in self._refused_places:
+                self._refused_places.add(e.reason)
+                self.logger.warning(f"{e.reason}: no analysis file is written there")
+            return False
+        return True
+
+    def _save_analysis_results(self, results: Dict[str, Any]) -> None:
+        """Save analysis results to disk.
+
+        The combined and per-tester results go to JSON files under the test's
+        ``analysis/`` directory, and the combined results also go to
+        ``<test>_result.yaml`` in the test's directory. The YAML copy is made
+        from a JSON round trip, so any value JSON writes as a string is written
+        as that string.
+        """
+        try:
             analysis_dir = self.test_case.test_experiment_dir / "analysis"
-            analysis_dir.mkdir(exist_ok=True)
 
             # Save combined results
             results_file = analysis_dir / "analysis_results.json"
-            with open(results_file, "w") as f:
-                json.dump(results, f, indent=2, default=str)
-
-            self.logger.info(f"Analysis results saved to {results_file}")
+            if self._save_json(results_file, results, default=str):
+                self.logger.info(f"Analysis results saved to {results_file}")
 
             # Save individual tester results
             for tester_name, tester_results in results.items():
                 if tester_results.get("results"):
                     tester_file = analysis_dir / f"{tester_name}_results.json"
-                    with open(tester_file, "w") as f:
-                        json.dump(tester_results["results"], f, indent=2, default=str)
+                    self._save_json(tester_file, tester_results["results"], default=str)
+
+            save_test_result(
+                str(self.test_case.test_experiment_dir.parent),
+                self.test_case.test_name,
+                json.loads(json.dumps(results, default=str)),
+            )
 
         except Exception as e:
             self.logger.error(f"Failed to save analysis results: {e}")
             # Continue execution even if save fails
 
+    def _testers_with_a_violation(self) -> List[str]:
+        """Return the testers whose last analysis reported a violation.
+
+        A tester's results name one verdict per service it analysed, its own
+        included. Results of another shape report no violation.
+        """
+        names = []
+        for name, entry in self._tester_results.items():
+            row = entry.get("results")
+            for key in ("detailed_results", name, "verdict"):
+                row = row.get(key) if isinstance(row, dict) else None
+            if row == "NON_COMPLIANT":
+                names.append(name)
+        return names
+
     def run_service_health_analysis(self) -> List[ServiceHealth]:
         """Analyze ALL services (IUT + tester) for basic health metrics.
 
         Iterates through environment plugins to find service managers,
-        then runs generic health analysis on each service's log directory.
+        then runs generic health analysis on each service's log directory. A
+        tester's violation is read from the last run_tester_analysis.
 
         Returns:
             List of ServiceHealth results.
@@ -332,6 +366,8 @@ class OutputAnalyzer:
                 results = analyzer.analyze_all_services(
                     env.services_managers,
                     _get_log_dir,
+                    self._testers_with_a_violation(),
+                    run_dir=self.test_case.test_experiment_dir,
                 )
                 health_results.extend(results)
 
@@ -361,11 +397,9 @@ class OutputAnalyzer:
         """Save service health results to analysis/service_health.json."""
         try:
             analysis_dir = self.test_case.test_experiment_dir / "analysis"
-            analysis_dir.mkdir(exist_ok=True)
             health_file = analysis_dir / "service_health.json"
-            with open(health_file, "w") as f:
-                json.dump([h.to_dict() for h in health_results], f, indent=2)
-            self.logger.info("Service health saved to %s", health_file)
+            if self._save_json(health_file, [h.to_dict() for h in health_results]):
+                self.logger.info("Service health saved to %s", health_file)
         except Exception as e:
             self.logger.error("Failed to save service health: %s", e)
 

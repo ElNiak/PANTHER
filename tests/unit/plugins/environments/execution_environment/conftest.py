@@ -1,18 +1,39 @@
-"""
-Shared fixtures and utilities for execution environment tests.
-"""
+"""Shared fixtures and utilities for execution environment tests."""
 
 import os
+import resource
 import shutil
 import tempfile
-from pathlib import Path
-from typing import Any, Dict, Optional
-from unittest.mock import MagicMock, Mock
+from typing import Any, Dict
+from unittest.mock import Mock
 
 import pytest
 
 from panther.config.core.models.environment import EnvironmentConfig
 from panther.core.observer.management.event_manager import EventManager
+
+
+@pytest.fixture(autouse=True)
+def keep_the_core_limit(monkeypatch):
+    """Keep gdb's setup from lifting the test process's own core-size limit.
+
+    gdb's setup calls resource.setrlimit in the test process; here it does
+    nothing, for the setups a test runs in its body or in a function-scoped
+    fixture set up after this one, until the test's monkeypatch is undone.
+    A gdb setup that runs before this fixture is set up, or after the test's
+    monkeypatch is undone (in the test, in a later fixture, or at
+    monkeypatch's own teardown, which comes after the teardown of every
+    function-scoped fixture set up after it), reaches the real setrlimit.
+    Among them, for example: one in a fixture of a wider scope (session,
+    package, module or class) set up before this one, in an autouse fixture
+    of a pytest plugin or of a higher conftest, in an autouse fixture of this
+    conftest whose name sorts before this one's, in code run at import, at
+    collection or in a hook before the test's fixtures, or after a
+    ``monkeypatch.undo()`` in the test or in a later fixture. A test that
+    records the calls patches setrlimit again in its own body or fixture,
+    which applies after this one.
+    """
+    monkeypatch.setattr(resource, "setrlimit", lambda *args: None)
 
 
 @pytest.fixture
@@ -163,24 +184,13 @@ def memcheck_config():
 
 @pytest.fixture
 def iterations_config():
-    """Provide an iterations specific configuration."""
-    return {
-        "type": "iterations",
-        "config": {
-            "base_environment": "docker_container",
-            "iterations": {
-                "count": 10,  # Reduced for testing
-                "parallel": 2,
-                "timeout": 60,  # Reduced for testing
-            },
-            "statistics": {
-                "collect_timing": True,
-                "collect_metrics": True,
-                "confidence_interval": 0.95,
-            },
-            "failure_handling": {"continue_on_failure": True, "max_failures": 3},
-        },
-    }
+    """Keyword arguments for IterationsConfig that run three iterations at once.
+
+    The parallel-run tests that take it also count to three in their own
+    bodies (the slot numbers, the counts in the summary lines), so a change
+    of this count changes those bodies too.
+    """
+    return {"iterations": 3, "parallel": True}
 
 
 @pytest.fixture

@@ -18,15 +18,17 @@ ARG BASE_IMAGE_DIGEST=sha256:965fbcae990b0467ed5657caceaec165018ef44a4d2d46c7cde
 
 # Define build arguments for version-specific configurations
 ARG VERSION=master
-ARG DEPENDENCIES="[]"  # JSON-formatted list of dependencies
-ARG USER_N=root  # Define USER_N with default value
+# JSON-formatted list of dependencies
+ARG DEPENDENCIES="[]"
+# Define USER_N with default value
+ARG USER_N=root
 ARG BASE_IMAGE=panther_base_service:latest
 
 # =============================================================================
 # STAGE 1: BUILD - Cross-platform build environment for QUICHE
 # =============================================================================
 
-FROM --platform=$TARGETPLATFORM ${BASE_IMAGE} AS base
+FROM ${BASE_IMAGE} AS base
 
 # Re-declare ARGs after FROM to make them available in this stage
 ARG VERSION
@@ -66,17 +68,57 @@ ENV CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
     CMAKE_C_COMPILER_aarch64=aarch64-linux-gnu-gcc \
     CMAKE_CXX_COMPILER_aarch64=aarch64-linux-gnu-g++
 
+# quiche's BoringSSL build needs CMake 3.5 or later and a C and a C++
+# compiler: the base image installs cmake and build-essential from the
+# distribution, for the target architecture.
+
+# Layer 2: Rust toolchain
+RUN curl https://sh.rustup.rs -sSf | sh -s -- -y
+ENV PATH="/root/.cargo/bin:${PATH}"
+
+# Layer 3: quiche at the pinned commit, with PANTHER's patched packet.rs
+WORKDIR /opt
+# The repository quiche is cloned from. PANTHER passes SOURCE_REPOSITORY
+# only when a repository is named (a service's source_repository or a
+# SOURCE_REPOSITORY build argument); otherwise this default applies.
+# The files PANTHER lays over the clone below (file_to_change/) replace a fork's own copies.
+ARG SOURCE_REPOSITORY=https://github.com/cloudflare/quiche
+RUN git clone -- "${SOURCE_REPOSITORY}" quiche
+
+WORKDIR /opt/quiche
+RUN git checkout 4bda0917dd5aa535f39214063ee85c2cad00ceb2 && \
+    git submodule update --init
+
+COPY file_to_change/rfc9000/packet_0.9.0.rs /opt/quiche/src/packet.rs
+
+# The exact library versions this commit is built with; --locked stops the
+# build when the list does not fit the commit. cargo must choose a version of
+# every library the commit names, boring 2.x included, though this build does
+# not compile it. crates.io has withdrawn every 2.x; cargo still takes a
+# withdrawn version that a lock file names
+COPY file_to_change/rfc9000/Cargo.lock /opt/quiche/Cargo.lock
+
+# quiche-server and quiche-client, the binaries the run commands name, are
+# binaries of the apps package, not examples: cargo writes them to
+# /opt/quiche/target/debug/. A failed build fails the image; a failed test
+# does not
+RUN cargo build --locked --bin quiche-server --bin quiche-client
+RUN cargo test || true
+
 # =============================================================================
 # FINAL STAGE: Runtime configuration with platform metadata
 # =============================================================================
 
 # Target platform runtime stage
-FROM --platform=$TARGETPLATFORM base AS runtime
+FROM base AS runtime
 
 # Layer: Runtime configuration
 EXPOSE 4443 8080
 
-RUN mkdir -p /app/logs /opt/certs /opt/ticket
+# /var/www is the directory the server serves, with the object the Ivy QUIC
+# tester and quiche's client request (GET /index.html)
+RUN mkdir -p /app/logs /opt/certs /opt/ticket /var/www && \
+    echo "<html><body>quiche</body></html>" > /var/www/index.html
 
 # Platform and build metadata for debugging and compliance
 ARG BUILDPLATFORM

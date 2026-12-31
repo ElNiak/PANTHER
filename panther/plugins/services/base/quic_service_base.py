@@ -2,12 +2,16 @@
 
 import logging
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional, Protocol
+from typing import Any, Dict, List, Optional
 
-from panther.core.command_processor.utils import CommandUtils
 from panther.core.utils.string_representation_mixin import StringRepresentationMixin
+from panther.plugins.services.base.rust_quic_host_checks import is_target_host
 from panther.plugins.services.iut.implementation_interface import IImplementationManager
-from panther.plugins.services.services_interface import IServiceManager
+
+# The client's network.destination that the version files held while nothing read
+# it, and a configuration may hold a copy of. Under Shadow it is also the server's
+# address, and stays ignored: there the server's host name is the dotted one.
+_FORMER_DESTINATION = "11.0.0.1"
 
 
 class BaseQUICServiceManager(IImplementationManager, StringRepresentationMixin, ABC):
@@ -84,17 +88,30 @@ class BaseQUICServiceManager(IImplementationManager, StringRepresentationMixin, 
 
     @abstractmethod
     def _get_binary_name(self) -> str:
-        """Return the binary name for this implementation."""
+        """Return the binary name for this implementation.
+
+        ``_get_binary_path`` joins it to the manager's working_dir when one
+        is set.
+        """
         pass
 
     def _get_binary_path(self) -> str:
-        """Return the full path to the binary.
+        """Return the binary name, joined to working_dir when one is set.
 
         This method can be overridden by implementations that need custom paths.
-        By default, it combines the working directory with the binary name.
+        By default, it joins the binary name to the working directory when one
+        is set. A manager without a ``generate_run_command`` of its own gets
+        ServiceManagerMixin's placeholder run command when ServiceManagerMixin
+        comes before IServiceManager in its MRO, as it does under the IUT or
+        tester mixins, and that run starts this path with no arguments; a
+        manager that renders its own run command names its binary there. The
+        placeholder puts the result in command_binary as it is, so a method
+        overriding this one returns a str: unless the service sets a
+        command_override that is text with something in it, which replaces the
+        run command's binary and arguments, any other type fails validation.
 
         Returns:
-            Full path to the binary executable
+            The binary name, or working_dir joined to it when one is set.
         """
         binary_name = self._get_binary_name()
 
@@ -111,6 +128,12 @@ class BaseQUICServiceManager(IImplementationManager, StringRepresentationMixin, 
     def _get_server_specific_args(self, **kwargs) -> List[str]:
         """Get implementation-specific server arguments.
 
+        The base builds no run command: a manager's own
+        ``generate_run_command`` may call this hook for the server role's
+        options. A manager whose run command does not call it gets nothing
+        from it, and ServiceManagerMixin's placeholder run command does not
+        call it.
+
         Args:
             **kwargs: Configuration parameters
 
@@ -123,6 +146,12 @@ class BaseQUICServiceManager(IImplementationManager, StringRepresentationMixin, 
     def _get_client_specific_args(self, **kwargs) -> List[str]:
         """Get implementation-specific client arguments.
 
+        The base builds no run command: a manager's own
+        ``generate_run_command`` may call this hook for the client role's
+        options. A manager whose run command does not call it gets nothing
+        from it, and ServiceManagerMixin's placeholder run command does not
+        call it.
+
         Args:
             **kwargs: Configuration parameters
 
@@ -130,56 +159,6 @@ class BaseQUICServiceManager(IImplementationManager, StringRepresentationMixin, 
             List of client-specific command arguments
         """
         pass
-
-    def generate_run_command(self, **kwargs) -> str:
-        """Generate run command using template method pattern.
-
-        This method provides the common structure for generating QUIC commands,
-        delegating implementation-specific details to abstract methods.
-
-        Args:
-            **kwargs: Command generation parameters including:
-                - role: 'client' or 'server'
-                - host: Target host (for client)
-                - port: Port number
-                - cert_dir: Certificate directory
-                - key_file: Key file path
-                - version: QUIC version
-
-        Returns:
-            Complete command string
-        """
-        role = kwargs.get("role", "client")
-
-        # Extract common parameters
-        params = self._extract_common_params(**kwargs)
-
-        # Build base command with full binary path
-        cmd_parts = [self._get_binary_path()]
-
-        # Add common arguments based on role
-        if role == "server":
-            cmd_parts.extend(self._build_server_args(params))
-            cmd_parts.extend(self._get_server_specific_args(**kwargs))
-        else:
-            cmd_parts.extend(self._build_client_args(params))
-            cmd_parts.extend(self._get_client_specific_args(**kwargs))
-
-        # Build final command with proper escaping
-        import shlex
-
-        # Special handling for multi-part binary commands (e.g., "python script.py")
-        binary_path = cmd_parts[0]
-        if " " in binary_path and not binary_path.startswith('"'):
-            # Split the binary path into components
-            binary_components = binary_path.split()
-            # Replace the first element with the split components
-            cmd_parts = binary_components + cmd_parts[1:]
-
-        command = " ".join(shlex.quote(str(part)) for part in cmd_parts)
-
-        self._quic_logger.debug(f"Generated {role} command: {command}")
-        return command
 
     def _extract_common_params(self, **kwargs) -> Dict[str, Any]:
         """Extract common parameters used by all implementations.
@@ -202,148 +181,55 @@ class BaseQUICServiceManager(IImplementationManager, StringRepresentationMixin, 
             "output_dir": kwargs.get("output_dir", "/logs"),
         }
 
-    def _build_server_args(self, params: Dict[str, Any]) -> List[str]:
-        """Build common server arguments.
+    def _client_destination(self, written: Any) -> Optional[str]:
+        """Return the host a client connects to in the place of its target.
+
+        ``protocol.target`` still names the service the client waits for.
 
         Args:
-            params: Common parameters
+            written: The destination of the version config's client block.
 
         Returns:
-            List of server arguments
+            The host, an IPv6 address without brackets. None, and
+            ``protocol.target`` then applies, when the destination is None or
+            blank, or, after a warning, when it is ``11.0.0.1``, which the
+            version files held while nothing read it. A host that is not the
+            target is named with it in a warning.
+
+        Raises:
+            ValueError: When the destination is not a host name, an IPv4
+                address or an IPv6 address without a zone id, or starts with
+                ``-``.
         """
-        args = []
-
-        # Certificate and key
-        if params.get("cert_file"):
-            args.extend(["-c", params["cert_file"]])
-        if params.get("key_file"):
-            args.extend(["-k", params["key_file"]])
-
-        # Port
-        args.extend(["-p", str(params["port"])])
-
-        # Logging
-        if params.get("log_file"):
-            args.extend(["-l", params["log_file"]])
-
-        return args
-
-    def _build_client_args(self, params: Dict[str, Any]) -> List[str]:
-        """Build common client arguments.
-
-        Args:
-            params: Common parameters
-
-        Returns:
-            List of client arguments
-        """
-        args = []
-
-        # Host and port (usually positional for clients)
-        args.extend([params["host"], str(params["port"])])
-
-        # Version
-        version_arg = self._map_version(params["version"])
-        if version_arg:
-            args.extend(["-v", version_arg])
-
-        # Logging
-        if params.get("log_file"):
-            args.extend(["-l", params["log_file"]])
-
-        return args
-
-    def _map_version(self, version: str) -> Optional[str]:
-        """Map version string to implementation-specific format.
-
-        Args:
-            version: Standard version string (e.g., 'rfc9000')
-
-        Returns:
-            Implementation-specific version string or None
-        """
-        # Handle enum values
-        version_str = str(version)
-
-        # Extract enum value if it's in the format "VersionEnum.rfc9000"
-        if "VersionEnum." in version_str and "<" not in version_str:
-            version_str = version_str.split(".")[-1]
-
-        # Also handle numeric enum values (e.g., <VersionEnum.rfc9000: 1>)
-        elif "<VersionEnum." in version_str and ":" in version_str:
-            # Extract the part between . and :
-            dot_pos = version_str.find(".") + 1
-            colon_pos = version_str.find(":")
-            version_str = version_str[dot_pos:colon_pos].strip()
-
-        # Default version mapping - implementations can override
-        version_map = {
-            "rfc9000": "1",
-            "draft29": "ff00001d",
-            "draft27": "ff00001b",
-        }
-        return version_map.get(version_str, "1")  # Default to "1" for rfc9000
-
-    def generate_compile_command(self, **kwargs) -> str:
-        """Generate compile command for C/C++ implementations.
-
-        Most QUIC implementations use CMake, so we provide a sensible default.
-        Implementations can override if needed.
-
-        Args:
-            **kwargs: Compile parameters including:
-                - build_type: 'Release' or 'Debug'
-                - jobs: Number of parallel jobs
-
-        Returns:
-            Compile command string
-        """
-        build_type = kwargs.get("build_type", "Release")
-        jobs = kwargs.get("jobs", "$(nproc)")
-
-        return f"cmake -DCMAKE_BUILD_TYPE={build_type} . && make -j{jobs}"
-
-    def generate_pre_compile_command(self, **kwargs) -> str:
-        """Generate pre-compile command.
-
-        Default implementation for dependency installation or setup.
-
-        Args:
-            **kwargs: Pre-compile parameters
-
-        Returns:
-            Pre-compile command string or empty string
-        """
-        # Most implementations don't need pre-compile steps
-        return ""
-
-    def generate_post_compile_command(self, **kwargs) -> str:
-        """Generate post-compile command.
-
-        Default implementation for post-build steps.
-
-        Args:
-            **kwargs: Post-compile parameters
-
-        Returns:
-            Post-compile command string or empty string
-        """
-        # Most implementations don't need post-compile steps
-        return ""
-
-    def generate_post_run_command(self, **kwargs) -> str:
-        """Generate post-run command.
-
-        Default implementation for cleanup or result processing.
-
-        Args:
-            **kwargs: Post-run parameters
-
-        Returns:
-            Post-run command string or empty string
-        """
-        # Most implementations don't need post-run steps
-        return ""
+        if written is None or (isinstance(written, str) and not written.strip()):
+            return None
+        target = self.service_config_to_test.protocol.target
+        if written == _FORMER_DESTINATION:
+            self.logger.warning(
+                "%s: the version config's client network.destination %r is ignored: "
+                "it is a value the version files held while nothing read it; the "
+                "client connects to protocol.target %r",
+                self.service_name,
+                written,
+                target,
+            )
+            return None
+        if not is_target_host(written) or written.startswith("-"):
+            raise ValueError(
+                f"{self.service_name}: the version config's client "
+                f"network.destination {written!r} is not a host name, an IPv4 "
+                "address or an IPv6 address without a zone id"
+            )
+        if target and written != target:
+            self.logger.warning(
+                "%s: the client connects to the version config's "
+                "network.destination %r, not to protocol.target %r, the service "
+                "it still waits for",
+                self.service_name,
+                written,
+                target,
+            )
+        return written.strip("[]")
 
     def get_supported_features(self) -> Dict[str, bool]:
         """Get supported features for this implementation.
@@ -360,34 +246,3 @@ class BaseQUICServiceManager(IImplementationManager, StringRepresentationMixin, 
             "multipath": False,
             "qlog": True,
         }
-
-    def validate_configuration(self, **kwargs) -> List[str]:
-        """Validate configuration parameters.
-
-        Args:
-            **kwargs: Configuration to validate
-
-        Returns:
-            List of validation error messages (empty if valid)
-        """
-        errors = []
-
-        # Validate role
-        role = kwargs.get("role")
-        if role not in ["client", "server"]:
-            errors.append(f"Invalid role: {role}. Must be 'client' or 'server'")
-
-        # Validate port
-        port = kwargs.get("port", 4443)
-        if not isinstance(port, int) or port < 1 or port > 65535:
-            errors.append(f"Invalid port: {port}. Must be between 1 and 65535")
-
-        # Validate version
-        version = kwargs.get("version", "rfc9000")
-        supported_versions = ["rfc9000", "draft29", "draft27"]
-        if version not in supported_versions:
-            errors.append(
-                f"Unsupported version: {version}. Supported: {supported_versions}"
-            )
-
-        return errors

@@ -4,9 +4,15 @@ Tests experiment execution, options handling, plugin directories,
 metrics configuration, and Docker user mapping.
 """
 
-import pytest
+from unittest.mock import patch
 
+import click
+import pytest
+import yaml
+
+from panther.cli.commands.run import run
 from panther.cli.core.main import cli
+from panther.config.core.models.global_config import MetricsConfig
 
 
 class TestRunCommand:
@@ -241,18 +247,26 @@ class TestRunMetricsOptions:
     def test_run_metrics_disable_resource_monitoring(
         self, cli_runner, sample_config_file
     ):
-        """Test run command with resource monitoring disabled."""
-        result = cli_runner.invoke(
-            cli,
-            [
-                "run",
-                "--config",
-                str(sample_config_file),
-                "--enable-metrics",
-                "--metrics-disable-resource-monitoring",
-            ],
-        )
-        assert result.exit_code is not None
+        """The option switches the run's system metrics off; the manager is mocked."""
+        with patch("panther.core.experiment_manager.ExperimentManager") as manager:
+            experiment_manager = manager.return_value.__enter__.return_value
+            experiment_manager.run_tests.return_value = True
+            experiment_manager.passed_test_count = 1
+            experiment_manager.failed_test_count = 0
+            result = cli_runner.invoke(
+                cli,
+                [
+                    "run",
+                    "--config",
+                    str(sample_config_file),
+                    "--enable-metrics",
+                    "--metrics-disable-resource-monitoring",
+                ],
+            )
+        assert result.exit_code == 0, result.output
+        given = manager.call_args.kwargs
+        given["metrics_collector"].finalize()
+        assert given["global_config"].observers.metrics.collect_system_metrics is False
 
     def test_run_metrics_generate_report(self, cli_runner, sample_config_file):
         """Test run command with report generation enabled."""
@@ -550,3 +564,105 @@ class TestRunIntegration:
         )
 
         assert result.exit_code is not None
+
+
+class TestRunMetricsInterval:
+    """--metrics-interval takes the range the metrics section's interval takes."""
+
+    @staticmethod
+    def run_with_interval(cli_runner, temp_dir, sample_config, interval):
+        """Run with metrics on and the given interval; the manager is mocked.
+
+        The configuration's own interval is 5, and no sampler thread starts.
+
+        Returns:
+            The click result and the mocked ExperimentManager class.
+        """
+        config_file = temp_dir / "metrics_interval.yaml"
+        metrics = {"collection_interval": 5}
+        config_file.write_text(yaml.safe_dump({**sample_config, "metrics": metrics}))
+        with patch("panther.core.experiment_manager.ExperimentManager") as manager:
+            experiment_manager = manager.return_value.__enter__.return_value
+            experiment_manager.run_tests.return_value = True
+            experiment_manager.passed_test_count = 1
+            experiment_manager.failed_test_count = 0
+            result = cli_runner.invoke(
+                cli,
+                [
+                    "run",
+                    "--config",
+                    str(config_file),
+                    "--output-dir",
+                    str(temp_dir / "out"),
+                    "--metrics-output-dir",
+                    str(temp_dir / "metrics_state"),
+                    "--metrics-disable-resource-monitoring",
+                    "--enable-metrics",
+                    "--metrics-interval",
+                    interval,
+                ],
+            )
+        return result, manager
+
+    def test_the_option_and_the_section_have_the_same_bounds(self):
+        """A bound changed on one side only fails here."""
+        option = next(param for param in run.params if param.name == "metrics_interval")
+        field = MetricsConfig.model_json_schema()["properties"]["collection_interval"]
+
+        assert isinstance(option.type, click.IntRange)
+        assert option.type.min == field["minimum"]
+        assert option.type.max == field["maximum"]
+        assert not option.type.min_open
+        assert not option.type.max_open
+        # A clamped value would be changed without a word, not refused
+        assert not option.type.clamp
+
+    @pytest.mark.parametrize("interval", ["0", "-1", "3601"])
+    def test_an_interval_out_of_range_is_a_usage_error(
+        self, cli_runner, temp_dir, sample_config, interval
+    ):
+        """The error names the option, the value and the range; nothing runs."""
+        result, manager = self.run_with_interval(
+            cli_runner, temp_dir, sample_config, interval
+        )
+
+        assert result.exit_code == 2, result.output
+        assert "Invalid value for '--metrics-interval'" in result.output
+        assert f"{interval} is not in the range 1<=x<=3600" in result.output
+        manager.assert_not_called()
+
+    def test_the_refusal_needs_no_metrics_and_no_readable_configuration(
+        self, cli_runner, temp_dir, invalid_config_file
+    ):
+        """With metrics off, a file that is not YAML is not reached."""
+        result = cli_runner.invoke(
+            cli,
+            [
+                "run",
+                "--config",
+                str(invalid_config_file),
+                "--output-dir",
+                str(temp_dir / "out"),
+                "--disable-metrics",
+                "--metrics-interval",
+                "0",
+            ],
+        )
+
+        assert result.exit_code == 2, result.output
+        assert "Invalid value for '--metrics-interval'" in result.output
+        assert not (temp_dir / "out").exists()
+
+    @pytest.mark.parametrize("interval", ["1", "3600"])
+    def test_each_bound_reaches_the_collector(
+        self, cli_runner, temp_dir, sample_config, interval
+    ):
+        """The lowest and the highest interval replace the configuration's."""
+        result, manager = self.run_with_interval(
+            cli_runner, temp_dir, sample_config, interval
+        )
+
+        assert result.exit_code == 0, result.output
+        collector = manager.call_args.kwargs["metrics_collector"]
+        collector.finalize()
+        assert collector.collection_interval == int(interval)

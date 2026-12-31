@@ -3,11 +3,9 @@
 from typing import Any, Dict, List, Optional
 
 import pytest
-import yaml
 from pydantic import BaseModel, Field
 
 
-@pytest.mark.unit
 class TestClassifyComplexField:
     def test_dict_str_str(self):
         from panther.webapp.components.forms.form_models import classify_complex_field
@@ -51,7 +49,6 @@ class TestClassifyComplexField:
         assert classify_complex_field(str) is None
 
 
-@pytest.mark.unit
 class TestGetComplexFields:
     def test_docker_config_has_build_args(self):
         from panther.config.core.models.global_config import DockerConfig
@@ -78,7 +75,51 @@ class TestGetComplexFields:
         assert get_complex_fields(PathsConfig) == {}
 
 
-@pytest.mark.unit
+class BareMappings(BaseModel):
+    """Mappings whose annotations do not say what they hold."""
+
+    built: dict = Field(default_factory=lambda: {"LEVEL": "2"})
+    given: dict = Field({"LEVEL": "2"}, description="Variables")
+    empty: dict = Field(default_factory=dict)
+    nested: dict = Field({"a": {"b": "c"}})
+    numbers: dict = Field({"a": "b", "c": 1})
+    numbered: dict = Field({1: "a"})
+    required: dict = Field(...)
+    optional: Optional[dict] = Field({"LEVEL": "2"})
+    # Built from the fields before it, so there is no default to look at.
+    derived: dict = Field(default_factory=lambda data: {"LEVEL": "2"})
+
+
+class TestBareMappings:
+    @pytest.mark.parametrize("name", ["built", "given"])
+    def test_a_default_of_text_gets_the_key_value_editor(self, name):
+        from panther.webapp.components.forms.form_models import get_complex_fields
+
+        info = get_complex_fields(BareMappings)[name]
+
+        assert info.category == "dict_str"
+        assert info.value_type is str
+        assert info.description == ("Variables" if name == "given" else "")
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "empty",
+            "nested",
+            "numbers",
+            "numbered",
+            "required",
+            "optional",
+            "derived",
+        ],
+    )
+    def test_any_other_is_not_listed(self, name):
+        from panther.webapp.components.forms.form_models import get_complex_fields
+
+        assert name in BareMappings.model_fields
+        assert name not in get_complex_fields(BareMappings)
+
+
 class TestExtractSectionData:
     def test_dot_notation(self):
         from panther.webapp.components.forms.form_models import extract_section_data
@@ -98,7 +139,6 @@ class TestExtractSectionData:
         assert extract_section_data({"a": 1}, "b.c") is None
 
 
-@pytest.mark.unit
 class TestGlobalSectionMeta:
     def test_meta_has_expected_sections(self):
         from panther.webapp.components.forms.form_models import GLOBAL_SECTION_META

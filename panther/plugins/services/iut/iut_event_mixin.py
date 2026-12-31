@@ -1,5 +1,5 @@
-"""
-IUT Plugin Event Mixin Module
+"""IUT Plugin Event Mixin Module.
+
 This module provides the IUT-specific event emission facade.
 """
 

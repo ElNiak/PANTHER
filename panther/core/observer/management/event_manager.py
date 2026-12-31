@@ -8,8 +8,8 @@ Event distribution flow::
 
     notify(event)
       |
-      +--> Content-based duplicate detection (UUID signatures)
-      +--> Time-based duplicate detection (1s dedup window)
+      +--> Exact-copy detection (same type, entity and data values; top-level
+      |    values are compared by their text, a ``timestamp`` key is not)
       +--> Event validation (calls event.validate() if present)
       +--> History recording (bounded to 1000 events)
       +--> Observer matching:
@@ -33,11 +33,10 @@ See Also:
     `panther.core.observer.factory.ObserverFactory`
 """
 
-import logging
 import threading
 from collections import defaultdict
-from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from panther.core.events.base.event_base import BaseEvent
 from panther.core.observer.base.observer_interface import IObserver
@@ -53,7 +52,7 @@ class EventManager(LoggerMixin):
     Key features:
         - Priority-based observer notification (high to low)
         - Hierarchical event matching (e.g., ``test.start`` matches ``test``)
-        - Content-based and time-based event deduplication
+        - Content-based event deduplication: only an exact copy is dropped
         - Scoped observers with automatic lifecycle cleanup
         - Thread-safe with RLock synchronization
 
@@ -96,17 +95,9 @@ class EventManager(LoggerMixin):
         self.metrics = {"processed": 0, "errors": 0, "by_type": {}}
         # Duplicate event detection
         self.seen_event_signatures: Set[str] = set()
-        self.duplicate_detection_enabled = True
         self.max_signature_cache_size = 10000
         # Thread safety
         self._lock = threading.RLock()
-
-        # Event deduplication
-        self._recent_events: Dict[str, datetime] = {}
-        self._dedup_window_ms = 1000  # 1000ms (1 second) deduplication window
-
-        # Event correlation tracking
-        self._active_contexts: Dict[str, Dict[str, Any]] = {}
 
         # Observer scope and duplicate tracking
         self._observer_registry: Dict[str, Tuple[IObserver, str]] = (
@@ -118,18 +109,6 @@ class EventManager(LoggerMixin):
 
         self._initialized = True
         self.logger.info("EventManager singleton initialized")
-
-    @classmethod
-    def ensure_instance(cls):
-        """Ensure EventManager singleton exists and return it.
-
-        This is a convenience method that guarantees an EventManager instance
-        exists and returns it. Equivalent to get_instance() but with a clearer name.
-
-        Returns:
-            EventManager: The singleton instance
-        """
-        return cls.get_instance()
 
     @classmethod
     def get_instance(cls):
@@ -161,8 +140,31 @@ class EventManager(LoggerMixin):
         self.logger.error(f"Event {event.__class__.__name__} missing get_type() method")
         return f"{event.__class__.__name__}.unknown"
 
+    @staticmethod
+    def _priority_of(observer: IObserver, priority: Optional[int]) -> int:
+        """Return the priority given, else the observer's own ``get_priority()``.
+
+        Args:
+            observer: The observer being registered.
+            priority: The priority the caller gave, or None.
+
+        Returns:
+            ``priority`` when it is not None; else what ``observer.get_priority()``
+            returns when that is an integer; else 0.
+        """
+        if priority is not None:
+            return priority
+        get_priority = getattr(observer, "get_priority", None)
+        own_priority = get_priority() if callable(get_priority) else None
+        if isinstance(own_priority, int) and not isinstance(own_priority, bool):
+            return own_priority
+        return 0
+
     def register_observer(
-        self, observer: IObserver, event_types: List[str] = None, priority: int = 0
+        self,
+        observer: IObserver,
+        event_types: List[str] = None,
+        priority: Optional[int] = None,
     ):
         """Register an observer for specific event types with priority.
 
@@ -171,13 +173,15 @@ class EventManager(LoggerMixin):
         Args:
             observer: The observer instance to register
             event_types: List of event types to subscribe to, or None for all events
-            priority: Notification priority (default: 0)
+            priority: Notification priority; None takes the observer's own
+                ``get_priority()`` when it returns an integer, else 0
         """
         # Safety check for None observer
         if observer is None:
             self.logger.error("Cannot register None observer, skipping registration")
             return
 
+        priority = self._priority_of(observer, priority)
         with self._lock:
             if event_types:
                 for event_type in event_types:
@@ -225,7 +229,7 @@ class EventManager(LoggerMixin):
         observer_id: str,
         scope: str = "global",
         event_types: List[str] = None,
-        priority: int = 0,
+        priority: Optional[int] = None,
     ):
         """Register an observer only if not already registered, with scope tracking.
 
@@ -234,7 +238,8 @@ class EventManager(LoggerMixin):
             observer_id: Unique identifier for this observer
             scope: Scope of the observer (e.g., 'global', 'test', 'experiment')
             event_types: List of event types to subscribe to, or None for all events
-            priority: Notification priority (default: 0)
+            priority: Notification priority; None takes the observer's own
+                ``get_priority()`` when it returns an integer, else 0
         """
         with self._lock:
             # Check if observer already exists
@@ -260,7 +265,6 @@ class EventManager(LoggerMixin):
                 )
                 return None
 
-            # Register the observer
             self.register_observer(observer, event_types, priority)
 
             # Track in registry
@@ -279,6 +283,8 @@ class EventManager(LoggerMixin):
     def unregister_observer(self, observer: IObserver, event_types: List[str] = None):
         """Unregister an observer from specific or all event types.
 
+        Only the instance given is removed: another one equal to it stays.
+
         Args:
             observer: The observer instance to unregister
             event_types: List of event types to unsubscribe from, or None for all
@@ -295,7 +301,7 @@ class EventManager(LoggerMixin):
         """Helper to unregister observer from specific event types."""
         for event_type in event_types:
             self.observers[event_type] = [
-                (p, o) for p, o in self.observers[event_type] if o != observer
+                (p, o) for p, o in self.observers[event_type] if o is not observer
             ]
             self.logger.debug(
                 "Unregistered observer '%s' from event type '%s'",
@@ -305,57 +311,11 @@ class EventManager(LoggerMixin):
 
     def _unregister_from_all_types(self, observer: IObserver):
         """Helper to unregister observer from all event types."""
-        self.global_observers = [
-            (p, o) for p, o in self.global_observers if o != observer
-        ]
-        for event_type in self.observers:
-            self.observers[event_type] = [
-                (p, o) for p, o in self.observers[event_type] if o != observer
-            ]
+        self._drop_by_identity(observer)
         self.logger.debug(
             "Unregistered observer '%s' from all event types",
             observer.__class__.__name__,
         )
-
-    def _generate_event_signature(self, event: BaseEvent) -> str:
-        """Generate a signature for event deduplication."""
-        event_type = self._get_event_type_safely(event)
-        entity_id = getattr(event, "entity_id", "")
-
-        # For step progress events, include progress_percentage in signature to avoid
-        # incorrectly deduplicating legitimate progress updates
-        if event_type == "step.progress":
-            data = getattr(event, "data", {})
-            progress_pct = data.get("progress_percentage", "unknown")
-            step_id = data.get("step_id", "")
-            return f"{event_type}:{entity_id}:{step_id}:{progress_pct}"
-
-        # Include key data fields in signature for other events
-        data_keys = sorted(getattr(event, "data", {}).keys())
-        return f"{event_type}:{entity_id}:{','.join(data_keys)}"
-
-    def _is_duplicate_event(self, event: BaseEvent) -> bool:
-        """Check if this event is a duplicate within the deduplication window."""
-        signature = self._generate_event_signature(event)
-        now = datetime.now()
-
-        with self._lock:
-            if signature in self._recent_events:
-                last_time = self._recent_events[signature]
-                time_diff_ms = (now - last_time).total_seconds() * 1000
-                if time_diff_ms < self._dedup_window_ms:
-                    return True
-
-            # Update the timestamp for this signature
-            self._recent_events[signature] = now
-
-            # Clean up old signatures
-            cutoff_time = now - timedelta(milliseconds=self._dedup_window_ms * 2)
-            self._recent_events = {
-                sig: ts for sig, ts in self._recent_events.items() if ts > cutoff_time
-            }
-
-        return False
 
     def _is_content_duplicate(self, event: BaseEvent) -> bool:
         """Check if this event is a content-based duplicate using UUID signatures.
@@ -380,7 +340,6 @@ class EventManager(LoggerMixin):
                 )
                 return True
 
-            # Add to seen signatures
             self.seen_event_signatures.add(content_signature)
 
             # Prevent unbounded growth of signature cache
@@ -397,33 +356,16 @@ class EventManager(LoggerMixin):
 
             return False
 
-    def enable_duplicate_detection(self, enabled: bool = True):
-        """Enable or disable content-based duplicate detection."""
-        self.duplicate_detection_enabled = enabled
-        self.logger.info(
-            f"Content-based duplicate detection {'enabled' if enabled else 'disabled'}"
-        )
-
     def clear_signature_cache(self):
-        """Clear the content signature cache."""
+        """Clear the duplicate cache: the content signatures seen so far.
+
+        The experiment manager calls this when an experiment starts and after each
+        test, so an event is never dropped as a repeat of an event that an earlier
+        test or experiment sent, however soon after it comes.
+        """
         with self._lock:
             self.seen_event_signatures.clear()
-            self.logger.info("Cleared event signature cache for duplicate detection")
-
-    def set_event_context(self, context_id: str, context_data: Dict[str, Any]):
-        """Set context data for event correlation."""
-        with self._lock:
-            self._active_contexts[context_id] = context_data
-
-    def clear_event_context(self, context_id: str):
-        """Clear context data."""
-        with self._lock:
-            self._active_contexts.pop(context_id, None)
-
-    def get_event_context(self, context_id: str) -> Dict[str, Any]:
-        """Get context data for event correlation."""
-        with self._lock:
-            return self._active_contexts.get(context_id, {})
+            self.logger.debug("Cleared the event duplicate cache")
 
     def cleanup_none_observers(self):
         """Remove any None observers from all observer lists."""
@@ -475,25 +417,19 @@ class EventManager(LoggerMixin):
         Returns:
             bool: True if the event was successfully published
         """
-        # Check for duplicate events using content-based UUID if available
-        if self.duplicate_detection_enabled and self._is_content_duplicate(event):
+        # Drop an exact copy of an event already sent; an event that differs in
+        # a data value is delivered, however soon after the other it comes.
+        # Top-level values are compared by their text, and a top-level
+        # ``timestamp`` key is not compared
+        if self._is_content_duplicate(event):
             self.logger.debug(
                 "Content-based duplicate event detected, skipping: %s", event
             )
             return True
 
-        # Fallback to time-based duplicate detection
-        if self._is_duplicate_event(event):
-            self.logger.debug(
-                "Time-based duplicate event detected, skipping: %s", event
-            )
-            return True
-
-        # Validate event
         if not self._validate_event(event):
             return False
 
-        # Record event
         self._record_event(event)
 
         # Get and notify matching observers
@@ -598,7 +534,7 @@ class EventManager(LoggerMixin):
 
             except Exception as e:
                 self.logger.error(
-                    "Error notifying observer '%s' about event '%s': %s",
+                    "Observer '%s' raised while handling event '%s': %s",
                     observer.__class__.__name__ if observer else "None",
                     event_type,
                     str(e),
@@ -640,6 +576,23 @@ class EventManager(LoggerMixin):
     def cleanup_scoped_observers(self, scope: str):
         """Remove all observers from a specific scope.
 
+        An observer that an id in another scope still holds keeps all its
+        subscriptions, until the last scope that holds it is cleaned up. An id
+        holds its observer until a scope cleanup removes that id, also after a
+        direct ``unregister_observer``. An id that is registered in another scope
+        by the time the cleanup reaches it stays there.
+
+        An observer whose unregistering raises is dropped all the same, unless an
+        id in another scope holds it by then, and keeps no other one. One warning
+        names each such observer's id with its error's type and text. A cleanup
+        that ends normally then logs how many ids it took out of the scope, those
+        of observers that stay subscribed included.
+
+        An interrupt during the removal leaves the scope empty too, and goes on to
+        the caller after that warning, without the count, even when logging the
+        warning raises. One that falls before the removal or in its last step can
+        leave part of the scope, which the next cleanup of that scope removes.
+
         Args:
             scope: The scope to clean up (e.g., 'test', 'experiment')
         """
@@ -650,15 +603,38 @@ class EventManager(LoggerMixin):
 
             observer_ids_to_remove = list(self._scoped_observers[scope])
             removed_count = 0
+            # The text, not the exception: its traceback refers to this frame,
+            # and would keep the dropped observers alive until a garbage collection
+            failures: Dict[str, str] = {}
+            loop_ended = False
 
-            for observer_id in observer_ids_to_remove:
-                if observer_id in self._observer_registry:
-                    observer, observer_scope = self._observer_registry[observer_id]
+            try:
+                for observer_id in observer_ids_to_remove:
+                    observer = self._observer_in_scope(observer_id, scope)
+                    if observer is None:
+                        continue
 
                     # Unregister from all event types and global observers
-                    self.unregister_observer(observer)
+                    if not self._held_in_another_scope(observer, scope):
+                        try:
+                            self.unregister_observer(observer)
+                        except Exception as unregister_error:
+                            failures[observer_id] = self._name_error(unregister_error)
+                            self.logger.debug(
+                                "Unregistering observer '%s' with ID '%s' raised",
+                                observer.__class__.__name__,
+                                observer_id,
+                                exc_info=True,
+                            )
+                            # Asked again: the call that raised may have
+                            # registered it in another scope
+                            if not self._held_in_another_scope(observer, scope):
+                                self._drop_by_identity(observer)
 
-                    # Remove from registry
+                    # Remove from registry, unless the call above cleaned up this
+                    # scope itself
+                    if self._observer_in_scope(observer_id, scope) is None:
+                        continue
                     del self._observer_registry[observer_id]
                     removed_count += 1
 
@@ -668,13 +644,110 @@ class EventManager(LoggerMixin):
                         observer_id,
                         scope,
                     )
+                loop_ended = True
+            finally:
+                # What the loop did not reach: an interrupt, or an error outside the
+                # guard above, stopped it
+                for observer_id in observer_ids_to_remove:
+                    observer = self._observer_in_scope(observer_id, scope)
+                    if observer is not None:
+                        if not self._held_in_another_scope(observer, scope):
+                            self._drop_by_identity(observer)
+                        del self._observer_registry[observer_id]
 
-            # Clear the scope
-            del self._scoped_observers[scope]
+                # Clear the scope, unless a call above did
+                self._scoped_observers.pop(scope, None)
+
+                if failures:
+                    try:
+                        self.logger.warning(
+                            "Unregistering %d observers from scope '%s' raised; their "
+                            "ids were removed all the same: %s",
+                            len(failures),
+                            scope,
+                            ", ".join(
+                                f"{observer_id} ({error})"
+                                for observer_id, error in sorted(failures.items())
+                            ),
+                        )
+                    except Exception:
+                        # What stopped the loop goes on to the caller, not this error
+                        if loop_ended:
+                            raise
 
             self.logger.info(
                 "Cleaned up %d observers from scope '%s'", removed_count, scope
             )
+
+    def remove_from_scope(self, observers: List[IObserver], scope: str):
+        """Remove some observers of a scope, and leave its other ones.
+
+        Each one loses all its subscriptions, and every id that holds it in this
+        scope is dropped. Only the instances given are removed: another one equal
+        to one of them stays, and so does an id in another scope.
+
+        Args:
+            observers: The observer instances to remove
+            scope: The scope to drop their ids from (e.g., 'experiment')
+        """
+        with self._lock:
+            for observer in observers:
+                self._drop_by_identity(observer)
+            for observer_id, (held, held_scope) in list(
+                self._observer_registry.items()
+            ):
+                if held_scope == scope and any(held is o for o in observers):
+                    del self._observer_registry[observer_id]
+                    self._scoped_observers[scope].discard(observer_id)
+            if not self._scoped_observers.get(scope):
+                self._scoped_observers.pop(scope, None)
+            self.logger.debug(
+                "Removed the subscriptions of %d observers and their ids in scope '%s'",
+                len(observers),
+                scope,
+            )
+
+    def _drop_by_identity(self, observer: IObserver):
+        """Drop an observer from every list, without comparing or logging.
+
+        ``unregister_observer`` drops an observer from all event types with it, and
+        ``remove_from_scope`` each one it removes. A scope cleanup also calls it
+        itself, for an observer whose unregistering raised and for each one that it
+        did not reach, because an interrupt or another error stopped it.
+        """
+        self.global_observers = [
+            (p, o) for p, o in self.global_observers if o is not observer
+        ]
+        for event_type in self.observers:
+            self.observers[event_type] = [
+                (p, o) for p, o in self.observers[event_type] if o is not observer
+            ]
+
+    def _observer_in_scope(self, observer_id: str, scope: str) -> Optional[IObserver]:
+        """Return the observer registered under an id, or None if not in this scope."""
+        observer, held_scope = self._observer_registry.get(observer_id, (None, None))
+        return observer if held_scope == scope else None
+
+    def _held_in_another_scope(self, observer: IObserver, scope: str) -> bool:
+        """Return whether an id in a scope other than this one holds the same object."""
+        return any(
+            held is observer and held_scope != scope
+            for held, held_scope in self._observer_registry.values()
+        )
+
+    def _name_error(self, error: Exception) -> str:
+        """Return ``<type>: <text>``, or the type alone without a printable text."""
+        name = type(error).__name__
+        try:
+            text = str(error)
+        except Exception:
+            self.logger.debug(
+                "The text of a %s cannot be built; naming it by its type",
+                name,
+                exc_info=True,
+            )
+            text = ""
+        return f"{name}: {text}" if text else name
 
     def get_scoped_observer_count(self, scope: str = None) -> Dict[str, int]:
         """Get count of observers by scope.

@@ -1,7 +1,9 @@
 """Refactored PicoQUIC service manager using base classes."""
 
+import posixpath
+import shlex
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Protocol, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from panther.config.core.models import ProtocolConfig, ProtocolRole
 from panther.config.core.models.service import ServiceConfig
@@ -19,6 +21,124 @@ from panther.plugins.services.iut.iut_service_manager_mixin import (
 
 if TYPE_CHECKING:
     from panther.plugins.plugin_manager import PluginManager
+
+# The binary of the rfc9000 version config's server and client blocks, which
+# the image builds in /opt/picoquic.
+_DEFAULT_BINARY: Dict[str, str] = {"dir": "/opt/picoquic", "name": "./picoquicdemo"}
+
+# The ALPN of the rfc9000 version config's server and client blocks.
+_DEFAULT_ALPN = "hq-interop"
+
+# The ticket file option of the rfc9000 version config's client block.
+_DEFAULT_TICKET_FILE: Dict[str, str] = {"param": "-T", "file": "/opt/ticket/ticket.key"}
+
+# The shell characters a binary directory or name, or an ALPN, may not hold
+# (see _is_path_text): quotes, the backslash, the dollar sign and the backquote.
+_SHELL_CHARACTERS = frozenset("'\"\\$`")
+
+
+def _is_path_text(value: Any) -> bool:
+    """Return whether a role block's binary directory or name, or an ALPN, is usable.
+
+    The run command is split into shell words with shlex, so a space, a tab,
+    a carriage return or a line feed in the binary's path would split it into
+    a path and arguments, and an ALPN into several arguments. Any other
+    whitespace (str.isspace, such as U+00A0) is no word boundary for shlex,
+    but the path or the ALPN may not hold it either. A single or double quote
+    or a backslash would be read by shlex, and the entrypoint puts the working
+    directory inside a double-quoted cd, where a double quote ends the word
+    and a dollar sign or a backquote expands. The ALPN never enters that cd:
+    it goes into the entrypoint's double-quoted FULL_CMD assignment, which
+    escapes a backslash, a double quote and a backquote but still expands a
+    dollar sign, even inside single quotes.
+
+    Args:
+        value: The ``binary.dir`` or ``binary.name`` read from a role block,
+            or an ALPN read from the service's ``alpn`` or a role block.
+
+    Returns:
+        True for non-empty text holding no whitespace, quote, backslash,
+        dollar sign or backquote; False for anything else (a number, a
+        boolean, a list, a mapping, an empty string, text holding any
+        whitespace, such as a space, a tab, a newline or U+00A0, or one of
+        those shell characters).
+    """
+    return (
+        isinstance(value, str)
+        and value != ""
+        and not any(char.isspace() or char in _SHELL_CHARACTERS for char in value)
+    )
+
+
+def _split_additional_parameters(
+    service_name: str, block_name: str, block: Any
+) -> List[str]:
+    """Return the shell words of a role block's ``protocol.additional_parameters``.
+
+    A block or a ``protocol`` that is not a mapping, a missing key and a null
+    value give no word.
+
+    Args:
+        service_name: The service's name, for the error message.
+        block_name: ``server`` or ``client``, the version config block read.
+        block: The role block read from the version config.
+
+    Returns:
+        The value split into shell words with shlex.
+
+    Raises:
+        ValueError: When the value is not text, or is text that cannot be
+            split into shell words (an unbalanced quote); the message names
+            the service, the block and the value.
+    """
+    protocol = block.get("protocol") if isinstance(block, dict) else None
+    value = (
+        protocol.get("additional_parameters") if isinstance(protocol, dict) else None
+    )
+    if value is None:
+        return []
+    try:
+        if not isinstance(value, str):
+            raise ValueError("not text")
+        return shlex.split(value)
+    except ValueError as error:
+        raise ValueError(
+            f"{service_name}: the version config's {block_name} "
+            f"additional_parameters {value!r} cannot be split into shell words "
+            f"({error})"
+        ) from error
+
+
+def _qlog_arguments(block: Any) -> List[str]:
+    """Return the qlog option and directory of a server block's ``logging.qlog``.
+
+    picoquic's -q takes the directory its server writes qlogs into. The rule
+    is the one quant's ``_usable_qlog`` applies to its server block: the
+    block's ``param`` and ``dir`` are used only when both are text that is
+    not empty or whitespace-only, and are passed as written. A block, a
+    ``logging`` or a ``qlog`` that is not a mapping, a missing or unusable
+    ``param`` or ``dir``, and a qlog that names a file ``path`` instead of a
+    directory give no word, silently: no default qlog is taken in its place.
+
+    Args:
+        block: The server block read from the version config.
+
+    Returns:
+        The option and the directory, or an empty list.
+    """
+    logging_block = block.get("logging") if isinstance(block, dict) else None
+    qlog = logging_block.get("qlog") if isinstance(logging_block, dict) else None
+    if not isinstance(qlog, dict):
+        return []
+    param, directory = qlog.get("param"), qlog.get("dir")
+    if (
+        isinstance(param, str)
+        and isinstance(directory, str)
+        and param.strip()
+        and directory.strip()
+    ):
+        return [param, directory]
+    return []
 
 
 @register_plugin(
@@ -123,92 +243,69 @@ class PicoquicServiceManager(
         return "picoquicdemo"
 
     def _get_server_specific_args(self, **kwargs) -> List[str]:
-        """Get PicoQUIC-specific server arguments.
+        """Return the server's role arguments, which the run command renders.
+
+        They come in this order from the server block: the
+        ``protocol.additional_parameters`` split into shell words (see
+        :func:`_split_additional_parameters`), then the ``logging.qlog``
+        option and directory when both are set (see :func:`_qlog_arguments`).
+        An ``initial_version`` in the block is not passed.
 
         Args:
-            **kwargs: Configuration parameters
+            **kwargs: Unused.
 
         Returns:
-            List of server-specific arguments
+            The server's role arguments.
+
+        Raises:
+            ValueError: When the block's ``additional_parameters`` is not text
+                or cannot be split into shell words.
         """
-        args = []
-
-        # Get server parameters from service config
-        if hasattr(self.service_config_to_test, "version") and hasattr(
-            self.service_config_to_test.version, "server"
-        ):
-            server_params = self.service_config_to_test.version.server
-
-            # Add protocol-specific parameters
-            if isinstance(server_params, dict) and "protocol" in server_params:
-                protocol_params = server_params["protocol"]
-                if (
-                    isinstance(protocol_params, dict)
-                    and "additional_parameters" in protocol_params
-                ):
-                    # Split additional parameters if they're a single string with spaces
-                    additional_params = protocol_params["additional_parameters"]
-                    if isinstance(additional_params, str):
-                        # Use shlex.split to properly handle quoted arguments
-                        import shlex
-
-                        args.extend(shlex.split(additional_params))
-                    else:
-                        args.append(additional_params)
-
-        return args
+        block = getattr(
+            getattr(self.service_config_to_test, "version", None), "server", None
+        )
+        return _split_additional_parameters(
+            self.service_name, "server", block
+        ) + _qlog_arguments(block)
 
     def _get_client_specific_args(self, **kwargs) -> List[str]:
-        """Get PicoQUIC-specific client arguments.
+        """Return the client's role arguments, which the run command renders.
+
+        They come in this order from the client block: the ticket file's
+        option and path, the ``protocol.additional_parameters`` split into
+        shell words (see :func:`_split_additional_parameters`), and ``-v``
+        with the ``initial_version``. A ``ticket_file`` mapping that lacks
+        ``param`` or ``file`` takes ``-T`` or ``/opt/ticket/ticket.key`` for
+        it; a block, or a ``ticket_file``, that is missing or not a mapping
+        gives that whole default pair. A missing, null or empty
+        ``initial_version`` gives no ``-v``.
 
         Args:
-            **kwargs: Configuration parameters
+            **kwargs: Unused.
 
         Returns:
-            List of client-specific arguments
+            The client's role arguments.
+
+        Raises:
+            ValueError: When the block's ``additional_parameters`` is not text
+                or cannot be split into shell words.
         """
-        args = []
-
-        # Get client parameters from service config
-        if hasattr(self.service_config_to_test, "version") and hasattr(
-            self.service_config_to_test.version, "client"
-        ):
-            client_params = self.service_config_to_test.version.client
-
-            # Add ticket file for 0-RTT
-            if isinstance(client_params, dict) and "ticket_file" in client_params:
-                ticket_file_params = client_params["ticket_file"]
-                if (
-                    isinstance(ticket_file_params, dict)
-                    and "param" in ticket_file_params
-                    and "file" in ticket_file_params
-                ):
-                    args.extend(
-                        [ticket_file_params["param"], ticket_file_params["file"]]
-                    )
-
-            # Add protocol-specific parameters
-            if isinstance(client_params, dict) and "protocol" in client_params:
-                protocol_params = client_params["protocol"]
-                if (
-                    isinstance(protocol_params, dict)
-                    and "additional_parameters" in protocol_params
-                ):
-                    # Split additional parameters if they're a single string with spaces
-                    additional_params = protocol_params["additional_parameters"]
-                    if isinstance(additional_params, str):
-                        # Use shlex.split to properly handle quoted arguments
-                        import shlex
-
-                        args.extend(shlex.split(additional_params))
-                    else:
-                        args.append(additional_params)
-
-            # Add initial version
-            # Note: We add the version here instead of in base class to avoid duplication
-            if isinstance(client_params, dict) and "initial_version" in client_params:
-                args.extend(["-v", client_params["initial_version"]])
-
+        block = getattr(
+            getattr(self.service_config_to_test, "version", None), "client", None
+        )
+        ticket_file = block.get("ticket_file") if isinstance(block, dict) else None
+        if not isinstance(ticket_file, dict):
+            ticket_file = {}
+        args = [
+            ticket_file.get("param", _DEFAULT_TICKET_FILE["param"]),
+            ticket_file.get("file", _DEFAULT_TICKET_FILE["file"]),
+        ]
+        args.extend(_split_additional_parameters(self.service_name, "client", block))
+        initial_version = (
+            block.get("initial_version") if isinstance(block, dict) else None
+        )
+        if initial_version:
+            args.extend(["-v", str(initial_version)])
         return args
 
     def _extract_common_params(self, **kwargs) -> Dict[str, Any]:
@@ -277,9 +374,100 @@ class PicoquicServiceManager(
 
         return None
 
-    def get_service_name(self) -> str:
-        """Get the service name."""
-        return self.service_name
+    def _role_binary(self) -> Tuple[str, str]:
+        """Return the working directory and binary path of the role's block.
+
+        Each of the block's ``binary.dir`` and ``binary.name`` that is not
+        usable text (see :func:`_is_path_text`), or that sits in a ``binary``
+        that is not a mapping, takes the rfc9000 default with a warning naming
+        the service and the key. A name of ``.`` is not usable either, as the
+        binary would be the directory itself. A role with no block, or a block
+        that is empty or not a mapping, takes both defaults without a warning.
+        Both paths are normalised with POSIX rules, as they are paths inside
+        the Linux container, and a working directory that starts with exactly
+        two slashes, which those rules keep, starts with one.
+
+        Returns:
+            The binary's directory, and the binary's path inside it.
+        """
+        block = self._get_role_params()
+        binary = dict(_DEFAULT_BINARY)
+        if isinstance(block, dict) and block:
+            raw_binary = block.get("binary")
+            block_binary = raw_binary if isinstance(raw_binary, dict) else {}
+            for key in ("dir", "name"):
+                value = block_binary.get(key)
+                if not _is_path_text(value) or (key == "name" and value == "."):
+                    if raw_binary is None or isinstance(raw_binary, dict):
+                        found = repr(value)
+                    else:
+                        found = f"binary {raw_binary!r} is not a mapping"
+                    self.logger.warning(
+                        "%s: the version config's block has no usable binary.%s "
+                        "(%s); the rfc9000 default %r applies",
+                        self.service_name,
+                        key,
+                        found,
+                        binary[key],
+                    )
+                    continue
+                binary[key] = value
+        working_dir = posixpath.normpath(binary["dir"])
+        # normpath keeps exactly two leading slashes, whose meaning POSIX
+        # leaves to the system; Linux reads them as one.
+        if working_dir.startswith("//"):
+            working_dir = working_dir[1:]
+        return working_dir, posixpath.normpath(
+            posixpath.join(working_dir, binary["name"])
+        )
+
+    def _role_alpn(self) -> str:
+        """Return the ALPN the run command passes with ``-a``.
+
+        The service's ``alpn`` comes first, then the role block's
+        ``protocol.alpn.value``, then the rfc9000 ALPN ``hq-interop``. A
+        service ``alpn`` that is set but not usable text (see
+        :func:`_is_path_text`) is passed over with a warning naming the
+        service, the value and the ALPN used instead. So is a role block's
+        ``protocol.alpn`` that is set but is not a mapping or has no usable
+        ``value``; the block is read only when the service's ``alpn`` is not
+        usable. An unset source, or a block or ``protocol`` that is not a
+        mapping, is passed over without a warning.
+
+        Returns:
+            The ALPN identifier.
+        """
+        configured = getattr(self.service_config_to_test, "alpn", None)
+        if _is_path_text(configured):
+            return configured
+        block = self._get_role_params()
+        protocol = block.get("protocol") if isinstance(block, dict) else None
+        raw_alpn = protocol.get("alpn") if isinstance(protocol, dict) else None
+        value = raw_alpn.get("value") if isinstance(raw_alpn, dict) else None
+        block_usable = _is_path_text(value)
+        if configured is not None:
+            self.logger.warning(
+                "%s: the service config has no usable alpn (%r); the %s %r applies",
+                self.service_name,
+                configured,
+                "version config's ALPN" if block_usable else "rfc9000 default",
+                value if block_usable else _DEFAULT_ALPN,
+            )
+        if block_usable:
+            return value
+        if raw_alpn is not None:
+            if isinstance(raw_alpn, dict):
+                found = repr(value)
+            else:
+                found = f"protocol.alpn {raw_alpn!r} is not a mapping"
+            self.logger.warning(
+                "%s: the version config's block has no usable protocol.alpn.value "
+                "(%s); the rfc9000 default %r applies",
+                self.service_name,
+                found,
+                _DEFAULT_ALPN,
+            )
+        return _DEFAULT_ALPN
 
     def _get_docker_image_name(self, implementation_name: str = None) -> str:
         """Get the Docker image name for PicoQUIC.
@@ -323,8 +511,24 @@ class PicoquicServiceManager(
     def generate_run_command(self) -> Dict[str, Any]:
         """Generate the run command structure using templates for correct ordering.
 
+        The binary and its working directory come from the role's version
+        config block on every call, each key taking the rfc9000 default when
+        the block gives no usable value (see :meth:`_role_binary`). The ALPN
+        passed with ``-a`` is the service's ``alpn``, else the role block's,
+        else ``hq-interop``, with a warning for a source that is set but not
+        usable (see :meth:`_role_alpn`). The role's other arguments come from
+        :meth:`_get_server_specific_args` or :meth:`_get_client_specific_args`,
+        and the templates pass each of them as one shell word. The client
+        connects to its block's ``network.destination`` when it holds one (see
+        :meth:`_client_destination`), else to ``protocol.target``.
+
         Returns:
             Dictionary with run command configuration
+
+        Raises:
+            ValueError: When the role block's ``additional_parameters`` is not
+                text or cannot be split into shell words, or the client's
+                destination is not usable.
         """
         # Extract parameters for template rendering
         params = self._extract_common_params()
@@ -345,9 +549,12 @@ class PicoquicServiceManager(
             else:
                 role = str(role_obj).lower()
 
+        working_dir, binary_path = self._role_binary()
+        self.working_dir = working_dir
+
         # Prepare template parameters
         template_params = {
-            "binary_path": self._get_binary_path(),
+            "binary_path": binary_path,
             "certificates": {
                 "cert_param": "-c",
                 "cert_file": params.get("cert_file", "/opt/certs/cert.pem"),
@@ -367,105 +574,40 @@ class PicoquicServiceManager(
                 ),
             },
             "protocol": {
-                "alpn": {"param": "-a", "value": "hq-interop"},  # Default ALPN for QUIC
-                "additional_parameters": "",
+                "alpn": {"param": "-a", "value": self._role_alpn()},
             },
         }
 
         # Add role-specific parameters
         if role == "client":
-            # Client-specific template parameters
-            template_params["target"] = params.get("host", "localhost")
-
-            # Add ticket file for 0-RTT if available
-            if hasattr(self.service_config_to_test, "version") and hasattr(
-                self.service_config_to_test.version, "client"
-            ):
-                client_params = self.service_config_to_test.version.client
-
-                if isinstance(client_params, dict):
-                    # Handle ticket file
-                    if "ticket_file" in client_params and isinstance(
-                        client_params["ticket_file"], dict
-                    ):
-                        template_params["ticket_file"] = {
-                            "param": client_params["ticket_file"].get("param", "-T"),
-                            "file": client_params["ticket_file"].get(
-                                "file", "/opt/ticket/ticket.key"
-                            ),
-                        }
-                    else:
-                        template_params["ticket_file"] = {
-                            "param": "-T",
-                            "file": "/opt/ticket/ticket.key",
-                        }
-
-                    # Add initial version if specified
-                    if "initial_version" in client_params:
-                        template_params["initial_version"] = client_params[
-                            "initial_version"
-                        ]
-
-                    # Add additional protocol parameters
-                    if "protocol" in client_params and isinstance(
-                        client_params["protocol"], dict
-                    ):
-                        protocol_params = client_params["protocol"]
-                        if "additional_parameters" in protocol_params:
-                            template_params["protocol"]["additional_parameters"] = (
-                                protocol_params["additional_parameters"]
-                            )
-            else:
-                # Default ticket file
-                template_params["ticket_file"] = {
-                    "param": "-T",
-                    "file": "/opt/ticket/ticket.key",
-                }
+            network = params.get("network") or {}
+            destination = self._client_destination(network.get("destination"))
+            template_params["target"] = destination or params.get("host", "localhost")
+            template_params["role_args"] = self._get_client_specific_args()
 
             # Render using client template - this ensures correct argument order
             command_str = self.render_commands(
                 params=template_params, template_name="client_command.jinja"
             )
         else:
-            # Server-specific template parameters
-            if hasattr(self.service_config_to_test, "version") and hasattr(
-                self.service_config_to_test.version, "server"
-            ):
-                server_params = self.service_config_to_test.version.server
-
-                if isinstance(server_params, dict) and "protocol" in server_params:
-                    protocol_params = server_params["protocol"]
-                    if (
-                        isinstance(protocol_params, dict)
-                        and "additional_parameters" in protocol_params
-                    ):
-                        template_params["protocol"]["additional_parameters"] = (
-                            protocol_params["additional_parameters"]
-                        )
+            template_params["role_args"] = self._get_server_specific_args()
 
             # Render using server template
             command_str = self.render_commands(
                 params=template_params, template_name="server_command.jinja"
             )
 
-        # Get working directory
-        role_params = self._get_role_params()
-        if role_params and "binary" in role_params and "dir" in role_params["binary"]:
-            self.working_dir = role_params["binary"]["dir"]
-
         # Parse the rendered command to extract binary and args
-        import shlex
-
         command_parts = shlex.split(command_str)
         if command_parts:
             command_binary = command_parts[0]
             command_args = " ".join(shlex.quote(part) for part in command_parts[1:])
         else:
-            command_binary = self._get_binary_path()
+            command_binary = binary_path
             command_args = ""
 
         return {
-            "working_dir": self.working_dir,
+            "working_dir": working_dir,
             "command_binary": command_binary,
             "command_args": command_args,
             "timeout": self.service_config_to_test.timeout,
@@ -532,18 +674,3 @@ class PicoquicServiceManager(
         # Delegate to Docker mixin for image building
         if hasattr(super(), "prepare"):
             super().prepare(plugin_manager)
-
-    def generate_deployment_commands(self) -> str:
-        """Generate deployment commands for compatibility.
-
-        This method exists for backward compatibility with the old interface.
-
-        Returns:
-            Command string
-        """
-        params = self._extract_common_params()
-        return (
-            self.generate_run_command(**params)
-            .replace(self._get_binary_name(), "")
-            .strip()
-        )

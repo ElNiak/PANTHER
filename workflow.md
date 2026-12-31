@@ -41,6 +41,8 @@ graph TD
 4. **Experiment Configuration**: Load and validate test-specific configs
 5. **Test Case Initialization**: Create TestCase objects for each test
 
+PANTHER supports one live experiment per process, from the creation of its experiment manager until that manager's `cleanup()` ends (a `with` block calls it). A second manager created before then logs a warning: it takes over the process's one log file, and closes the recorders (observers) an earlier one left registered. The earlier one's event log, stored events, results and resource samples end there, also when the later one then fails to start. What it still sends is recorded with the later one's once the later one is set up and until it is cleaned up, and nowhere before or after that.
+
 ### Phase 2: Plugin Loading and Service Setup
 
 ```mermaid
@@ -55,7 +57,7 @@ graph TD
     H --> I[Generate Commands via Command Processor]
 ```
 
-Service managers inherit from specialized base classes (e.g., `BaseQUICServiceManager`) that provide common functionality through the template method pattern. This achieves 47.2% average code reduction across implementations.
+Service managers inherit from specialized base classes (e.g., `BaseQUICServiceManager`) that provide common functionality: shared QUIC parameters and hooks.
 
 ### Phase 3: Environment Setup and Deployment
 
@@ -103,7 +105,7 @@ BaseQUICServiceManager              # Core QUIC functionality
 └── Direct inheritance             # C/Go implementations (picoquic, lsquic)
 ```
 
-Only implementation-specific methods need overriding — base classes handle common command generation, event emission, Docker integration, and error handling.
+Only implementation-specific methods need overriding. Each shipped QUIC manager renders its own run command in `generate_run_command()`; the base classes give parameter extraction, `BaseQUICServiceManager` declares the role hooks and the binary hook `_get_binary_name()`, and the Rust and Python bases build `_get_binary_name()` from `_get_cargo_bin_name()` and `_get_python_module()` unless the manager overrides it, as aioquic does. The mixins add event emission, Docker integration, and error handling. A QUIC manager without its own `generate_run_command()` (no shipped one) gets `ServiceManagerMixin`'s placeholder when `ServiceManagerMixin` comes before `IServiceManager` in its MRO, as it does under the IUT or tester mixins, and `IServiceManager`'s empty command otherwise; the placeholder starts the binary its `_get_binary_path()` returns, with no arguments.
 
 ## Event-Driven Architecture
 
@@ -171,7 +173,7 @@ The Command Processor provides structured `ShellCommand` objects with validation
 | Environment | Use Case |
 |-------------|----------|
 | **Docker Compose** | Container orchestration with inter-service networking |
-| **Localhost** | Direct process execution for local testing |
+| **Localhost** | All services in one container, with a network of its own, for local testing |
 | **Shadow NS** | Network simulation with bandwidth/latency control |
 
 Docker Compose handles service coordination (Ivy tester synchronization), volume management (logs, certificates, shared data), and automatic packet capture via tshark.
@@ -184,7 +186,7 @@ Experiments produce:
 - Performance metrics
 - JSON and Markdown experiment reports (auto-generated)
 
-Reports are stored in `outputs/<date>/<experiment_id>/` and provide immediate insights into pass/fail status and failure analysis.
+Reports are stored in `outputs/<date>_<time>/` and provide immediate insights into pass/fail status and failure analysis. A report shows the whole error of a failed test, or the start and the end of one above 12000 characters, so it can hold a password that the error quotes: read it before you share it.
 
 ## Configuration
 

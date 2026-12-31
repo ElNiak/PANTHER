@@ -11,7 +11,7 @@ try:
     import importlib.metadata
 
     __version__ = importlib.metadata.version("panther-net")
-except (importlib.metadata.PackageNotFoundError, ImportError):
+except importlib.metadata.PackageNotFoundError:
     # Package is not installed, use the hardcoded version
     pass
 

@@ -35,17 +35,23 @@ import logging
 from pathlib import Path
 from typing import Optional
 
-from nicegui import app, ui
+from nicegui import app
+from nicegui import app as nicegui_app
+from nicegui import ui
 
+from panther.webapp.api.topology_api import router
 from panther.webapp.components.layout import create_layout
 from panther.webapp.pages import (
     config_builder,
     dashboard,
     experiments,
+    my_page,
     plugins,
     results,
     topology,
 )
+
+nicegui_app.include_router(router)
 
 logger = logging.getLogger(__name__)
 
@@ -112,9 +118,14 @@ def create_app(
         create_layout("Plugins")
         plugins.content()
 
+    @ui.page("/my-page")
+    def my_page_route():
+        create_layout("My Page")
+        my_page.content()
+
     @ui.page("/topology")
     def topology_page():
-        """Serve the visual topology editor for experiment configuration."""
+        """Serve the read-only topology view of an experiment configuration."""
         create_layout("Topology")
         topology.content()
 

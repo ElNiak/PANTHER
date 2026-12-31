@@ -13,7 +13,7 @@ Creating a New Tester Plugin:
 
         plugins/services/testers/your_tester/
         +-- __init__.py
-        +-- plugin.py           # Inherits from IServiceManager
+        +-- your_tester.py      # Inherits from IServiceManager
         +-- config_schema.py    # Pydantic configuration schema
 
     Key methods to implement:

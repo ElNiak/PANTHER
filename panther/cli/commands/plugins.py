@@ -1,36 +1,42 @@
 """Plugins Command - Plugin discovery and management."""
 
+import inspect
 import json
+import shlex
 import traceback
+import types
+import typing
 from pathlib import Path
-from typing import Optional
+from typing import (
+    Annotated,
+    Literal,
+    NewType,
+    Optional,
+    ParamSpec,
+    TypeVar,
+    Union,
+    get_args,
+    get_origin,
+)
 
 import click
 from termcolor import colored
 
 from panther.cli.core.base import (
+    DroppingStream,
     error_message,
     featured_example,
     handle_errors,
     info_message,
     pass_context_and_setup_logging,
+    result_on_stdout,
     success_message,
+    warning_message,
 )
+from panther.plugins.core.structures.plugin_type import PluginType
 
-# Import plugin system components
-try:
-    from panther.plugins.core.structures.plugin_type import PluginType
-
-    # Get valid plugin type choices from enum
-    plugin_type_choices = [pt.value for pt in PluginType] + ["all"]
-except ImportError:
-    plugin_type_choices = [
-        "all",
-        "iut",
-        "testers",
-        "network_environment",
-        "execution_environment",
-    ]
+# Get valid plugin type choices from enum
+plugin_type_choices = [pt.value for pt in PluginType] + ["all"]
 
 
 @featured_example("panther plugins list")
@@ -78,7 +84,52 @@ def plugins():
     pass
 
 
-@plugins.command()
+def _registered_protocols():
+    """Return the protocols registered with ``@register_protocol``, as list entries.
+
+    Each entry is a ``PluginMetadata`` of type ``protocol`` named as its
+    registration names it (``quic``, not the registry id ``client_server:quic``).
+    Its version is the registration's ``version`` when it declares one, else its
+    default protocol version. It lists its own name as its only protocol, so
+    ``--protocol`` keeps it, and its declared capabilities, so ``--capability``
+    reads them.
+
+    Returns:
+        The entries, sorted by name, and each protocol's class keyed
+        ``"<name>:protocol"``, as the JSON listing looks classes up.
+    """
+    from panther.plugins.core.plugin_decorators import get_protocol_plugins
+    from panther.plugins.core.structures.plugin_metadata import PluginMetadata
+
+    entries = []
+    classes = {}
+    for protocol_class, registration in get_protocol_plugins().values():
+        name = registration["name"]
+        entries.append(
+            PluginMetadata(
+                name=name,
+                type=PluginType.PROTOCOL.value,
+                path=Path(inspect.getfile(protocol_class)),
+                version=(
+                    registration.get("version")
+                    or registration.get("default_version")
+                    or ""
+                ),
+                description=registration.get("description", ""),
+                author=registration.get("author", ""),
+                supported_protocols=[name],
+                capabilities=list(registration.get("capabilities", [])),
+                tags=list(registration.get("tags", [])),
+            )
+        )
+        # Keyed by bare name: two categories registering one name would share a
+        # class here (none do).
+        classes[f"{name}:{PluginType.PROTOCOL.value}"] = protocol_class
+    entries.sort(key=lambda entry: entry.name)
+    return entries, classes
+
+
+@plugins.command("list")
 @click.option(
     "--type",
     type=click.Choice(plugin_type_choices),
@@ -92,10 +143,32 @@ def plugins():
     help="Output format",
 )
 @click.option("--show-path", is_flag=True, help="Include plugin file paths in output")
+@click.option(
+    "--capability",
+    metavar="NAME",
+    default=None,
+    help="Keep only plugins that declare this capability, ignoring case (e.g. 0rtt)",
+)
+@click.option(
+    "--protocol",
+    metavar="NAME",
+    default=None,
+    help=(
+        "Keep only plugins that support this protocol, ignoring case (e.g. "
+        "quic); plugins that declare no protocol, such as environments, are kept"
+    ),
+)
 @handle_errors
 @pass_context_and_setup_logging
-def list(ctx, type: str, format: str, show_path: bool):
-    r"""List available plugins by type.
+def list_plugins(
+    ctx,
+    type: str,
+    format: str,
+    show_path: bool,
+    capability: Optional[str],
+    protocol: Optional[str],
+):
+    """List available plugins by type.
 
     Discovers and displays all available plugins in the PANTHER ecosystem
     with filtering options and multiple output formats.
@@ -103,157 +176,246 @@ def list(ctx, type: str, format: str, show_path: bool):
     \b
     Plugin Types:
     📦 iut: Implementation Under Test plugins (picoquic, aioquic, etc.)
-    🧪 testers: Testing and verification tools (panther_ivy)
+    🧪 tester: Testing and verification tools (panther_ivy)
     🌐 network_environment: Network simulation environments
     ⚡ execution_environment: Profiling and debugging tools
+    📜 protocol: Protocols registered with @register_protocol (quic, bgp, ...)
     🔌 all: Show plugins from all categories
 
     \b
     Output Formats:
     📋 table: Formatted table with name, type, version, description
-    📄 json: JSON format for programmatic processing
+    📄 json: JSON format for programmatic processing, with each plugin's
+       loaded class ("class", or null when it was not loaded)
     📝 simple: Simple name (type) listing
 
     \b
+    Filters (combined with --type; --capability and --protocol ignore case):
+    🧩 --capability NAME: plugins that declare the capability.
+    🔗 --protocol NAME: plugins that support the protocol, plus the
+       plugins that declare no protocol.
+    With --type protocol, --capability reads each protocol's declared
+    capabilities and --protocol keeps the protocol of that name.
+    When nothing matches, json prints [] and the other formats print a
+    line naming the filters applied.
+
+    \b
     Examples:
-      # List all plugins in table format
-      panther plugins list
 
-      # List only IUT plugins
-      panther plugins list --type iut
+    \b
+        # List all plugins in table format
+        panther plugins list
 
-      # JSON output for scripting
-      panther plugins list --format json
+    \b
+        # List only IUT plugins
+        panther plugins list --type iut
 
-      # Simple listing with paths
-      panther plugins list --format simple --show-path
-    """
-    verbose = ctx.obj.get("verbose", False)
+    \b
+        # IUTs that support 0-RTT
+        panther plugins list --type iut --capability 0rtt
 
-    if verbose:
-        info_message(f"Listing plugins: type={type}, format={format}")
+    \b
+        # Plugins that can run a QUIC test
+        panther plugins list --protocol quic
 
-    # Enhanced display header
-    click.echo(colored("🔍 PANTHER Plugin Discovery", "blue", attrs=["bold"]))
-    if type != "all":
-        click.echo(f"📦 Type: {colored(type.upper(), 'yellow', attrs=['bold'])}")
-    click.echo(f"📊 Format: {format}")
-    click.echo()
+    \b
+        # Registered protocols
+        panther plugins list --type protocol
 
-    try:
-        # Initialize plugin discovery
-        from panther.plugins.plugin_manager import PluginManager
+    \b
+        # JSON output for scripting
+        panther plugins list --format json
 
-        # Show progress for plugin discovery
-        with click.progressbar(
-            length=3, label="Discovering plugins", show_eta=False, show_percent=False
-        ) as bar:
-            bar.update(1)  # Initialize plugin manager
+    \b
+        # Simple listing with paths
+        panther plugins list --format simple --show-path
+    """  # noqa: D301
+    machine = format in ("json", "simple")
+    with result_on_stdout(machine):
+        verbose = ctx.obj.get("verbose", False)
 
-            discovery = PluginManager()
-            base_plugin_dir = (
-                Path(__file__).parent.parent.parent.parent / "panther" / "plugins"
+        if verbose:
+            info_message(f"Listing plugins: type={type}, format={format}")
+
+        # Enhanced display header; on stderr when stdout carries the result
+        click.echo(
+            colored("🔍 PANTHER Plugin Discovery", "blue", attrs=["bold"]), err=machine
+        )
+        if type != "all":
+            click.echo(
+                f"📦 Type: {colored(type.upper(), 'yellow', attrs=['bold'])}",
+                err=machine,
             )
+        click.echo(f"📊 Format: {format}", err=machine)
+        click.echo(err=machine)
 
-            if verbose:
-                click.echo(f"🔍 Scanning for plugins in: {base_plugin_dir}")
+        try:
+            # Initialize plugin discovery
+            from panther.plugins.plugin_manager import PluginManager
 
-            # Discover plugins first
-            discovery.discover_plugins()
-            bar.update(1)  # Scan plugins
+            # Show progress for plugin discovery; the bar takes no file for
+            # stdout, so with no stderr a machine format gives it one that drops
+            progress_file = None
+            if machine:
+                progress_file = click.get_text_stream("stderr") or DroppingStream()
+            with click.progressbar(
+                length=3,
+                label="Discovering plugins",
+                show_eta=False,
+                show_percent=False,
+                file=progress_file,
+            ) as bar:
+                bar.update(1)  # Initialize plugin manager
 
-            # Get plugins based on filter
-            if type == "all":
-                plugins = []
-                try:
+                discovery = PluginManager()
+                base_plugin_dir = (
+                    Path(__file__).parent.parent.parent.parent / "panther" / "plugins"
+                )
+
+                if verbose:
+                    click.echo(
+                        f"🔍 Scanning for plugins in: {base_plugin_dir}", err=machine
+                    )
+
+                # Discover plugins first
+                discovery.discover_plugins()
+                bar.update(1)  # Scan plugins
+
+                # Get plugins based on filter
+                protocol_classes = {}
+                if type == "all":
+                    plugins = []
                     for plugin_type in PluginType:
                         plugins.extend(discovery.get_plugins_by_type(plugin_type.value))
-                except NameError:
-                    # Fallback if PluginType not available
-                    for pt in [
-                        "iut",
-                        "testers",
-                        "network_environment",
-                        "execution_environment",
-                    ]:
-                        try:
-                            plugins.extend(discovery.get_plugins_by_type(pt))
-                        except Exception:
-                            continue
-            else:
-                plugins = discovery.get_plugins_by_type(type)
+                elif type == PluginType.PROTOCOL.value:
+                    plugins, protocol_classes = _registered_protocols()
+                else:
+                    plugins = discovery.get_plugins_by_type(type)
 
-            bar.update(1)  # Format output
+                # Both filters ignore case: the case-folded argument goes through the
+                # metadata's own checks (every shipped plugin declares lower-case
+                # names), and a plugin that declares a name in another case is
+                # matched by comparing that name case-folded.
+                if capability:
+                    wanted = capability.casefold()
+                    plugins = [
+                        p
+                        for p in plugins
+                        if p.has_capability(wanted)
+                        or any(c.casefold() == wanted for c in p.capabilities)
+                    ]
 
-        if not plugins:
-            if type == "all":
-                info_message("No plugins found")
-            else:
-                info_message(f"No plugins found for type: {type}")
-            return
+                if protocol:
+                    wanted = protocol.casefold()
+                    supporting = {
+                        p.name for p in discovery.get_plugins_by_protocol(wanted)
+                    }
+                    plugins = [
+                        p
+                        for p in plugins
+                        if p.name in supporting
+                        or any(n.casefold() == wanted for n in p.supported_protocols)
+                    ]
 
-        # Display plugins
-        if format == "json":
-            plugin_data = []
-            for plugin in plugins:
-                plugin_info = {
-                    "name": plugin.name,
-                    "type": plugin.type,
-                    "version": plugin.version,
-                    "description": plugin.description,
+                bar.update(1)  # Format output
+
+            # An empty result stays visible: JSON prints an empty array below, and
+            # the other formats print one line (through click.echo, which the
+            # console log level cannot hide) naming the filters applied. Under
+            # simple that line goes to stderr, so stdout holds only rows.
+            if not plugins and format != "json":
+                applied = [
+                    f"--{option} {shlex.quote(value)}"
+                    for option, value in (
+                        ("type", None if type == "all" else type),
+                        ("capability", capability),
+                        ("protocol", protocol),
+                    )
+                    if value
+                ]
+                if applied:
+                    click.echo(f"No plugins match {' '.join(applied)}", err=machine)
+                else:
+                    click.echo("No plugins found", err=machine)
+                return
+
+            # Display plugins
+            if format == "json":
+                loaded_classes = {
+                    **discovery.plugin_factory.get_cached_classes(),
+                    **protocol_classes,
                 }
+                plugin_data = []
+                for plugin in plugins:
+                    plugin_type = getattr(plugin.type, "value", plugin.type)
+                    # The same "<name>:<type>" key PluginFactory caches classes under
+                    # (PluginFactory._load_plugin_class).
+                    plugin_class = loaded_classes.get(f"{plugin.name}:{plugin_type}")
+                    plugin_info = {
+                        "name": plugin.name,
+                        "type": plugin.type,
+                        "version": plugin.version,
+                        "description": plugin.description,
+                        "class": (
+                            f"{plugin_class.__module__}.{plugin_class.__qualname__}"
+                            if plugin_class is not None
+                            else None
+                        ),
+                    }
+                    if show_path:
+                        plugin_info["path"] = str(plugin.path)
+                    plugin_data.append(plugin_info)
+                click.echo(json.dumps(plugin_data, indent=2))
+
+            elif format == "simple":
+                for plugin in plugins:
+                    if show_path:
+                        click.echo(f"{plugin.name} ({plugin.type}) - {plugin.path}")
+                    else:
+                        click.echo(f"{plugin.name} ({plugin.type})")
+
+            else:  # table format
+                click.echo(f"\n📦 Found {len(plugins)} plugin(s):")
+                click.echo("-" * 80)
+
                 if show_path:
-                    plugin_info["path"] = str(plugin.path)
-                plugin_data.append(plugin_info)
-            click.echo(json.dumps(plugin_data, indent=2))
-
-        elif format == "simple":
-            for plugin in plugins:
-                if show_path:
-                    click.echo(f"{plugin.name} ({plugin.type}) - {plugin.path}")
-                else:
-                    click.echo(f"{plugin.name} ({plugin.type})")
-
-        else:  # table format
-            click.echo(f"\n📦 Found {len(plugins)} plugin(s):")
-            click.echo("-" * 80)
-
-            if show_path:
-                click.echo(f"{'Name':<20} {'Type':<20} {'Version':<10} {'Path':<25}")
-            else:
-                click.echo(
-                    f"{'Name':<20} {'Type':<20} {'Version':<10} {'Description':<25}"
-                )
-            click.echo("-" * 80)
-
-            for plugin in plugins:
-                if show_path:
-                    path_str = str(plugin.path)
-                    path_display = (
-                        path_str[-22:] + "..." if len(path_str) > 25 else path_str
-                    )
                     click.echo(
-                        f"{plugin.name:<20} {plugin.type:<20} {plugin.version:<10} {path_display:<25}"
+                        f"{'Name':<20} {'Type':<20} {'Version':<10} {'Path':<25}"
                     )
                 else:
-                    description = (
-                        plugin.description[:22] + "..."
-                        if len(plugin.description) > 25
-                        else plugin.description
-                    )
                     click.echo(
-                        f"{plugin.name:<20} {plugin.type:<20} {plugin.version:<10} {description:<25}"
+                        f"{'Name':<20} {'Type':<20} {'Version':<10} {'Description':<25}"
                     )
+                click.echo("-" * 80)
 
-            click.echo("-" * 80)
+                for plugin in plugins:
+                    if show_path:
+                        path_str = str(plugin.path)
+                        path_display = (
+                            path_str[-22:] + "..." if len(path_str) > 25 else path_str
+                        )
+                        click.echo(
+                            f"{plugin.name:<20} {plugin.type:<20} {plugin.version:<10} {path_display:<25}"
+                        )
+                    else:
+                        description = (
+                            plugin.description[:22] + "..."
+                            if len(plugin.description) > 25
+                            else plugin.description
+                        )
+                        click.echo(
+                            f"{plugin.name:<20} {plugin.type:<20} {plugin.version:<10} {description:<25}"
+                        )
 
-        success_message("Plugin discovery completed")
+                click.echo("-" * 80)
 
-    except Exception as e:
-        error_message(f"Plugin listing failed: {e}")
-        if ctx.obj.get("debug", False):
-            click.echo(traceback.format_exc(), err=True)
-        raise click.Abort()
+            success_message("Plugin discovery completed")
+
+        except Exception as e:
+            error_message(f"Plugin listing failed: {e}")
+            if ctx.obj.get("debug", False):
+                click.echo(traceback.format_exc(), err=True)
+            raise click.Abort()
 
 
 @plugins.command()
@@ -261,9 +423,12 @@ def list(ctx, type: str, format: str, show_path: bool):
 @click.option(
     "--type",
     type=click.Choice([pt for pt in plugin_type_choices if pt != "all"]),
-    help="Plugin type (auto-detected if not specified)",
+    help="Plugin type (taken from discovery; when given, it must match)",
 )
-@click.option("--protocol", help="Protocol name for filtering parameters")
+@click.option(
+    "--protocol",
+    help="Protocol name, shown in the header and the JSON output (it filters nothing)",
+)
 @click.option(
     "--format",
     type=click.Choice(["text", "json"]),
@@ -275,7 +440,7 @@ def list(ctx, type: str, format: str, show_path: bool):
 def params(
     ctx, plugin_name: str, type: Optional[str], protocol: Optional[str], format: str
 ):
-    r"""Display configuration parameters for a specific plugin.
+    """Display configuration parameters for a specific plugin.
 
     Shows detailed parameter information including types, default values,
     and descriptions for configuring plugin behavior.
@@ -285,106 +450,235 @@ def params(
     🔧 Parameter name and type (string, int, bool, etc.)
     📋 Default values and valid ranges
     📝 Detailed descriptions and usage notes
-    🎯 Protocol-specific filtering options
 
     \b
     Examples:
-      # Show all picoquic parameters
-      panther plugins params picoquic
-
-      # Show parameters for specific type
-      panther plugins params aioquic --type iut
-
-      # Filter by protocol
-      panther plugins params picoquic --protocol quic
-
-      # JSON output for automation
-      panther plugins params mvfst --format json
 
     \b
-    Auto-Detection:
-    If plugin type is not specified, PANTHER will automatically scan
-    all plugin directories to find the plugin and determine its type.
-    """
-    verbose = ctx.obj.get("verbose", False)
+        # Show all picoquic parameters
+        panther plugins params picoquic
 
-    if verbose:
-        info_message(f"Getting parameters for plugin: {plugin_name}")
+    \b
+        # Show parameters for specific type
+        panther plugins params aioquic --type iut
 
-    click.echo(colored(f"🔧 Plugin Parameters: {plugin_name}", "blue", attrs=["bold"]))
-    if type:
-        click.echo(f"📦 Type: {type}")
-    if protocol:
-        click.echo(f"🌐 Protocol: {protocol}")
-    click.echo(f"📊 Format: {format}")
-    click.echo()
+    \b
+        # JSON output for automation
+        panther plugins params mvfst --format json
 
-    try:
-        from panther.config import ConfigurationManager
+    \b
+    Plugin Type:
+    The plugin's type comes from plugin discovery. When --type is given
+    and differs from it, the command stops and names the plugin's type.
+    An unknown plugin name lists the known plugins, or, when plugin
+    discovery found no plugins, says so instead.
+    """  # noqa: D301
+    machine = format == "json"
+    with result_on_stdout(machine):
+        verbose = ctx.obj.get("verbose", False)
 
-        # Initialize config loader to access plugin parameters
-        config_loader = ConfigurationManager(
-            experiment_file="experiment-config/examples/network_environment/test_localhost_only.yaml",
-            debug_override=ctx.obj.get("debug", False),
+        if verbose:
+            info_message(f"Getting parameters for plugin: {plugin_name}")
+
+        # The header, the notices and the stop lines go to stderr under json
+        click.echo(
+            colored(f"🔧 Plugin Parameters: {plugin_name}", "blue", attrs=["bold"]),
+            err=machine,
         )
+        if type:
+            click.echo(f"📦 Type: {type}", err=machine)
+        if protocol:
+            click.echo(f"🌐 Protocol: {protocol}", err=machine)
+        click.echo(f"📊 Format: {format}", err=machine)
+        click.echo(err=machine)
 
-        # Auto-detect plugin type if not specified
-        if not type:
-            from panther.plugins.core.plugin_discovery import PluginDiscovery
-
-            base_plugin_dir = (
-                Path(__file__).parent.parent.parent.parent / "panther" / "plugins"
-            )
-            discovery = PluginDiscovery([str(base_plugin_dir)])
-            plugins_dict = discovery.discover_plugins(force_refresh=True)
-
-            # Find plugin type by searching all plugin types
-            for p_type, plugin_names in plugins_dict.items():
-                if plugin_name in plugin_names:
-                    type = p_type
-                    break
-
-        if not type:
-            error_message(f"Plugin '{plugin_name}' not found and no type specified")
-            raise click.Abort()
-
-        click.echo(f"📋 Parameters for plugin: {plugin_name} ({type})")
-
-        # Get plugin parameters
         try:
-            params = config_loader.list_plugin_parameters(
-                plugin_name=plugin_name, plugin_type=type, protocol=protocol
+            from panther.config import ConfigurationManager
+
+            config_loader = ConfigurationManager(
+                debug_override=ctx.obj.get("debug", False)
             )
 
-            if params:
-                if format == "json":
-                    click.echo(json.dumps(params, indent=2))
-                else:
-                    click.echo("\n🔧 Available Parameters:")
-                    click.echo("-" * 50)
-                    for param_name, param_info in params.items():
-                        param_type = param_info.get("type", "unknown")
-                        param_default = param_info.get("default", "N/A")
-                        param_desc = param_info.get("description", "No description")
+            # The plugin's type comes from discovery, which also imports every plugin
+            # module, so each plugin's config model is in the schema registry.
+            metadata = config_loader.get_plugin_metadata(plugin_name)
+            if metadata is None:
+                discovered = config_loader.discover_plugins()
+                if not discovered:
+                    click.echo(
+                        "Plugin discovery found no plugins, "
+                        f"so '{plugin_name}' cannot be looked up",
+                        err=machine,
+                    )
+                    raise click.Abort()
+                known = ", ".join(sorted(discovered))
+                click.echo(
+                    f"Unknown plugin '{plugin_name}'. Known plugins: {known}",
+                    err=machine,
+                )
+                raise click.Abort()
 
-                        click.echo(f"  {param_name} ({param_type})")
-                        click.echo(f"    Default: {param_default}")
-                        click.echo(f"    Description: {param_desc}")
-                        click.echo()
+            plugin_type = metadata["type"]
+            if type and type != plugin_type:
+                click.echo(
+                    f"Plugin '{plugin_name}' has type {plugin_type}, not {type}",
+                    err=machine,
+                )
+                raise click.Abort()
+
+            click.echo(
+                f"📋 Parameters for plugin: {plugin_name} ({plugin_type})", err=machine
+            )
+
+            config_model = config_loader.get_plugin_schemas().get(plugin_name)
+            params = _model_parameters(config_model) if config_model else {}
+
+            if format == "json":
+                click.echo(
+                    json.dumps(
+                        {
+                            "plugin": plugin_name,
+                            "type": plugin_type,
+                            "protocol": protocol,
+                            "parameters": params,
+                        },
+                        indent=2,
+                    )
+                )
+            elif params:
+                click.echo("\n🔧 Available Parameters:")
+                click.echo("-" * 50)
+                for param_name, param_info in params.items():
+                    default = (
+                        "(required)"
+                        if param_info["required"]
+                        else param_info["default"]
+                    )
+                    click.echo(f"  {param_name} ({param_info['type']})")
+                    click.echo(f"    Default: {default}")
+                    click.echo(f"    Description: {param_info['description']}")
+                    click.echo()
             else:
-                info_message("No parameters found for this plugin")
+                click.echo("No configuration parameters are registered for this plugin")
 
             success_message(f"Parameter information displayed for {plugin_name}")
 
+        except click.Abort:
+            raise
         except Exception as e:
-            error_message(f"Error getting plugin parameters: {e}")
+            error_message(f"Parameter lookup failed: {e}")
+            if ctx.obj.get("debug", False):
+                click.echo(traceback.format_exc(), err=True)
             raise click.Abort()
 
-    except Exception as e:
-        error_message(f"Parameter lookup failed: {e}")
-        if ctx.obj.get("debug", False):
-            click.echo(traceback.format_exc(), err=True)
-        raise click.Abort()
+
+def _model_parameters(config_model) -> dict:
+    """Describe each field of a plugin's pydantic config model.
+
+    Args:
+        config_model: The plugin's config model class.
+
+    Returns:
+        For each field name, its type name, whether it is required, its default
+        (as JSON-ready data, or None when required) and its description.
+    """
+    from pydantic_core import to_jsonable_python
+
+    params = {}
+    for field_name, field in config_model.model_fields.items():
+        type_name = _type_name(field.annotation)
+        required = field.is_required()
+        default = (
+            None
+            if required
+            else to_jsonable_python(
+                field.get_default(call_default_factory=True), fallback=str
+            )
+        )
+        params[field_name] = {
+            "type": type_name,
+            "required": required,
+            "default": default,
+            "description": field.description or "No description",
+        }
+    return params
+
+
+def _type_name(annotation) -> str:
+    """Spell a field's type without module paths.
+
+    ``Optional[<module path>.AuxiliaryNetworkConfig]`` reads
+    ``Optional[AuxiliaryNetworkConfig]`` and a ``NewType`` reads by its own
+    name. A builtin generic such as ``list[str]`` or ``tuple[()]`` keeps its
+    arguments, and one from a module reads by its bare name:
+    ``collections.deque[()]`` reads ``deque[()]``. An argument list written as
+    a list, for a ``Callable`` or a ``ParamSpec`` generic, reads in brackets:
+    ``Hook[[]]``, ``Hook[[int, str]]``, and the shorthand ``Hook[int]`` reads
+    ``Hook[[int]]``. ``None`` reads ``None``, a type variable of any kind reads
+    by its name with no ``~``, and an unpacked type, written with a star or with
+    ``typing.Unpack``, reads with a star: ``*deque[int]``, ``*Ts``.
+    ``Annotated`` metadata and ``Literal`` values read as their ``repr``, so a
+    class used as ``Annotated`` metadata keeps its module path. A pydantic
+    generic model is a class of its own for each argument and keeps the name
+    pydantic gives it: ``Box[NoneType]``.
+
+    Args:
+        annotation: The field's type annotation, or one of its arguments.
+
+    Returns:
+        The type's name, with each argument spelt the same way.
+    """
+    if isinstance(annotation, (list, tuple)):
+        return f"[{', '.join(_type_name(arg) for arg in annotation)}]"
+    if annotation is Ellipsis:
+        return "..."
+    if annotation is type(None):
+        return "None"
+    # typing has TypeVarTuple from Python 3.11 on; its repr is ~Ts on Python 3.15.
+    named = (type, NewType, TypeVar, ParamSpec, getattr(typing, "TypeVarTuple", type))
+    # type() and not isinstance(): on Python 3.10 the alias tuple[()] passes as
+    # a type, and typing_extensions' Unpack[X] as a TypeVar.
+    if issubclass(type(annotation), named):
+        return annotation.__name__
+    origin = get_origin(annotation)
+    args = get_args(annotation)
+    if isinstance(annotation, types.GenericAlias) and getattr(
+        annotation, "__unpacked__", False
+    ):
+        # *deque[int], Python 3.11 and later: spell the alias without its star.
+        return f"*{_type_name(types.GenericAlias(origin, annotation.__args__))}"
+    if not args:
+        # A generic alias written with an empty argument list, such as
+        # tuple[()] or collections.deque[()] (a builtin, standard-library or
+        # user class subscripted with ()), keeps no argument: its text ends in
+        # its bare name and the brackets. An alias of an origin with no name,
+        # or a string argument, keeps its whole text.
+        text = str(annotation)
+        if hasattr(origin, "__name__") and text.endswith("[()]"):
+            return text.rsplit(".", 1)[-1]
+        return text.replace("typing.", "")
+    if origin is getattr(typing, "Unpack", None):
+        # Python 3.11 and later. Unpack[X] means what *X means: read both with
+        # the star.
+        return f"*{_type_name(args[0])}"
+    if origin is Annotated:
+        metadata = ", ".join(repr(arg) for arg in args[1:])
+        return f"Annotated[{_type_name(args[0])}, {metadata}]"
+    if origin is Literal:
+        return f"Literal[{', '.join(repr(arg) for arg in args)}]"
+    if origin is types.UnionType:
+        return " | ".join(_type_name(arg) for arg in args)
+    if origin is Union:
+        members = [arg for arg in args if arg is not type(None)]
+        if len(args) == 2 and len(members) == 1:
+            return f"Optional[{_type_name(members[0])}]"
+        return f"Union[{', '.join(_type_name(arg) for arg in args)}]"
+    head = str(annotation).split("[", 1)[0].rsplit(".", 1)[-1]
+    if origin is tuple and args == ((),):
+        # Python 3.10 gives Tuple[()] the single argument (), its empty marker.
+        # Python 3.10 only: later versions give Tuple[()] no argument at all.
+        return f"{head}[()]"
+    return f"{head}[{', '.join(_type_name(arg) for arg in args)}]"
 
 
 @plugins.command()
@@ -397,7 +691,7 @@ def params(
 @handle_errors
 @pass_context_and_setup_logging
 def scan(ctx, directory: Optional[Path], recursive: bool):
-    r"""Scan directories for available plugins.
+    """Scan directories for available plugins.
 
     Performs a comprehensive scan of plugin directories to discover
     new or updated plugins and their metadata.
@@ -412,17 +706,22 @@ def scan(ctx, directory: Optional[Path], recursive: bool):
 
     \b
     Examples:
-      # Scan default plugin directories
-      panther plugins scan
 
-      # Scan custom directory
-      panther plugins scan --directory /path/to/custom/plugins
+    \b
+        # Scan default plugin directories
+        panther plugins scan
 
-      # Recursive scan
-      panther plugins scan --recursive
+    \b
+        # Scan custom directory
+        panther plugins scan --directory /path/to/custom/plugins
 
-      # Scan external plugin repository
-      panther plugins scan --directory ~/my-panther-plugins --recursive
+    \b
+        # Recursive scan
+        panther plugins scan --recursive
+
+    \b
+        # Scan external plugin repository
+        panther plugins scan --directory ~/my-panther-plugins --recursive
 
     \b
     Discovery Process:
@@ -431,7 +730,7 @@ def scan(ctx, directory: Optional[Path], recursive: bool):
     3. Validate plugin syntax and dependencies
     4. Categorize plugins by type and functionality
     5. Report discovered plugins with version information
-    """
+    """  # noqa: D301
     verbose = ctx.obj.get("verbose", False)
 
     if directory:
@@ -495,7 +794,7 @@ def scan(ctx, directory: Optional[Path], recursive: bool):
 @handle_errors
 @pass_context_and_setup_logging
 def validate(ctx, plugin_path: Path, strict: bool, check_imports: bool):
-    r"""Validate plugin structure and configuration.
+    """Validate plugin structure and configuration.
 
     Performs comprehensive validation of plugin files including
     syntax checking, structure verification, and dependency analysis.
@@ -510,24 +809,30 @@ def validate(ctx, plugin_path: Path, strict: bool, check_imports: bool):
 
     \b
     Examples:
-      # Basic plugin validation
-      panther plugins validate /path/to/plugin
 
-      # Strict validation with all checks
-      panther plugins validate /path/to/plugin --strict
+    \b
+        # Basic plugin validation
+        panther plugins validate /path/to/plugin
 
-      # Check import dependencies
-      panther plugins validate /path/to/plugin --check-imports
+    \b
+        # Strict validation with all checks
+        panther plugins validate /path/to/plugin --strict
 
-      # Validate plugin directory
-      panther plugins validate ./my-plugin --strict --check-imports
+    \b
+        # Check import dependencies
+        panther plugins validate /path/to/plugin --check-imports
+
+    \b
+        # Validate plugin directory
+        panther plugins validate ./my-plugin --strict --check-imports
 
     \b
     Validation Levels:
     📋 Basic: Syntax and structure validation
     🔍 Strict: Additional metadata and configuration checks
     🔗 Import Check: Verify all dependencies are available
-    """
+    """  # noqa: D301
+    plugin_path = Path(plugin_path)  # click.Path() returns str, convert to Path
     verbose = ctx.obj.get("verbose", False)
 
     if verbose:
@@ -623,7 +928,10 @@ def validate(ctx, plugin_path: Path, strict: bool, check_imports: bool):
                                     __import__(node.module)
                                 except ImportError:
                                     missing_deps.add(node.module)
-                    except Exception:
+                    except Exception as exc:
+                        warning_message(
+                            f"Could not check the imports of {py_file}: {exc}"
+                        )
                         continue
 
                 if missing_deps:
@@ -660,7 +968,7 @@ def validate(ctx, plugin_path: Path, strict: bool, check_imports: bool):
 @handle_errors
 @pass_context_and_setup_logging
 def check_deps(ctx, plugin_path: Path, fix: bool, requirements_file: Optional[Path]):
-    r"""Check plugin dependencies and availability.
+    """Check plugin dependencies and availability.
 
     Analyzes plugin files to identify required dependencies and verifies
     their availability in the current Python environment.
@@ -675,17 +983,22 @@ def check_deps(ctx, plugin_path: Path, fix: bool, requirements_file: Optional[Pa
 
     \b
     Examples:
-      # Check plugin dependencies
-      panther plugins check-deps /path/to/plugin
 
-      # Generate requirements file for missing deps
-      panther plugins check-deps ./plugin --requirements-file missing.txt
+    \b
+        # Check plugin dependencies
+        panther plugins check-deps /path/to/plugin
 
-      # Check and attempt to fix dependencies
-      panther plugins check-deps ./plugin --fix
+    \b
+        # Generate requirements file for missing deps
+        panther plugins check-deps ./plugin --requirements-file missing.txt
 
-      # Analyze entire plugin directory
-      panther plugins check-deps ./my-plugin-dir
+    \b
+        # Check and attempt to fix dependencies
+        panther plugins check-deps ./plugin --fix
+
+    \b
+        # Analyze entire plugin directory
+        panther plugins check-deps ./my-plugin-dir
 
     \b
     Output Information:
@@ -693,7 +1006,7 @@ def check_deps(ctx, plugin_path: Path, fix: bool, requirements_file: Optional[Pa
     ❌ Missing dependencies (need installation)
     ⚠️  Optional dependencies (recommended but not required)
     📦 Suggested installation commands
-    """
+    """  # noqa: D301
     plugin_path = Path(plugin_path)  # click.Path() returns str, convert to Path
     verbose = ctx.obj.get("verbose", False)
 
@@ -745,7 +1058,8 @@ def check_deps(ctx, plugin_path: Path, fix: bool, requirements_file: Optional[Pa
                                 available_deps.add(node.module)
                             except ImportError:
                                 missing_deps.add(node.module)
-                except Exception:
+                except Exception as exc:
+                    warning_message(f"Could not check the imports of {py_file}: {exc}")
                     continue
 
             bar.update(1)  # Check availability

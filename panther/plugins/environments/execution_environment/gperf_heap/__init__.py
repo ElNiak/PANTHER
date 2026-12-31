@@ -6,7 +6,7 @@ at configurable intervals.
 
 Key features:
     - Periodic heap snapshots by allocation count
-    - Leak detection with before/after comparison
+    - Leak checking (HEAPCHECK) beside the profiler, reported on stderr
     - PDF visualization of allocation call graphs
     - Growth-only filtering to focus on leaks
 

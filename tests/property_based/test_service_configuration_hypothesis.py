@@ -1,5 +1,4 @@
-"""
-Property-based tests for PANTHER service configuration validation using Hypothesis.
+"""Property-based tests for PANTHER service configuration validation using Hypothesis.
 
 This module focuses on testing service configuration patterns, image name generation,
 and environment setup validation to ensure robust configuration handling.
@@ -8,12 +7,10 @@ and environment setup validation to ensure robust configuration handling.
 import json
 import re
 import string
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
-from hypothesis import assume, example, given, settings
+from hypothesis import HealthCheck, assume, given, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import (
     Bundle,
@@ -23,7 +20,7 @@ from hypothesis.stateful import (
     rule,
 )
 
-pytestmark = [pytest.mark.property_based, pytest.mark.service_config]
+pytestmark = [pytest.mark.service_config]
 
 
 # Hypothesis strategies for service configuration components
@@ -138,10 +135,8 @@ def environment_variables(draw):
 @st.composite
 def port_configuration(draw):
     """Generate valid port configurations."""
-    # Single port
     single_port = st.integers(min_value=1024, max_value=65535)
 
-    # Port range
     port_range = st.builds(
         lambda start, end: f"{start}-{end}",
         start=st.integers(min_value=1024, max_value=60000),
@@ -296,11 +291,19 @@ def network_configuration(draw):
     }
 
 
+# A loaded machine takes long to draw a whole configuration, which says nothing
+# about the property.
+SLOW_TO_DRAW = {
+    "deadline": None,
+    "suppress_health_check": [HealthCheck.too_slow],
+}
+
+
 class TestServiceConfigurationProperties:
     """Property-based tests for service configuration validation."""
 
     @given(complete_service_configuration())
-    @settings(max_examples=200)
+    @settings(max_examples=200, **SLOW_TO_DRAW)
     def test_valid_service_configs_generate_valid_image_names(self, config):
         """Property: Valid service configs should generate valid Docker image names."""
         # Mock image name generator
@@ -342,7 +345,6 @@ class TestServiceConfigurationProperties:
 
         generator.generate.side_effect = generate_image_name
 
-        # Generate image name
         image_name = generator.generate(config)
 
         # Validate the generated image name
@@ -369,10 +371,9 @@ class TestServiceConfigurationProperties:
         ), f"Image name too long: {len(image_name)} characters"
 
     @given(complete_service_configuration())
-    @settings(max_examples=100)
+    @settings(max_examples=100, **SLOW_TO_DRAW)
     def test_service_config_validation_is_consistent(self, config):
         """Property: Service configuration validation should be consistent."""
-        # Mock validator
         validator = Mock()
 
         def validate_service_config(service_config):
@@ -428,7 +429,7 @@ class TestServiceConfigurationProperties:
         assert errors_1 == errors_2, "Validation errors inconsistent between runs"
 
     @given(st.lists(complete_service_configuration(), min_size=1, max_size=20))
-    @settings(max_examples=50)
+    @settings(max_examples=50, **SLOW_TO_DRAW)
     def test_multi_service_configurations_have_unique_names(self, configs):
         """Property: Multi-service configurations should have unique service names."""
         # Mock multi-service validator
@@ -456,10 +457,10 @@ class TestServiceConfigurationProperties:
 
         assert (
             is_unique == expected_unique
-        ), f"Uniqueness validation mismatch: validator={is_unique}, actual={expected_unique}"
+        ), f"Uniqueness validation mismatch: validator={is_unique}, actual={expected_unique}"  # noqa: E501
 
     @given(complete_service_configuration(), network_configuration())
-    @settings(max_examples=100)
+    @settings(max_examples=100, **SLOW_TO_DRAW)
     def test_service_network_integration_is_valid(self, service_config, network_config):
         """Property: Service-network integration should be valid."""
         # Mock network integrator
@@ -525,10 +526,9 @@ class TestServiceConfigurationProperties:
             ), f"Integration marked valid despite issues: {result['issues']}"
 
     @given(complete_service_configuration())
-    @settings(max_examples=100)
+    @settings(max_examples=100, **SLOW_TO_DRAW)
     def test_service_config_serialization_preserves_data(self, config):
         """Property: Service config serialization should preserve all data."""
-        # Mock serializer
         serializer = Mock()
 
         def serialize_and_deserialize(service_config):
@@ -572,9 +572,9 @@ class TestServiceConfigurationProperties:
 
             # Handle lists and dicts (structure should be preserved)
             elif isinstance(original_value, (list, dict)):
-                assert type(restored_value) == type(
+                assert type(restored_value) is type(
                     original_value
-                ), f"Type changed for key {key}: {type(original_value)} -> {type(restored_value)}"
+                ), f"Type changed for key {key}: {type(original_value)} -> {type(restored_value)}"  # noqa: E501
 
 
 class TestServiceConfigurationStateMachine(RuleBasedStateMachine):
@@ -592,7 +592,6 @@ class TestServiceConfigurationStateMachine(RuleBasedStateMachine):
         self.deployment_manager = Mock()
         self.network_manager = Mock()
 
-        # Configure mocks
         self.config_manager.add_service.side_effect = self._mock_add_service
         self.config_manager.remove_service.side_effect = self._mock_remove_service
         self.config_manager.get_service.side_effect = self._mock_get_service
@@ -617,7 +616,6 @@ class TestServiceConfigurationStateMachine(RuleBasedStateMachine):
         service_name = config["name"]
         assume(service_name not in self.services)
 
-        # Add service
         result = self.config_manager.add_service(config)
         assert result is True, f"Failed to add service {service_name}"
 
@@ -629,7 +627,6 @@ class TestServiceConfigurationStateMachine(RuleBasedStateMachine):
         network_name = config["name"]
         assume(network_name not in self.networks)
 
-        # Create network
         result = self.network_manager.create_network(config)
         assert result is True, f"Failed to create network {network_name}"
 
@@ -658,7 +655,7 @@ class TestServiceConfigurationStateMachine(RuleBasedStateMachine):
             assert (
                 config is not None
             ), f"Service {service_name} should exist but wasn't found"
-            assert config["name"] == service_name, f"Retrieved wrong service config"
+            assert config["name"] == service_name, "Retrieved wrong service config"
 
     @rule(service_name=service_names)
     def remove_service(self, service_name):
@@ -672,7 +669,6 @@ class TestServiceConfigurationStateMachine(RuleBasedStateMachine):
             if service_name in self.failed_deployments:
                 self.failed_deployments.remove(service_name)
 
-            # Remove service
             result = self.config_manager.remove_service(service_name)
             assert result is True, f"Failed to remove service {service_name}"
 

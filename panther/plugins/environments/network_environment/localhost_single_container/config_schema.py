@@ -1,6 +1,6 @@
 """Localhost single-container network environment configuration schema."""
 
-from typing import Dict, Optional
+from typing import ClassVar, Dict
 
 from pydantic import Field
 
@@ -19,8 +19,12 @@ class LocalhostSingleContainerConfig(NetworkEnvironmentConfig):
     single container. Uses ``EnvironmentManagerDockerMixin`` for
     consistent Docker operations.
 
+    The container has a network of its own: a service and a program on the
+    computer do not reach each other through 127.0.0.1, and a service's
+    ``ports`` are not published.
+
     Inherited from NetworkEnvironmentConfig:
-        enabled (bool): Whether the plugin is enabled. Default: True.
+        enabled (bool): Must stay true: false is refused at load. Default: True.
 
     Example YAML::
 
@@ -30,13 +34,13 @@ class LocalhostSingleContainerConfig(NetworkEnvironmentConfig):
             DEBUG: "1"
     """
 
+    # The run.sh this environment renders applies no execution environment.
+    applies_execution_environments: ClassVar[bool] = False
+
     type: str = Field(
         default="localhost_single_container", description="Network environment type"
     )
     version: str = Field(default="3.8", description="Docker version compatibility")
-    service_prefix: Optional[str] = Field(
-        default=None, description="Optional prefix for service names"
-    )
     environment: Dict[str, str] = Field(
         default_factory=dict, description="Environment variables"
     )

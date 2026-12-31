@@ -1,7 +1,5 @@
 """Tests for PicoquicConfig hierarchy (PR2)."""
 
-import pytest
-
 from panther.config.core.models.service import ImplementationType, ServiceConfig
 
 
@@ -38,9 +36,6 @@ class TestPicoquicConfigHierarchy:
 
         pc = PicoquicConfig()
         assert pc.alpn is None
-        assert hasattr(pc, "initial_rtt")
-        assert hasattr(pc, "max_stream_data")
-        assert hasattr(pc, "max_data")
 
     def test_inherits_docker_fields(self):
         from panther.plugins.services.iut.quic.picoquic.config_schema import (

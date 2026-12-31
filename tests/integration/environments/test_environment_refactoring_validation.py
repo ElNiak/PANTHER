@@ -1,5 +1,4 @@
-"""
-Integration tests to validate environment refactoring maintains functionality.
+"""Integration tests to validate environment refactoring maintains functionality.
 
 This test suite ensures that the refactoring of environment architectures:
 1. Maintains all existing functionality
@@ -10,19 +9,30 @@ This test suite ensures that the refactoring of environment architectures:
 CRITICAL: These tests must pass both before AND after refactoring.
 """
 
+import gc
+import os
 import threading
 import time
+import weakref
 from pathlib import Path
-from unittest.mock import Mock, patch
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
-from panther.plugins.environments.network_environment.docker_compose.docker_compose import (
+from panther.core.exceptions.fast_fail import DockerComposeException
+from panther.plugins.environments.network_environment.docker_compose.config_schema import (  # noqa: E501
+    DockerComposeConfig,
+)
+from panther.plugins.environments.network_environment.docker_compose.docker_compose import (  # noqa: E501
     BackgroundServiceMonitor,
     DockerComposeEnvironment,
 )
-from panther.plugins.environments.network_environment.localhost_single_container.localhost_single_container import (
+from panther.plugins.environments.network_environment.localhost_single_container.localhost_single_container import (  # noqa: E501
     LocalhostSingleContainerEnvironment,
+)
+from panther.plugins.environments.network_environment.mixins.subprocess_executor import (  # noqa: E501
+    CommandResult,
 )
 from panther.plugins.environments.network_environment.shadow_ns.shadow_ns import (
     ShadowNsEnvironment,
@@ -56,32 +66,32 @@ class TestEnvironmentRefactoringValidation:
         env = DockerComposeEnvironment(
             env_config_to_test=base_env_config,
             output_dir=str(tmp_path),
-            env_type="network",
+            env_type="network_environment",
             env_sub_type="docker_compose",
             event_manager=mock_event_manager,
         )
 
         assert env is not None
-        assert env.env_type == "network"
+        assert env.env_type == "network_environment"
         assert env.env_sub_type == "docker_compose"
         assert hasattr(env, "logger")
 
     def test_localhost_environment_instantiation(
         self, base_env_config, mock_event_manager, tmp_path
     ):
-        """Test that LocalhostSingleContainerEnvironment can be instantiated correctly."""
+        """Test that LocalhostSingleContainerEnvironment can be instantiated."""
         base_env_config.type = "localhost_single_container"
 
         env = LocalhostSingleContainerEnvironment(
             env_config_to_test=base_env_config,
             output_dir=str(tmp_path),
-            env_type="network",
+            env_type="network_environment",
             env_sub_type="localhost_single_container",
             event_manager=mock_event_manager,
         )
 
         assert env is not None
-        assert env.env_type == "network"
+        assert env.env_type == "network_environment"
         assert env.env_sub_type == "localhost_single_container"
         assert hasattr(env, "logger")
 
@@ -94,13 +104,13 @@ class TestEnvironmentRefactoringValidation:
         env = ShadowNsEnvironment(
             env_config_to_test=base_env_config,
             output_dir=str(tmp_path),
-            env_type="network",
+            env_type="network_environment",
             env_sub_type="shadow_ns",
             event_manager=mock_event_manager,
         )
 
         assert env is not None
-        assert env.env_type == "network"
+        assert env.env_type == "network_environment"
         assert env.env_sub_type == "shadow_ns"
         assert hasattr(env, "logger")
 
@@ -111,7 +121,7 @@ class TestEnvironmentRefactoringValidation:
             "start_monitoring",
             "stop_monitoring",
             "_monitor_loop",
-            "_check_all_services",
+            "_check_health",
         ]
 
         # Test BackgroundServiceMonitor
@@ -131,13 +141,13 @@ class TestEnvironmentRefactoringValidation:
     def test_network_resolver_imports(self):
         """Test that all network resolvers can be imported without errors."""
         try:
-            from panther.plugins.environments.network_environment.docker_compose.docker_network_resolver import (
+            from panther.plugins.environments.network_environment.docker_compose.docker_network_resolver import (  # noqa: E501
                 DockerComposeNetworkResolver,
             )
-            from panther.plugins.environments.network_environment.localhost_single_container.localhost_network_resolver import (
+            from panther.plugins.environments.network_environment.localhost_single_container.localhost_network_resolver import (  # noqa: E501
                 LocalhostNetworkResolver,
             )
-            from panther.plugins.environments.network_environment.shadow_ns.shadow_network_resolver import (
+            from panther.plugins.environments.network_environment.shadow_ns.shadow_network_resolver import (  # noqa: E501
                 ShadowNetworkResolver,
             )
 
@@ -150,7 +160,11 @@ class TestEnvironmentRefactoringValidation:
             pytest.fail(f"Failed to import network resolvers: {e}")
 
     def test_template_files_exist(self):
-        """Test that required template files exist."""
+        """Test that every template an environment renders exists.
+
+        It also checks that the two templates no environment renders stay
+        deleted, and that the folders they were in still exist.
+        """
         base_path = (
             Path(__file__).parent.parent.parent.parent
             / "panther"
@@ -159,34 +173,32 @@ class TestEnvironmentRefactoringValidation:
             / "network_environment"
         )
 
-        # Docker Compose templates
-        docker_templates = [
-            base_path / "docker_compose" / "templates" / "Dockerfile.jinja",
+        # The templates each environment passes to generate_from_template.
+        rendered_templates = [
             base_path / "docker_compose" / "templates" / "docker-compose.yml.jinja",
+            base_path / "docker_compose" / "templates" / "entrypoint.sh.jinja",
+            base_path / "localhost_single_container" / "templates" / "run.sh.jinja",
+            base_path
+            / "localhost_single_container"
+            / "templates"
+            / "Dockerfile.experience.jinja",
+            base_path / "shadow_ns" / "templates" / "shadow-template.jinja",
+            base_path / "shadow_ns" / "templates" / "Dockerfile.experience.jinja",
         ]
 
-        # Localhost templates
-        localhost_templates = [
-            base_path / "localhost_single_container" / "templates" / "Dockerfile.jinja",
+        for template in rendered_templates:
+            assert template.is_file(), f"Rendered template {template} is missing"
+
+        # Templates no environment renders, deleted; none may come back.
+        deleted_templates = [
+            base_path / "docker_compose" / "templates" / "Dockerfile.jinja",
+            base_path / "docker_compose" / "templates" / "entrypoint_build.sh.jinja",
         ]
 
-        # Shadow NS templates
-        shadow_templates = [
-            base_path / "shadow_ns" / "templates" / "Dockerfile.jinja",
-        ]
+        for template in deleted_templates:
+            assert template.parent.is_dir(), f"{template.parent} is missing"
+            assert not template.exists(), f"Unrendered template {template} is back"
 
-        all_templates = docker_templates + localhost_templates + shadow_templates
-
-        for template in all_templates:
-            if template.exists():
-                assert (
-                    template.is_file()
-                ), f"Template {template} exists but is not a file"
-                assert (
-                    template.suffix == ".jinja"
-                ), f"Template {template} should have .jinja extension"
-
-    @pytest.mark.performance
     def test_monitor_performance_baseline(self):
         """Test monitor thread performance baseline."""
         mock_env = Mock()
@@ -226,13 +238,9 @@ class TestEnvironmentRefactoringValidation:
         ), f"Monitor shutdown took {shutdown_time:.3f}s, expected <0.2s"
 
     def test_memory_usage_stability(self):
-        """Test that monitors don't have memory leaks."""
-        import gc
-        import sys
-
+        """Test that a stopped monitor leaves neither its thread nor itself."""
         mock_env = Mock()
         mock_env.logger = Mock()
-        mock_env._is_service_ready = Mock(return_value=True)
 
         mock_config = Mock()
         mock_config.monitoring_interval_seconds = 0.001
@@ -240,24 +248,22 @@ class TestEnvironmentRefactoringValidation:
         mock_config.critical_services = []
         mock_config.allow_partial_deployment = False
 
-        # Create and destroy monitors multiple times
-        initial_objects = len(gc.get_objects())
-
+        monitors, threads = [], []
         for _ in range(5):
             monitor = BackgroundServiceMonitor(mock_env, ["service1"], mock_config)
             monitor.start_monitoring()
-            time.sleep(0.01)
+            threads.append(monitor.monitor_thread)
+            monitors.append(weakref.ref(monitor))
             monitor.stop_monitoring()
             del monitor
-            gc.collect()
 
-        final_objects = len(gc.get_objects())
-        object_growth = final_objects - initial_objects
-
-        # Allow some growth but not excessive
-        assert (
-            object_growth < 100
-        ), f"Potential memory leak: {object_growth} new objects created"
+        deadline = time.monotonic() + 60
+        for thread in threads:
+            thread.join(timeout=max(0, deadline - time.monotonic()))
+        assert [thread for thread in threads if thread.is_alive()] == []
+        del thread, threads
+        gc.collect()
+        assert [monitor() for monitor in monitors] == [None] * 5
 
     def test_exception_handling_resilience(self):
         """Test that environments handle exceptions gracefully."""
@@ -364,7 +370,7 @@ class TestEnvironmentConsistency:
 
     def test_environment_inheritance_consistency(self):
         """Test that environments follow consistent inheritance patterns."""
-        from panther.plugins.environments.network_environment.base_network_environment import (
+        from panther.plugins.environments.network_environment.base_network_environment import (  # noqa: E501
             BaseNetworkEnvironment,
         )
 
@@ -379,21 +385,32 @@ class TestEnvironmentConsistency:
                 env_class, BaseNetworkEnvironment
             ), f"{env_class.__name__} should inherit from BaseNetworkEnvironment"
 
-    def test_output_patterns_consistency(self):
+    def test_output_patterns_consistency(self, tmp_path):
         """Test that all environments implement output patterns correctly."""
         mock_config = Mock()
         mock_event_manager = Mock()
-        tmp_path = "/tmp/test"
 
         environments = [
             DockerComposeEnvironment(
-                mock_config, tmp_path, "network", "docker_compose", mock_event_manager
+                mock_config,
+                str(tmp_path),
+                "network_environment",
+                "docker_compose",
+                mock_event_manager,
             ),
             LocalhostSingleContainerEnvironment(
-                mock_config, tmp_path, "network", "localhost", mock_event_manager
+                mock_config,
+                str(tmp_path),
+                "network_environment",
+                "localhost_single_container",
+                mock_event_manager,
             ),
             ShadowNsEnvironment(
-                mock_config, tmp_path, "network", "shadow_ns", mock_event_manager
+                mock_config,
+                str(tmp_path),
+                "network_environment",
+                "shadow_ns",
+                mock_event_manager,
             ),
         ]
 
@@ -408,87 +425,76 @@ class TestEnvironmentConsistency:
             assert env.output_dir is not None
 
 
-@pytest.mark.integration
 class TestEnvironmentIntegration:
     """Integration tests for complete environment workflows."""
 
-    @pytest.fixture
-    def integration_config(self):
-        """Create integration test configuration."""
-        config = Mock()
-        config.type = "docker_compose"
-        config.enable_background_monitoring = False  # Simpler for testing
-        config.monitoring_interval_seconds = 1.0
-        config.failure_threshold_count = 3
-        config.allow_partial_deployment = True
-        config.critical_services = []
-        return config
-
-    def test_environment_lifecycle_docker_compose(self, integration_config, tmp_path):
-        """Test complete Docker Compose environment lifecycle."""
+    def test_environment_lifecycle_docker_compose(self, tmp_path):
+        """The run's services go up once and down again, under one project."""
         mock_event_manager = Mock()
-
         env = DockerComposeEnvironment(
-            env_config_to_test=integration_config,
+            env_config_to_test=DockerComposeConfig(network_name="lifecycle"),
             output_dir=str(tmp_path),
-            env_type="network",
+            env_type="network_environment",
             env_sub_type="docker_compose",
             event_manager=mock_event_manager,
         )
+        docker_calls = []
+
+        def record_command(command, **_):
+            docker_calls.append(command[1:])
+
+        def record_docker_command(docker_args, **_):
+            docker_calls.append(list(docker_args))
+            return CommandResult(0, "", "", 0.0, docker_args)
 
         # Mock external dependencies
-        env.execute_with_logging = Mock(return_value=(0, "success"))
-        env.execute_command = Mock(return_value=(0, "success"))
-        env.execute_docker_command = Mock(return_value=(0, "success"))
-        env._is_service_ready = Mock(return_value=True)
+        env.execute_with_logging = record_command
+        env.execute_docker_command = record_docker_command
+
+        env.initialize(None, tmp_path, mock_event_manager, None)
         env.services_managers = []
-
-        try:
-            # Test preparation phase
-            env.prepare_environment()
-
-            # Test deployment phase
-            result = env.deploy_services()
-            assert result is True
-
-            # Test output collection
-            outputs = env.collect_outputs()
-            assert isinstance(outputs, dict)
-
-        finally:
-            # Test teardown phase
-            env._teardown_environment()
-
-    def test_error_propagation_consistency(self):
-        """Test that errors are propagated consistently across environments."""
-        # This test ensures that all environments handle errors the same way
-        # This is critical for maintaining consistent behavior after refactoring
-
-        mock_config = Mock()
-        mock_event_manager = Mock()
-        tmp_path = "/tmp/test"
-
-        environments = [
-            DockerComposeEnvironment(
-                mock_config, tmp_path, "network", "docker_compose", mock_event_manager
-            ),
-            LocalhostSingleContainerEnvironment(
-                mock_config, tmp_path, "network", "localhost", mock_event_manager
-            ),
-            ShadowNsEnvironment(
-                mock_config, tmp_path, "network", "shadow_ns", mock_event_manager
-            ),
+        env.prepare_environment()
+        env.services_managers = [
+            SimpleNamespace(service_name="server", environments={})
         ]
+        env.launch_environment_services()
+        launched = len(docker_calls)
+        env.rendered_services_network_config_file_path.touch()
+        env._teardown_environment()
 
-        for env in environments:
-            # All environments should have consistent error handling
-            assert hasattr(env, "logger")
+        verbs = [
+            next(word for word in call if word in ("up", "down", "kill"))
+            for call in docker_calls
+            if call[0] == "compose"
+        ]
+        assert verbs == ["down", "up", "kill", "down"]
+        assert "up" in docker_calls[launched - 1]
+        assert isinstance(env.collect_outputs(), dict)
 
-            # Should have consistent exception types
-            from panther.core.exceptions import EnvironmentSetupException
+    def test_error_propagation_consistency(self, tmp_path, monkeypatch):
+        """A docker command that fails raises the same error from each environment."""
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "docker").write_text("#!/bin/sh\necho no such image >&2\nexit 3\n")
+        (bin_dir / "docker").chmod(0o755)
+        monkeypatch.setenv("PATH", str(bin_dir), prepend=os.pathsep)
 
-            # Verify that environments can raise appropriate exceptions
-            assert EnvironmentSetupException is not None
+        for env_class, name in (
+            (DockerComposeEnvironment, "docker_compose"),
+            (LocalhostSingleContainerEnvironment, "localhost_single_container"),
+            (ShadowNsEnvironment, "shadow_ns"),
+        ):
+            env = env_class(Mock(), str(tmp_path), "network_environment", name, Mock())
+
+            with pytest.raises(DockerComposeException) as raised:
+                env.execute_with_logging(
+                    ["docker", "run", "missing:latest"],
+                    str(tmp_path / f"{name}.out"),
+                    str(tmp_path / f"{name}.err"),
+                )
+
+            assert raised.value.context["returncode"] == 3
+            assert (tmp_path / f"{name}.err").read_text() == "no such image\n"
 
 
 if __name__ == "__main__":

@@ -18,15 +18,17 @@ ARG BASE_IMAGE_DIGEST=sha256:965fbcae990b0467ed5657caceaec165018ef44a4d2d46c7cde
 
 # Define build arguments for version-specific configurations
 ARG VERSION=master
-ARG DEPENDENCIES="[]"  # JSON-formatted list of dependencies
-ARG USER_N=root  # Define USER_N with default value
+# JSON-formatted list of dependencies
+ARG DEPENDENCIES="[]"
+# Define USER_N with default value
+ARG USER_N=root
 ARG BASE_IMAGE=panther_base_service:latest
 
 # =============================================================================
 # STAGE 1: BUILD - Cross-platform build environment for AIOQUIC
 # =============================================================================
 
-FROM --platform=$TARGETPLATFORM ${BASE_IMAGE} AS base
+FROM ${BASE_IMAGE} AS base
 
 # Re-declare ARGs after FROM to make them available in this stage
 ARG VERSION
@@ -37,7 +39,6 @@ ARG TARGETPLATFORM
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV VERSION=${VERSION}
-ENV DEPENDENCIES=${DEPENDENCIES}
 
 # Layer 1: Install cross-compilation tools based on target architecture
 RUN --mount=type=cache,target=/var/cache/apt,id=crossbuild-$BUILDPLATFORM,sharing=locked \
@@ -66,69 +67,30 @@ ENV CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
     CMAKE_C_COMPILER_aarch64=aarch64-linux-gnu-gcc \
     CMAKE_CXX_COMPILER_aarch64=aarch64-linux-gnu-g++
 
-# Layer 3: Dependency building with comprehensive cache (expensive, changes occasionally)
-RUN --mount=type=cache,target=/tmp/git-cache \
-    --mount=type=cache,target=/tmp/build-cache \
+# Layer 2: Main aioquic repository (changes when VERSION changes, the version
+# config's commit: a release tag)
+# The repository aioquic is cloned from. PANTHER passes SOURCE_REPOSITORY
+# only when a repository is named (a service's source_repository or a
+# SOURCE_REPOSITORY build argument); otherwise this default applies.
+ARG SOURCE_REPOSITORY=https://github.com/aiortc/aioquic.git
+RUN --mount=type=cache,target=/tmp/aioquic-build \
     cd /opt && \
-    echo "Starting dependency installation..." && \
-    echo $DEPENDENCIES | jq -c '.[]' | while read -r dep; do \
-    DEP_NAME=$(echo $dep | jq -r '.name'); \
-    DEP_URL=$(echo $dep | jq -r '.url'); \
-    DEP_COMMIT=$(echo $dep | jq -r '.commit'); \
-    if [ -n "$DEP_NAME" ] && [ -n "$DEP_URL" ] && [ -n "$DEP_COMMIT" ]; then \
-    echo "Processing dependency '$DEP_NAME' from '$DEP_URL' at commit '$DEP_COMMIT'"; \
-    # Use cached git repo if available \
-    if [ -d "/tmp/git-cache/$DEP_NAME" ]; then \
-    echo "Using cached repository for $DEP_NAME"; \
-    cp -r "/tmp/git-cache/$DEP_NAME" "$DEP_NAME"; \
-    cd "$DEP_NAME" && git fetch && git checkout "$DEP_COMMIT"; \
-    else \
-    echo "Cloning fresh repository for $DEP_NAME"; \
-    git clone "$DEP_URL" "$DEP_NAME"; \
-    cd "$DEP_NAME" && git checkout "$DEP_COMMIT"; \
-    # Cache the repository \
-    cp -r "/opt/$DEP_NAME" "/tmp/git-cache/$DEP_NAME"; \
-    fi; \
-    git submodule update --init --recursive; \
-    # Use build cache for compilation \
-    if [ -d "/tmp/build-cache/$DEP_NAME" ]; then \
-    echo "Restoring build cache for $DEP_NAME"; \
-    cp -r "/tmp/build-cache/$DEP_NAME"/* . 2>/dev/null || true; \
-    fi; \
-    OPENSSL_INCLUDE_DIR="/usr/include/openssl" cmake . && \
-    make && \
-    (make check || echo "Warning: make check failed for $DEP_NAME, continuing..."); \
-    # Save build artifacts to cache \
-    mkdir -p "/tmp/build-cache/$DEP_NAME"; \
-    (cp -r . "/tmp/build-cache/$DEP_NAME/" 2>/dev/null || true); \
-    echo "Successfully built dependency '$DEP_NAME'"; \
-    cd /opt; \
-    else \
-    echo "Invalid dependency configuration: $dep"; \
-    exit 1; \
-    fi; \
-    done
-
-# Layer 4: Main aioquic repository (changes when VERSION changes)
-RUN --mount=type=cache,target=/tmp/git-cache/aioquic \
-    --mount=type=cache,target=/tmp/aioquic-build \
-    cd /opt && \
-    if [ -d "/tmp/git-cache/aioquic/.git" ]; then \
-    echo "Using cached aioquic repository"; \
-    cp -r /tmp/git-cache/aioquic aioquic; \
-    cd aioquic && git fetch && git checkout ${VERSION}; \
-    else \
-    echo "Cloning fresh aioquic repository"; \
-    git clone https://github.com/aiortc/aioquic.git; \
-    cd aioquic && git checkout ${VERSION}; \
-    # Cache the repository \
-    cp -r /opt/aioquic /tmp/git-cache/aioquic; \
-    fi && \
-    # Install aioquic dependencies and build \
-    pip install -e . && \
+    echo "Cloning fresh aioquic repository" && \
+    git clone -- "${SOURCE_REPOSITORY}" aioquic && \
+    cd aioquic && \
+    git checkout ${VERSION} && \
+    # Install aioquic and the packages its example programs import \
+    # (requirements/examples.txt: wsproto; starlette and jinja2 for the \
+    # server's demo app) \
+    pip install -e . -r requirements/examples.txt && \
     # Save build artifacts to cache \
     mkdir -p /tmp/aioquic-build && \
     echo "Successfully built aioquic"
+
+# The run command's interpreter: a link to the executable of the Python pip
+# installed aioquic for. /usr/local/bin/python3 is a pyenv shim, a bash script,
+# which the entrypoint's ldd check refuses.
+RUN ln -s /root/.pyenv/versions/3.10.12/bin/python3.10 /usr/local/bin/aioquic-python
 
 
 # =============================================================================
@@ -136,7 +98,7 @@ RUN --mount=type=cache,target=/tmp/git-cache/aioquic \
 # =============================================================================
 
 # Target platform runtime stage
-FROM --platform=$TARGETPLATFORM base AS runtime
+FROM base AS runtime
 
 # Layer: Runtime configuration
 EXPOSE 4443 8080

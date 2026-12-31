@@ -1,5 +1,4 @@
-"""
-Unit tests for ExperimentManager logging behavior.
+"""Unit tests for ExperimentManager logging behavior.
 
 This module tests that ExperimentManager properly uses LoggerMixin
 and doesn't try to assign to the logger property.
@@ -12,21 +11,31 @@ import pytest
 
 from panther.config.core.models.global_config import GlobalConfig
 from panther.core.experiment_manager import ExperimentManager
+from panther.core.observer.impl.metrics_observer import MetricsObserver
 from panther.core.utils.logger_factory import LoggerFactory
 
 
+@pytest.mark.usefixtures("no_metrics_observer_left_monitoring")
 class TestExperimentManagerLogging:
     """Test ExperimentManager logging functionality."""
 
     @pytest.fixture(autouse=True)
     def reset_logger_factory(self):
-        """Reset LoggerFactory state before each test."""
+        """Reset LoggerFactory state before each test.
+
+        The root logger's handlers and level go back too: the factory's cache
+        names the root's console, so a later test (or a level sweep) that
+        reaches the root through the cache must find that console on the root.
+        """
         # Store original state
+        root_logger = logging.getLogger()
         original_state = {
             "initialized": LoggerFactory._initialized,
             "root_configured": LoggerFactory._root_logger_configured,
             "config": LoggerFactory._config.copy(),
             "handlers": LoggerFactory._handler_cache.copy(),
+            "root_handlers": root_logger.handlers[:],
+            "root_level": root_logger.level,
         }
 
         # Reset
@@ -36,7 +45,6 @@ class TestExperimentManagerLogging:
         LoggerFactory._handler_cache = {}
 
         # Clear root logger
-        root_logger = logging.getLogger()
         for handler in root_logger.handlers[:]:
             root_logger.removeHandler(handler)
 
@@ -47,6 +55,11 @@ class TestExperimentManagerLogging:
         LoggerFactory._root_logger_configured = original_state["root_configured"]
         LoggerFactory._config = original_state["config"]
         LoggerFactory._handler_cache = original_state["handlers"]
+        for handler in root_logger.handlers[:]:
+            root_logger.removeHandler(handler)
+        for handler in original_state["root_handlers"]:
+            root_logger.addHandler(handler)
+        root_logger.setLevel(original_state["root_level"])
 
     @pytest.fixture
     def mock_global_config(self, tmp_path):
@@ -61,7 +74,13 @@ class TestExperimentManagerLogging:
 
     @pytest.fixture
     def mock_dependencies(self):
-        """Mock ExperimentManager external dependencies to isolate logging tests."""
+        """Mock ExperimentManager external dependencies to isolate logging tests.
+
+        The observers a manager registers with the mock event manager are real.
+        The manager's cleanup asks that mock for them and so never reaches them:
+        the metrics observers, which start monitoring as they are built, are
+        closed here after the test.
+        """
         with (
             patch("panther.core.experiment_manager.PluginManager") as mock_pm,
             patch("panther.core.experiment_manager.EventManager") as mock_em,
@@ -82,6 +101,11 @@ class TestExperimentManagerLogging:
                 "workflow_tracker": mock_wst,
                 "emitter_registry": mock_er,
             }
+
+            for call in mock_em_instance.register_observer_once.call_args_list:
+                observer = call.kwargs["observer"]
+                if isinstance(observer, MetricsObserver):
+                    observer.close()
 
     def test_experiment_manager_no_logger_assignment(
         self, mock_global_config, mock_dependencies

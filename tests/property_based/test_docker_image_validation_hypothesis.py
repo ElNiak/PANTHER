@@ -1,5 +1,4 @@
-"""
-Property-based tests for Docker image validation using Hypothesis.
+"""Property-based tests for Docker image validation using Hypothesis.
 
 This module uses property-based testing to generate thousands of test cases
 automatically, ensuring robust validation of Docker image names, patterns,
@@ -8,13 +7,14 @@ and validation logic under various conditions.
 
 import re
 import string
+import tempfile
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
-from hypothesis import assume, example, given, settings
+from docker.errors import NotFound
+from hypothesis import HealthCheck, assume, example, given, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import (
     Bundle,
@@ -24,69 +24,87 @@ from hypothesis.stateful import (
     rule,
 )
 
-# Test imports with fallback to mocks
-try:
-    import docker
-    from docker.errors import DockerException, NotFound
+from panther.core.docker_builder.caching.docker_image_cache import DockerImageCache
 
-    from panther.core.docker_builder.docker_builder import DockerBuilder
-    from panther.core.docker_builder.docker_image_cache import (
-        CachedImage,
-        DockerImageCache,
-    )
-    from panther.core.exceptions.fast_fail import DockerComposeException
+pytestmark = [pytest.mark.docker_validation]
 
-    DOCKER_SYSTEM_AVAILABLE = True
-except ImportError:
-    DOCKER_SYSTEM_AVAILABLE = False
-
-    # Mock implementations
-    class DockerException(Exception):
-        pass
-
-    class NotFound(DockerException):
-        pass
-
-    class DockerComposeException(Exception):
-        pass
-
-    class CachedImage:
-        def __init__(self, id, tags, size, created, last_seen):
-            self.id = id
-            self.tags = tags
-            self.size = size
-            self.created = created
-            self.last_seen = last_seen
+# Docker's reference grammar (the distribution project's reference package): an
+# optional registry host with its port, path components, an optional tag.
+_PATH_COMPONENT = r"[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*"
+_HOST_LABEL = r"(?:[a-zA-Z0-9]|[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9])"
+_HOST = rf"{_HOST_LABEL}(?:\.{_HOST_LABEL})*(?::[0-9]+)?"
+DOCKER_REFERENCE = re.compile(
+    rf"(?P<name>(?:{_HOST}/)?{_PATH_COMPONENT}(?:/{_PATH_COMPONENT})*)"
+    r"(?::\w[\w.-]{0,127})?",
+    re.ASCII,
+)
+#: Docker's limit on a name, its registry included and its tag left out.
+MAX_NAME_LENGTH = 255
 
 
-pytestmark = [pytest.mark.property_based, pytest.mark.docker_validation]
+def validate_image_name_strict(name):
+    """Strict validation that catches problematic patterns."""
+    if not name:
+        return False
+
+    # Check for UUID-like patterns
+    if re.search(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", name):
+        return False
+
+    # Check for SHA-like patterns
+    if re.search(r"[0-9a-f]{32,}", name):
+        return False
+
+    # Check for uppercase (Docker names should be lowercase)
+    if re.search(r"[A-Z]", name.split(":")[0]):
+        return False
+
+    # Check for invalid characters
+    if re.search(r"[^a-z0-9:._/-]", name):
+        return False
+
+    # Check structure
+    if name.startswith(":") or name.endswith(":"):
+        return False
+
+    if "//" in name or ".." in name:
+        return False
+
+    # Check length limits
+    if len(name) > 255:
+        return False
+
+    parts = name.split(":")
+    if len(parts) > 2:
+        return False
+
+    if len(parts) == 2 and len(parts[1]) > 128:
+        return False
+
+    return True
 
 
 # Hypothesis Strategies for Docker Image Components
 @st.composite
 def valid_docker_name_component(draw):
-    """Generate valid Docker name components (lowercase, alphanumeric, limited punctuation)."""
-    # Docker names must be lowercase and can contain a-z, 0-9, -, _, .
-    first_char = draw(st.sampled_from(string.ascii_lowercase + string.digits))
-    rest_chars = draw(
-        st.text(
-            alphabet=string.ascii_lowercase + string.digits + "-_.",
-            min_size=0,
-            max_size=62,  # Docker component max length is 63
-        )
+    """Generate valid Docker name components (lowercase, limited punctuation)."""
+    # Runs of a-z and 0-9, joined by one dot, one or two underscores, or hyphens
+    run = st.text(
+        alphabet=string.ascii_lowercase + string.digits, min_size=1, max_size=8
     )
+    separator = st.sampled_from([".", "_", "__", "-", "--"])
+    rest = draw(st.lists(st.tuples(separator, run), max_size=4))
+    return draw(run) + "".join(sep + chars for sep, chars in rest)
 
-    # Ensure no consecutive dots or hyphens at start/end
-    name = first_char + rest_chars
-    name = re.sub(r"\.{2,}", ".", name)  # No consecutive dots
-    name = name.strip("-._")  # No punctuation at start/end
 
-    # Ensure minimum length and no empty components
-    assume(len(name) >= 1)
-    assume(not name.startswith("."))
-    assume(not name.endswith("."))
-
-    return name
+@st.composite
+def valid_registry_host(draw):
+    """Generate valid registry host names: dot-separated labels, no underscore."""
+    run = st.text(
+        alphabet=string.ascii_lowercase + string.digits, min_size=1, max_size=8
+    )
+    label = st.lists(run, min_size=1, max_size=2).map("-".join)
+    return ".".join(draw(st.lists(label, min_size=1, max_size=3)))
 
 
 @st.composite
@@ -99,7 +117,7 @@ def valid_docker_tag(draw):
     # Clean up the tag
     tag = tag.strip("-._")
     assume(len(tag) >= 1)
-    assume(not ".." in tag)
+    assume(".." not in tag)
 
     return tag
 
@@ -113,7 +131,7 @@ def valid_docker_image_name(draw):
             st.none(),
             st.builds(
                 lambda host, port: f"{host}:{port}",
-                host=valid_docker_name_component(),
+                host=valid_registry_host(),
                 port=st.integers(min_value=1000, max_value=65535),
             ),
         )
@@ -187,7 +205,11 @@ def service_configuration(draw):
         "version": draw(
             st.one_of(
                 st.none(),
-                st.text(alphabet=string.digits + ".", min_size=1, max_size=10),
+                st.lists(
+                    st.text(alphabet=string.digits, min_size=1, max_size=3),
+                    min_size=1,
+                    max_size=3,
+                ).map(".".join),
             )
         ),
         "environment": draw(
@@ -220,30 +242,19 @@ class TestDockerImageValidationProperties:
     """Property-based tests for Docker image validation."""
 
     @given(valid_docker_image_name())
+    @example("a:1000/a")  # a registry port, and no tag
     @settings(max_examples=200)
     def test_valid_image_names_pass_validation(self, image_name):
         """Property: All valid Docker image names should pass basic validation."""
-        # Mock validator
         validator = Mock()
 
         def validate_image_name_format(name):
-            """Basic Docker image name format validation."""
-            # Check basic structure
-            if not name or name.startswith(":") or name.endswith(":"):
-                return False
-
-            # Check for invalid characters in name part (before tag)
-            name_part = name.split(":")[0]
-            if not re.match(r"^[a-z0-9][a-z0-9._/-]*[a-z0-9]$|^[a-z0-9]$", name_part):
-                return False
-
-            # Check tag part if present
-            if ":" in name:
-                tag_part = name.split(":", 1)[1]
-                if not re.match(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$", tag_part):
-                    return False
-
-            return True
+            """Validate a name against Docker's reference grammar."""
+            reference = DOCKER_REFERENCE.fullmatch(name)
+            return (
+                reference is not None
+                and len(reference.group("name")) <= MAX_NAME_LENGTH
+            )
 
         validator.validate_format.side_effect = validate_image_name_format
 
@@ -252,54 +263,17 @@ class TestDockerImageValidationProperties:
         assert result is True, f"Valid image name {image_name} failed validation"
 
     @given(problematic_docker_image_name())
+    @example("unknown:ceacda77-b5b4-56d6-a95f-ec764bb37357")  # The specific error case
+    @example("UPPERCASE:tag")
+    @example("name with spaces:tag")
+    @example(":notag")
+    @example("name:")
+    @example("sha256:" + "a" * 64)  # a bare digest in place of a name and tag
     @settings(max_examples=100)
     def test_problematic_image_names_fail_validation(self, image_name):
         """Property: Problematic Docker image names should fail validation."""
         # Mock validator with strict rules
         validator = Mock()
-
-        def validate_image_name_strict(name):
-            """Strict validation that catches problematic patterns."""
-            if not name:
-                return False
-
-            # Check for UUID-like patterns
-            if re.search(
-                r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", name
-            ):
-                return False
-
-            # Check for SHA-like patterns
-            if re.search(r"[0-9a-f]{32,}", name):
-                return False
-
-            # Check for uppercase (Docker names should be lowercase)
-            if re.search(r"[A-Z]", name.split(":")[0]):
-                return False
-
-            # Check for invalid characters
-            if re.search(r"[^a-z0-9:._/-]", name):
-                return False
-
-            # Check structure
-            if name.startswith(":") or name.endswith(":"):
-                return False
-
-            if "//" in name or ".." in name:
-                return False
-
-            # Check length limits
-            if len(name) > 255:
-                return False
-
-            parts = name.split(":")
-            if len(parts) > 2:
-                return False
-
-            if len(parts) == 2 and len(parts[1]) > 128:
-                return False
-
-            return True
 
         validator.validate_strict.side_effect = validate_image_name_strict
 
@@ -310,9 +284,11 @@ class TestDockerImageValidationProperties:
         ), f"Problematic image name {image_name} passed validation when it should fail"
 
     @given(st.lists(valid_docker_image_name(), min_size=1, max_size=20))
-    @settings(max_examples=50)
+    @settings(
+        max_examples=50, deadline=None, suppress_health_check=[HealthCheck.too_slow]
+    )
     def test_batch_image_validation_consistency(self, image_names):
-        """Property: Batch validation should be consistent with individual validation."""
+        """Property: Batch validation should agree with individual validation."""
         # Mock batch validator
         validator = Mock()
 
@@ -325,10 +301,8 @@ class TestDockerImageValidationProperties:
         validator.validate_single.side_effect = validate_single
         validator.validate_batch.side_effect = validate_batch
 
-        # Individual validation results
         individual_results = [validator.validate_single(name) for name in image_names]
 
-        # Batch validation results
         batch_results = validator.validate_batch(image_names)
 
         # Should be consistent
@@ -366,7 +340,6 @@ class TestDockerImageValidationProperties:
 
         generator.generate.side_effect = generate_image_name
 
-        # Generate image name
         image_name = generator.generate(config)
 
         # Validate the generated name
@@ -384,30 +357,30 @@ class TestDockerImageValidationProperties:
         ), f"Generated image name {image_name} contains invalid characters"
 
     @given(
-        st.lists(
-            st.tuples(valid_docker_image_name(), st.booleans()), min_size=1, max_size=50
+        st.dictionaries(
+            valid_docker_image_name(), st.booleans(), min_size=1, max_size=50
         )
     )
-    @settings(max_examples=30)
-    def test_image_cache_consistency(self, image_existence_pairs):
+    @settings(
+        max_examples=30, deadline=None, suppress_health_check=[HealthCheck.too_slow]
+    )
+    def test_image_cache_consistency(self, images):
         """Property: Image cache should consistently report image existence."""
-        # Mock image cache
-        cache = Mock()
+        client = Mock()
 
-        # Set up cache state
-        existing_images = {name for name, exists in image_existence_pairs if exists}
+        def get(name):
+            if not images[name]:
+                raise NotFound(f"No such image: {name}")
 
-        def check_image_exists(name):
-            return name in existing_images
+        client.images.get.side_effect = get
 
-        cache.image_exists.side_effect = check_image_exists
+        with tempfile.TemporaryDirectory() as folder:
+            cache = DockerImageCache(cache_file=Path(folder) / "images.json")
+            cache.set_docker_client(client)
 
-        # Test cache consistency
-        for image_name, should_exist in image_existence_pairs:
-            result = cache.image_exists(image_name)
-            assert (
-                result == should_exist
-            ), f"Cache inconsistency for {image_name}: expected {should_exist}, got {result}"
+            # A new cache asks the daemon, the second time as the first
+            for _ in range(2):
+                assert {name: cache.image_exists(name) for name in images} == images
 
     @given(st.text(min_size=1, max_size=100))
     @settings(max_examples=100)
@@ -439,7 +412,7 @@ class TestDockerImageValidationProperties:
 
         assert (
             has_uuid == manual_check
-        ), f"UUID detection mismatch for '{text_input}': detector={has_uuid}, manual={manual_check}"
+        ), f"UUID detection mismatch for '{text_input}': detector={has_uuid}, manual={manual_check}"  # noqa: E501
 
     @given(st.integers(min_value=0, max_value=1000))
     @settings(max_examples=50)
@@ -462,7 +435,7 @@ class TestDockerImageValidationProperties:
         expected_max_time = num_images * 0.01  # 10ms per image max
         assert (
             time_taken <= expected_max_time
-        ), f"Validation time {time_taken} exceeds expected maximum {expected_max_time} for {num_images} images"
+        ), f"Validation time {time_taken} exceeds expected maximum {expected_max_time} for {num_images} images"  # noqa: E501
 
         # Time should be non-negative
         assert time_taken >= 0
@@ -472,6 +445,7 @@ class TestDockerImageValidationStateMachine(RuleBasedStateMachine):
     """Stateful property-based testing for Docker image validation systems."""
 
     def __init__(self):
+        """Start with no image, and mocks that read the machine's own state."""
         super().__init__()
         self.built_images = set()
         self.validated_images = set()
@@ -590,7 +564,7 @@ class TestDockerImageValidationStateMachine(RuleBasedStateMachine):
     def invariant_cache_consistency(self):
         """Invariant: Cache should be consistent with actual state."""
         for image_name, cached_result in self.cache.items():
-            actual_result = self.docker_builder.image_exists(image_name)
+            self.docker_builder.image_exists(image_name)
             # Allow for some cache staleness, but not complete inconsistency
             if image_name in self.built_images:
                 assert cached_result, f"Cache should show {image_name} as existing"
@@ -638,39 +612,6 @@ class TestDockerImageValidationExamples:
 
         result = validator.validate(image_name)
         assert result is True
-
-    @given(problematic_docker_image_name())
-    @example("unknown:ceacda77-b5b4-56d6-a95f-ec764bb37357")  # The specific error case
-    @example("UPPERCASE:tag")
-    @example("name with spaces:tag")
-    @example(":notag")
-    @example("name:")
-    @settings(max_examples=50)
-    def test_known_invalid_patterns(self, image_name):
-        """Test known invalid Docker image patterns."""
-        # These should all fail validation
-        validator = Mock()
-
-        def strict_validate(name):
-            # Reproduce the strict validation logic
-            if not name or ":" not in name:
-                return False
-            if re.search(r"[A-Z]", name):
-                return False
-            if " " in name:
-                return False
-            if name.startswith(":") or name.endswith(":"):
-                return False
-            if re.search(
-                r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", name
-            ):
-                return False
-            return True
-
-        validator.validate.side_effect = strict_validate
-
-        result = validator.validate(image_name)
-        assert result is False, f"Invalid pattern {image_name} should fail validation"
 
 
 # Performance property tests

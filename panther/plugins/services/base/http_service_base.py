@@ -1,8 +1,11 @@
-"""Base class for all HTTP service implementations."""
+"""Unused scaffold for an HTTP service plugin.
+
+Nothing subclasses it, though ``panther.plugins.services.base`` re-exports it.
+"""
 
 import logging
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional, Protocol
+from typing import Any, Dict, List
 
 from panther.core.command_processor.utils import CommandUtils
 from panther.core.utils.string_representation_mixin import StringRepresentationMixin
@@ -10,11 +13,36 @@ from panther.plugins.services.services_interface import IServiceManager
 
 
 class BaseHTTPServiceManager(IServiceManager, StringRepresentationMixin, ABC):
-    """
-    Base class for HTTP protocol implementations.
+    """Unused start of an HTTP service plugin.
 
-    This class provides common functionality for HTTP service implementations,
-    reducing code duplication across different HTTP service managers.
+    No HTTP implementation exists yet, so nothing subclasses this class and no
+    experiment configuration reaches it. It is kept as the scaffold an HTTP
+    service plugin will build on.
+
+    Known gaps, in the order a subclass that keeps this ``__init__`` meets
+    them on its default construction path:
+
+    - A subclass that implements only the five methods this class marks
+      abstract still cannot be instantiated: ``IPlugin.handle_event`` is
+      abstract too, and this class does not mix in
+      ``ServiceManagerEventMixin``, which supplies ``handle_event`` to the
+      IUT service managers through ``IUTManagerEventMixin``. Instantiating
+      it raises ``TypeError`` until the subclass defines ``handle_event`` or
+      mixes in ``IUTManagerEventMixin`` listed before this class in its
+      bases. With this class and the mixin as the only bases, listing the
+      mixin second does not help: the abstract ``IPlugin.handle_event``
+      comes first in the method resolution order, and the ``TypeError``
+      remains (a later base that also derives from ``IPlugin``, such as
+      ``IImplementationManager``, moves ``IPlugin`` past the mixin).
+    - Construction then fails, before any command is built. ``__init__``
+      assigns ``self.logger``, a property with no setter that the logger
+      mixins give ``IServiceManager``, so a concrete subclass raises
+      ``AttributeError`` (the message differs between Python versions).
+      ``__init__`` also never calls ``IServiceManager.__init__``.
+    - ``_build_server_command`` and ``_build_client_command`` call
+      ``CommandUtils.quote_args``, which ``CommandUtils`` does not define, so
+      ``generate_run_command`` raises ``AttributeError`` until that helper
+      exists or the two builders quote their arguments another way.
     """
 
     def __init__(
@@ -90,11 +118,6 @@ class BaseHTTPServiceManager(IServiceManager, StringRepresentationMixin, ABC):
     @abstractmethod
     def _get_client_specific_args(self, **kwargs) -> List[str]:
         """Return implementation-specific client arguments."""
-        pass
-
-    @abstractmethod
-    def generate_deployment_commands(self) -> str:
-        """Generate deployment commands for this implementation."""
         pass
 
     @abstractmethod

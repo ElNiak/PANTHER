@@ -37,11 +37,10 @@ Directory structure
     |   +-- display/         #   Read-only viewers (events, metrics, cards)
     |   +-- forms/           #   Editable inputs (PydanticForm, YAML editor)
     |   +-- status/          #   Feedback (badges, progress bars, errors)
-    |   +-- topology/        #   Network topology editor (thesis work)
+    |   +-- topology/        #   Read-only topology view (TopologyRenderer)
     +-- pages/               # Top-level page modules, one per route
     |                        #   (dashboard, config_builder, experiments,
     |                        #   results, plugins, topology)
-    +-- static/              # Images and other static assets
 
 Quick start
 -----------

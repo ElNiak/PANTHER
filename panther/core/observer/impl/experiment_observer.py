@@ -1,11 +1,15 @@
 """Observer that tracks experiment lifecycle events and manages state."""
 
 import logging
-import sys
 import threading
+import time
 from datetime import datetime
 from typing import Any, Dict, Optional, Set
 
+from panther.core.command_processor.utils.summarizer import (
+    masked_command_text,
+    masked_commands,
+)
 from panther.core.events.base.event_base import BaseEvent
 from panther.core.events.environment.events import (
     EnvironmentCreatedEvent,
@@ -53,6 +57,41 @@ from panther.core.events.test.events import (
     TestTeardownStartedEvent,
 )
 from panther.core.observer.base.observer_interface import IObserver
+from panther.core.utils.logger_factory import level_number
+
+
+def _shown_data(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a service event's data as its log lines show it, secrets masked.
+
+    A command modified event describes the commands before and after the change
+    in two texts, which hold the ``repr`` of the commands that its details hold as
+    values. An option and its value stand apart there, where no mask of a text
+    pairs them, so each command's masked ``repr`` takes the place of its own.
+
+    Args:
+        data: The event's data, which is left as it is
+
+    Returns:
+        The texts of the values, by key
+    """
+    details = data.get("modification_details")
+    changes = details.get("modifications") if isinstance(details, dict) else None
+    commands = [
+        command
+        for change in (changes.values() if isinstance(changes, dict) else ())
+        if isinstance(change, dict)
+        for command in change.values()
+        if isinstance(command, (str, list, tuple, dict))
+    ]
+    shown = {}
+    for key, value in data.items():
+        if key in ("original_command", "modified_command"):
+            for command in commands:
+                value = str(value).replace(
+                    repr(command), repr(masked_commands(command))
+                )
+        shown[key] = masked_command_text(value)
+    return shown
 
 
 class ExperimentObserver(IObserver):
@@ -102,7 +141,7 @@ class ExperimentObserver(IObserver):
         # maintains its own minimal experiment-level state below.
 
         # Set up logging using the interface method
-        self.log_level = getattr(logging, log_level.upper(), logging.INFO)
+        self.log_level = level_number(log_level, default=logging.INFO)
         self.enable_colors = True
 
         self.logger = self._setup_logging(
@@ -296,6 +335,7 @@ class ExperimentObserver(IObserver):
                         "step_name": step_name,
                         "test_case_id": test_case_id or "unknown test",
                         "last_message": "",
+                        "last_line_at": None,
                     }
 
                 step_state = self._step_progress_bars[pbar_key]
@@ -305,12 +345,25 @@ class ExperimentObserver(IObserver):
                 if new_progress > step_state["current_progress"]:
                     step_state["current_progress"] = new_progress
 
+                    # progress.update_interval is the shortest gap between two
+                    # progress lines of one step; the completion line below is
+                    # never held back
+                    now = time.monotonic()
+                    last_line_at = step_state["last_line_at"]
+                    gap_elapsed = (
+                        last_line_at is None
+                        or now - last_line_at
+                        >= self.global_config.progress.update_interval
+                    )
+
                     # Update message if provided
                     if (
                         progress_message
                         and progress_message != step_state["last_message"]
+                        and gap_elapsed
                     ):
                         step_state["last_message"] = progress_message
+                        step_state["last_line_at"] = now
                         self.logger.info(
                             f"⏳ {step_name} ({test_case_id or 'unknown test'}): {progress_message} [{new_progress}%]"
                         )
@@ -395,13 +448,16 @@ class ExperimentObserver(IObserver):
 
     def _handle_step_completed(self, event: StepExecutionCompletedEvent) -> bool:
         """Handle step completion events."""
-        step_id = event.data.get("step_id")
-        success = event.data.get("success", False)
+        # The step's id is the event's entity id. The event is emitted only for
+        # a step that succeeded, so it carries no success flag.
+        step_id = event.entity_id
         result = event.data.get("result") or {}
+        duration = event.duration
 
-        self.logger.info(
-            "Step completed: %s - %s", step_id, "Success" if success else "Failed"
-        )
+        if duration is not None:
+            self.logger.info("Step completed: %s (%.2fs)", step_id, duration)
+        else:
+            self.logger.info("Step completed: %s", step_id)
 
         # Log details with consistent indentation
         if result:
@@ -459,22 +515,17 @@ class ExperimentObserver(IObserver):
             "success", True
         )  # Default to True unless explicitly set to False
 
-        # Check both data.details and data.resources_allocated for backward compatibility
-        details = event.data.get("details", {})
         resources_allocated = event.data.get("resources_allocated", {})
-
-        # Merge both sources to get complete information
-        combined_details = {**details, **resources_allocated}
 
         environment_type = (
             event.environment_type
             if hasattr(event, "environment_type")
-            else combined_details.get("environment_type", "unknown")
+            else resources_allocated.get("environment_type", "unknown")
         )
-        test_case = combined_details.get("test_case", "unknown_test")
+        test_case = resources_allocated.get("test_case", "unknown_test")
 
         # Get environment name if available
-        environment_name = combined_details.get(
+        environment_name = resources_allocated.get(
             "environment_instance", environment_type
         )
 
@@ -485,7 +536,7 @@ class ExperimentObserver(IObserver):
                 test_case,
             )
         else:
-            error_msg = combined_details.get("error", "Unknown error")
+            error_msg = resources_allocated.get("error", "Unknown error")
             self.logger.error(
                 "Environment setup failed for %s environment in test '%s': %s",
                 environment_type,
@@ -503,20 +554,14 @@ class ExperimentObserver(IObserver):
     ) -> bool:
         """Handle environment teardown events."""
         self.current_phase = "environment_teardown"
-        env_type = event.data.get("type")
-        details = event.data.get("details") or {}
-
-        env_name = details.get("environment_name", env_type)
-        self.logger.info("Environment teardown started: %s", env_name)
+        self.logger.info("Environment teardown started: %s", event.environment_name)
 
         # Record timing information
         if self.track_timing:
             self._record_timing_info("environment_teardown", self.start_time)
 
         # Log details with consistent indentation
-        if details:
-            for key, value in details.items():
-                self.logger.debug(f"  {key}: {value}")
+        self.logger.debug(f"  reason: {event.teardown_reason}")
 
         return True
 
@@ -562,12 +607,18 @@ class ExperimentObserver(IObserver):
                 self._record_timing_info("services_teardown", self.start_time)
 
         # Log details with consistent indentation
-        for key, value in data.items():
-            if key not in [
-                "service_instances",
-                "services",
-            ]:  # Don't log instance objects
-                self.logger.debug(f"  {key}: {value}")
+        if self.logger.isEnabledFor(logging.DEBUG):
+            logged = {
+                key: value
+                for key, value in data.items()
+                if key
+                not in [
+                    "service_instances",
+                    "services",
+                ]  # Don't log instance objects
+            }
+            for key, shown in _shown_data(logged).items():
+                self.logger.debug("  %s: %s", key, shown)
 
         return True
 
@@ -637,7 +688,7 @@ class ExperimentObserver(IObserver):
         data = event.data or {}
         environment = data.get("environment", "unknown")
         service_name = data.get("service_name", "unknown service")
-        error = data.get("error", "Unknown error")
+        error = data.get("error_message", "Unknown error")
         error_type = data.get("error_type", "Unknown error type")
 
         self.current_phase = "service_deployment_failed"
@@ -653,7 +704,12 @@ class ExperimentObserver(IObserver):
 
         # Log additional details with consistent indentation
         for key, value in data.items():
-            if key not in ["environment", "service_name", "error", "error_type"]:
+            if key not in [
+                "environment",
+                "service_name",
+                "error_message",
+                "error_type",
+            ]:
                 self.logger.debug(f"  {key}: {value}")
 
         return True
@@ -734,7 +790,8 @@ class ExperimentObserver(IObserver):
             bool: True if the event was processed successfully
         """
         self.current_phase = "test_execution_failed"
-        test_name = event.data.get("test_name", "unknown test")
+        # The event names its test as its entity id, not as a test_name key
+        test_name = event.data.get("test_name") or event.entity_id or "unknown test"
         error_message = event.data.get("error_message", "Unknown error")
         stack_trace = event.data.get("stack_trace")
         error_details = event.data.get("error_details", {})
@@ -769,7 +826,8 @@ class ExperimentObserver(IObserver):
         """
         self.current_phase = "test_execution_started"
         test_id = event.data.get("test_id")
-        test_name = event.data.get("test_name")
+        # The event names its test as its entity id, not as a test_name key
+        test_name = event.data.get("test_name") or event.entity_id or "unknown test"
         start_time = event.data.get("start_time")
 
         self.logger.info("Test execution started: %s", test_name)
@@ -799,7 +857,6 @@ class ExperimentObserver(IObserver):
             "Test completed: %s - %s", test_name, "Success" if success else "Failed"
         )
 
-        # Clean up step progress bars for this test
         self._cleanup_step_progress_bars(test_name)
 
         if self.track_timing:
@@ -821,7 +878,6 @@ class ExperimentObserver(IObserver):
         self.logger.info("Test completed: %s - Failed", test_name)
         self.logger.debug("  Failure reason: %s", error_message[:200])
 
-        # Clean up step progress bars for this test
         self._cleanup_step_progress_bars(test_name)
 
         if self.track_timing:
@@ -854,7 +910,6 @@ class ExperimentObserver(IObserver):
             duration_ms if duration_ms is not None else "unknown",
         )
 
-        # Clean up step progress bars for this test
         self._cleanup_step_progress_bars(test_name)
 
         # Log results details with consistent indentation
@@ -918,6 +973,19 @@ class ExperimentObserver(IObserver):
                 "elapsed_time": (datetime.now() - self.start_time).total_seconds(),
                 "step_progress": dict(self.step_progress),
             }
+
+    def close(self) -> None:
+        """Remove this observer's experiment_events.log handler from its logger.
+
+        Every ExperimentObserver logs through the one 'ExperimentObserver'
+        logger, so the handler that writes this observer's
+        experiment_events.log must leave that logger once the experiment is
+        over; otherwise a later experiment's lines also reach this
+        experiment's file. The logger's other handlers stay, and the observer
+        stays subscribed to any event manager it is registered with. Calling
+        it again does nothing.
+        """
+        self._release_log_file_handler()
 
     # Orchestration methods removed - ExperimentObserver is now purely observational
 
@@ -1025,7 +1093,13 @@ class ExperimentObserver(IObserver):
         return True
 
     def _handle_environment_error(self, event: EnvironmentErrorEvent) -> bool:
-        """Handle environment error events and check for early termination.
+        """Log an environment error, and end the experiment early on request.
+
+        Every environment error is logged at ERROR. Only an error of type
+        ``early_termination``, an environment asking for the experiment to end
+        early (sent by ``notify_experiment_early_finish``), marks the
+        experiment finished early; a teardown, deployment or output-collection
+        error does not.
 
         Args:
             event: The EnvironmentErrorEvent to handle
@@ -1038,7 +1112,10 @@ class ExperimentObserver(IObserver):
 
         self.logger.error("Environment error: %s (type: %s)", error_message, error_type)
 
-        # Check if this is an early termination request
+        # Only an early-termination request ends the experiment early
+        if error_type != "early_termination":
+            return True
+
         with self._state_lock:
             self._should_terminate_early = True
             self._termination_reason = error_message

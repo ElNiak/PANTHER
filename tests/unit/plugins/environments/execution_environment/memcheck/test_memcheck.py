@@ -3,12 +3,14 @@
 Tests memory error detection functionality, configuration handling, and command generation.
 """
 
+import shlex
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
+from pydantic import ValidationError
 
+from panther.config import ConfigurationManager
 from panther.config.core.models.global_config import GlobalConfig
-from panther.core.observer.management.event_manager import EventManager
 from panther.plugins.environments.execution_environment.memcheck.config_schema import (
     MemcheckConfig,
 )
@@ -185,7 +187,7 @@ class TestMemcheckCommandGeneration:
         command = env._build_memcheck_command("/tmp/memcheck.log")
 
         assert "--xml=yes" in command
-        assert "--xml-file=/tmp/memcheck.log.xml" in command
+        assert "--xml-file=/tmp/memcheck.log.%p.xml" in command
         assert "--xml-user-comment=Test run" in command
 
     @patch(
@@ -515,32 +517,6 @@ class TestMemcheckCommandInterface:
 
             assert "--log-file=/tmp/memcheck.log" in command
 
-    @patch(
-        "panther.plugins.environments.execution_environment.base_execution_environment.BaseExecutionEnvironment.standardized_environment_initialization"
-    )
-    def test_to_command_with_pid_warning(
-        self, mock_std_init, temp_output_dir, event_manager
-    ):
-        """Test to_command logs warning when PID is provided."""
-        config = MemcheckConfig()
-        env = MemcheckEnvironment(
-            env_config_to_test=config,
-            output_dir=temp_output_dir,
-            env_type="execution",
-            env_sub_type="memcheck",
-            event_manager=event_manager,
-        )
-
-        mock_logger = MagicMock()
-        env._logger = mock_logger
-
-        command = env.to_command(pid=5678)
-
-        # Should log warning about PID not being supported
-        mock_logger.warning.assert_called_once()
-        assert "PID parameter" in str(mock_logger.warning.call_args)
-        assert "5678" in str(mock_logger.warning.call_args)
-
 
 class TestMemcheckAnalysisCommands:
     """Test suite for memcheck analysis and post-processing."""
@@ -724,7 +700,6 @@ class TestMemcheckPluginSpecificSetup:
         mock_cmd_builder.build_and_apply.return_value = ["command1", "command2"]
         mock_builder.return_value = mock_cmd_builder
 
-        # Create mock service
         service = self.create_mock_service()
 
         with patch.object(env, "register_output_file") as mock_register:
@@ -753,8 +728,8 @@ class TestMemcheckPluginSpecificSetup:
                 assert second_call[1]["file_type"] == "memcheck_summary"
                 assert second_call[1]["extension"] == "txt"
 
-                # Verify conditional wrapper was added
-                mock_cmd_builder.add_conditional_wrapper.assert_called_once()
+                # Verify the wrapper was added
+                mock_cmd_builder.add_wrapper_command.assert_called_once()
 
                 # Verify post-processing was added
                 mock_cmd_builder.add_post_processing.assert_called()
@@ -838,10 +813,10 @@ class TestMemcheckPluginSpecificSetup:
     @patch(
         "panther.plugins.environments.execution_environment.base_execution_environment.BaseExecutionEnvironment.standardized_environment_initialization"
     )
-    def test_setup_conditional_wrapper_details(
+    def test_setup_wraps_the_service_with_to_command(
         self, mock_std_init, mock_builder, temp_output_dir, event_manager
     ):
-        """Test that setup uses conditional wrapper for Valgrind availability."""
+        """Test that setup hands the builder to_command as the service's wrapper."""
         config = MemcheckConfig()
         env = MemcheckEnvironment(
             env_config_to_test=config,
@@ -866,20 +841,23 @@ class TestMemcheckPluginSpecificSetup:
             with patch.object(env, "modify_service_commands"):
                 env._setup_plugin_specific_environment([service], "test_timestamp")
 
-                # Verify conditional wrapper was called with correct parameters
-                mock_cmd_builder.add_conditional_wrapper.assert_called_once()
-                call_args = mock_cmd_builder.add_conditional_wrapper.call_args
+                # The wrapper is to_command for the registered log, without "$@"
+                mock_cmd_builder.add_wrapper_command.assert_called_once()
+                kwargs = mock_cmd_builder.add_wrapper_command.call_args.kwargs
 
-                assert (
-                    call_args[1]["condition"] == "command -v valgrind >/dev/null 2>&1"
+                assert kwargs["main_command_wrapper"] == env.to_command(
+                    output_file="/tmp/memcheck.log"
                 )
-                assert "valgrind" in call_args[1]["wrapper_command"]
-                assert "--tool=memcheck" in call_args[1]["wrapper_command"]
-                assert (
-                    call_args[1]["fallback_message"]
-                    == "Valgrind not found - Memcheck memory error detection disabled"
+                assert kwargs["main_command_wrapper"].startswith(
+                    "valgrind --tool=memcheck --log-file=/tmp/memcheck.log "
                 )
-                assert call_args[1]["is_critical"] is False
+                assert '"$@"' not in kwargs["main_command_wrapper"]
+                # The wrapper is no setup command: the one there is, for the default
+                # format, xml, deletes the reports of an earlier start
+                [setup_command] = kwargs["setup_commands"]
+                assert 'rm -f "/tmp/memcheck.log".[0-9]*.xml' in setup_command
+                assert "--tool" not in setup_command
+                assert kwargs["is_critical"] is False
 
 
 class TestMemcheckEnvironmentUpdates:
@@ -938,7 +916,9 @@ class TestMemcheckErrorHandling:
         # Create service without service_name attribute
         service = Mock(spec=IServiceManager)
         del service.service_name  # Remove service_name attribute
-        service.__class__.__name__ = "TestMemcheckServiceManager"
+        # A class of its own: a mock with a spec reports the spec's class,
+        # and renaming that would rename IServiceManager itself.
+        service.__class__ = type("TestMemcheckServiceManager", (), {})
 
         with patch(
             "panther.plugins.environments.execution_environment.memcheck.memcheck.create_execution_environment_builder"
@@ -991,7 +971,6 @@ class TestMemcheckErrorHandling:
         assert "--free-fill=None" not in command
 
 
-@pytest.mark.unit
 class TestMemcheckIntegration:
     """Integration-like tests within unit test scope."""
 
@@ -1033,7 +1012,7 @@ class TestMemcheckIntegration:
         assert "--tool=memcheck" in command
         assert "--log-file=/tmp/test_memcheck.log" in command
         assert "--xml=yes" in command
-        assert "--xml-file=/tmp/test_memcheck.log.xml" in command
+        assert "--xml-file=/tmp/test_memcheck.log.%p.xml" in command
         assert "--xml-user-comment=Integration test" in command
         assert "--leak-check=full" in command
         assert "--leak-resolution=high" in command
@@ -1046,7 +1025,6 @@ class TestMemcheckIntegration:
         assert "--gen-suppressions=all" in command
         assert "--show-below-main=yes" in command
 
-        # Test to_command interface
         cmd_interface = env.to_command(output_file="/tmp/interface_test.log")
         assert "--log-file=/tmp/interface_test.log" in cmd_interface
 
@@ -1066,3 +1044,104 @@ class TestMemcheckIntegration:
 
         # Should complete without errors
         assert True
+
+
+def test_xml_user_comment_with_a_newline_is_refused():
+    """A one-line comment is kept, and a comment that spans lines is refused."""
+    with pytest.raises(ValidationError, match="xml_user_comment"):
+        MemcheckConfig(xml_user_comment="x</usercomment>\n</valgrindoutput>\nmore")
+
+    config = MemcheckConfig(xml_user_comment="<run>first pass</run>")
+
+    assert config.xml_user_comment == "<run>first pass</run>"
+
+
+@pytest.mark.parametrize(
+    "comment, flags",
+    [
+        ("run 1\n", ["--xml-user-comment=run 1"]),
+        ("\n", []),
+    ],
+    ids=["one-line-comment", "only-a-newline"],
+)
+def test_xml_user_comment_drops_one_final_newline(
+    temp_output_dir, event_manager, comment, flags
+):
+    """One newline at the end of a comment, as a YAML block scalar leaves, is dropped.
+
+    A comment that is only a newline then holds no text, whether it loads as
+    '' or as None, and valgrind gets no comment at all.
+    """
+    config = MemcheckConfig(output_format="xml", xml_user_comment=comment)
+    env = MemcheckEnvironment(
+        env_config_to_test=config,
+        output_dir=temp_output_dir,
+        env_type="execution",
+        env_sub_type="memcheck",
+        event_manager=event_manager,
+    )
+
+    command = env._build_memcheck_command("/tmp/memcheck.log")
+
+    # An empty comment may be '' or None: either is no comment.
+    assert (config.xml_user_comment or "") == comment[:-1]
+    assert [
+        part for part in shlex.split(command) if part.startswith("--xml-user-comment")
+    ] == flags
+
+
+@pytest.mark.parametrize(
+    "comment",
+    ["a\nb", "a\n\n", "a\r\n\r\n"],
+    ids=["two-lines", "two-newlines", "two-crlf-endings"],
+)
+def test_xml_user_comment_with_any_newline_but_one_final_one_is_refused(comment):
+    """Only one final line ending is dropped: any other newline is refused."""
+    with pytest.raises(ValidationError, match="xml_user_comment"):
+        MemcheckConfig(xml_user_comment=comment)
+
+
+@pytest.mark.parametrize(
+    "escaped, loaded",
+    [
+        (r"run 1\n", "run 1"),
+        (r"run 1\r\n", "run 1"),
+        (r"run 1\r", "run 1\r"),
+    ],
+    ids=["newline-ending", "crlf-ending", "carriage-return-only-ending"],
+)
+def test_a_double_quoted_xml_user_comment_drops_only_a_final_newline_or_crlf(
+    tmp_path, monkeypatch, escaped, loaded
+):
+    r"""A final '\n' or '\r\n' is one line ending and is dropped whole.
+
+    The comment is written with escapes in a double-quoted YAML scalar, the one
+    form that can hold a carriage return before the final newline. A final
+    '\r' with no newline after it is not a line ending, and is kept.
+    """
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    path = tmp_path / "experiment.yaml"
+    path.write_text(
+        "tests:\n"
+        "- name: t1\n"
+        "  network_environment:\n"
+        "    type: docker_compose\n"
+        "  execution_environment:\n"
+        "  - type: memcheck\n"
+        "    output_format: xml\n"
+        f'    xml_user_comment: "{escaped}"\n'
+        "  services:\n"
+        "    server:\n"
+        "      implementation:\n"
+        "        name: picoquic\n"
+        "        type: iut\n"
+        "      protocol:\n"
+        "        name: quic\n"
+        "        version: rfc9000\n"
+        "        role: server\n"
+    )
+
+    _, experiment = ConfigurationManager().load_full_config(str(path))
+
+    (entry,) = experiment.tests[0].execution_environment
+    assert entry.xml_user_comment == loaded

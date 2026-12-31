@@ -1,21 +1,25 @@
 """Validation operations mixin for ConfigurationManager."""
 
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Union
 
+from panther.core.utils.feature_registry import feature_registry
 from panther.core.utils.logging_mixin import LoggerMixin
 
-from ..base import BaseConfig
+if TYPE_CHECKING:
+    from ..models import ExperimentConfig, GlobalConfig, ServiceConfig
 
 
 class ValidationError:
     """Validation error details."""
 
     def __init__(self, field: str, message: str, severity: str = "error"):
+        """Initialize validation error."""
         self.field = field
         self.message = message
         self.severity = severity
 
     def __str__(self):
+        """Return formatted error string."""
         return f"{self.severity.upper()}: {self.field} - {self.message}"
 
 
@@ -23,6 +27,7 @@ class ValidationResult:
     """Validation result container."""
 
     def __init__(self, is_valid: bool = True):
+        """Initialize validation result."""
         self.is_valid = is_valid
         self.errors: List[ValidationError] = []
         self.warnings: List[ValidationError] = []
@@ -43,6 +48,7 @@ class ValidationResult:
         self.is_valid = self.is_valid and other.is_valid
 
     def __str__(self):
+        """Return the errors, then the warnings, one per indented line."""
         lines = []
         if self.errors:
             lines.append("Errors:")
@@ -107,7 +113,6 @@ class ValidationOperationsMixin(LoggerMixin):
                     validator_result = validator.validate_experiment(config)
                     result.merge(validator_result)
 
-        # Custom validators
         for custom_validator in self._custom_validators:
             try:
                 custom_result = custom_validator(config)
@@ -116,7 +121,6 @@ class ValidationOperationsMixin(LoggerMixin):
             except Exception as e:
                 result.add_error("custom", f"Custom validator failed: {e}")
 
-        # Specific experiment validations
         result.merge(self._validate_experiment_specific(config))
 
         # Store errors for later retrieval
@@ -148,20 +152,16 @@ class ValidationOperationsMixin(LoggerMixin):
                 result.add_error("config", f"Failed to parse configuration: {e}")
                 return result
 
-        # Schema validation
-        try:
-            config.validate()
-        except Exception as e:
-            result.add_error("schema", str(e))
-
         # Business rules
         if hasattr(self, "validators"):
+            base_dir = getattr(self, "panther_dir", None)
             for validator in self.validators:
                 if hasattr(validator, "validate_global"):
-                    validator_result = validator.validate_global(config)
+                    validator_result = validator.validate_global(
+                        config, base_dir=base_dir
+                    )
                     result.merge(validator_result)
 
-        # Specific global config validations
         result.merge(self._validate_global_specific(config))
 
         return result
@@ -195,54 +195,6 @@ class ValidationOperationsMixin(LoggerMixin):
 
         return service_config
 
-    def validate_environment_config(self, env: Dict[str, Any]) -> "EnvironmentConfig":
-        """Validate environment configuration.
-
-        Args:
-            env: Environment configuration dictionary
-
-        Returns:
-            Validated environment config
-        """
-        # Use dynamic config resolution instead of hardcoded mappings
-        # This allows new plugins to be added without modifying core code
-
-        # Get the config resolver (should be available through dependency injection)
-        if hasattr(self, "config_resolver"):
-            config_resolver = self.config_resolver
-        else:
-            # Create a new instance if not injected
-            from panther.plugins.core.plugin_config_resolver import PluginConfigResolver
-
-            config_resolver = PluginConfigResolver()
-
-        env_type = env.get("type", "")
-
-        # Try to discover the category by attempting to resolve in both categories
-        # This allows the plugin system to determine where the plugin exists
-        for category in ["network_environment", "execution_environment"]:
-            config_class = config_resolver.resolve_environment_config_class(
-                env_type, category
-            )
-            if config_class:
-                # Found the config class in this category
-                return config_resolver.create_environment_config_dynamic(env, category)
-
-        # If not found in any category, try to infer from the context
-        # Check if we're being called with network or execution context
-        if hasattr(self, "_current_env_category"):
-            env_category = self._current_env_category
-        else:
-            # Default to base environment if we can't determine the category
-            env_category = "environment"
-            self.logger.warning(
-                f"Could not determine category for environment type '{env_type}'. "
-                f"Using base environment configuration."
-            )
-
-        # Use dynamic resolution with determined or default category
-        return config_resolver.create_environment_config_dynamic(env, env_category)
-
     def set_validation_mode(self, strict: bool) -> None:
         """Set validation mode.
 
@@ -268,31 +220,6 @@ class ValidationOperationsMixin(LoggerMixin):
             List of validation errors
         """
         return self._validation_errors.copy()
-
-    def _run_validators(
-        self, config: Any, validators: List[Validator]
-    ) -> ValidationResult:
-        """Run a list of validators on configuration.
-
-        Args:
-            config: Configuration to validate
-            validators: List of validators to run
-
-        Returns:
-            Combined validation result
-        """
-        result = ValidationResult()
-
-        for validator in validators:
-            try:
-                validator_result = validator.validate(config)
-                result.merge(validator_result)
-            except Exception as e:
-                result.add_error(
-                    "validator", f"{validator.__class__.__name__} failed: {e}"
-                )
-
-        return result
 
     def _validate_experiment_specific(
         self, config: "ExperimentConfig"
@@ -351,10 +278,34 @@ class ValidationOperationsMixin(LoggerMixin):
                 )
 
         # Validate feature log levels
-        if hasattr(config, "logging") and hasattr(config.logging, "feature_levels"):
-            valid_levels = ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
-            for feature, level in config.logging.feature_levels.to_dict().items():
-                if level and level.upper() not in valid_levels:
+        feature_levels = getattr(
+            getattr(config, "logging", None), "feature_levels", None
+        )
+        if feature_levels is not None:
+            from panther.config.core.models.global_config import LoggingLevel
+
+            # TRACE is LoggerFactory's level below DEBUG; feature levels go to it.
+            valid_levels = [member.value for member in LoggingLevel]
+            # The level readers pass on only the declared fields, so a key that
+            # loads as an extra sets no level, whatever its value.
+            features = feature_registry.features()
+            for feature in feature_levels.model_extra or {}:
+                if feature in features:
+                    message = (
+                        f"'{feature}' names a logging feature registered at run "
+                        "time that feature_levels does not declare, so its level "
+                        "is ignored"
+                    )
+                else:
+                    message = (
+                        f"'{feature}' names no logging feature, so its level is "
+                        "ignored"
+                    )
+                result.add_warning(f"logging.feature_levels.{feature}", message)
+            for feature, level in feature_levels.to_dict().items():
+                if level is None or level == "":
+                    continue
+                if not isinstance(level, str) or level.upper() not in valid_levels:
                     result.add_error(
                         f"logging.feature_levels.{feature}",
                         f"Invalid log level: {level}",
@@ -373,14 +324,12 @@ class ValidationOperationsMixin(LoggerMixin):
         """
         result = ValidationResult()
 
-        # Validate port mappings for servers
-        if service.protocol.role == "server" and not service.ports:
-            result.add_warning("ports", "Server services should define port mappings")
-
         # Validate timeout
         if service.timeout <= 0:
             result.add_error("timeout", "Timeout must be positive")
         elif service.timeout < 10:
             result.add_warning("timeout", "Very short timeout may cause issues")
+        elif service.timeout > 3600:
+            result.add_warning("timeout", "Very long timeout may waste resources")
 
         return result

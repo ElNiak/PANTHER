@@ -23,7 +23,8 @@ Sub-packages
     Notifications.
 
 ``topology/``
-    Visual topology editor (thesis student work).
+    Read-only topology view: TopologyRenderer draws a config's services
+    and their protocol targets as a graph.
 
 ``layout.py``
     Shared page shell (sidebar, header, status indicator).

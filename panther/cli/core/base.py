@@ -4,18 +4,25 @@ Provides common patterns used across all PANTHER CLI commands including
 error handling, logging setup, shared options, and project-level helpers.
 """
 
+import contextlib
+import io
 import logging
 import os
 import stat
 import subprocess
+import sys
 from functools import wraps
 from pathlib import Path
-from typing import Any, Callable
+from typing import Callable, Iterator, TextIO, cast
 
 import click
+from packaging.utils import canonicalize_name
 from termcolor import colored
 
 FEATURED_EXAMPLE_ATTR = "_panther_featured_example"
+
+# The project name in PANTHER's own pyproject.toml
+PANTHER_PACKAGE = "panther-net"
 
 
 def featured_example(example_text: str):
@@ -80,6 +87,8 @@ def handle_errors(func: Callable) -> Callable:
     Provides unified error handling for common exceptions like
     KeyboardInterrupt, subprocess errors, and unexpected exceptions.
     Preserves legacy CLI exit codes for shell script compatibility.
+    The console lines go to stderr, the traceback that ``--debug`` adds
+    included: stdout may carry a command's machine-readable result.
 
     Args:
         func: CLI command function to decorate
@@ -106,14 +115,26 @@ def handle_errors(func: Callable) -> Callable:
         except PermissionError as e:
             click.echo(colored(f"❌ Permission denied: {e}", "red"), err=True)
             sys.exit(1)
+        except click.exceptions.Abort as e:
+            # Click's prompts turn Ctrl-C and end of input into an Abort raised
+            # from None inside that exception's handler: end the prompt's line,
+            # then say Aborted! as Click does (Click itself prints no line
+            # ending first). Any other abort was told by the command, and has
+            # no text of its own, an abort a command raises in its own handler
+            # of either exception included
+            if e.__suppress_context__ and isinstance(
+                e.__context__, (KeyboardInterrupt, EOFError)
+            ):
+                click.echo(err=True)
+                click.echo("Aborted!", err=True)
+            sys.exit(1)
         except Exception as e:
             ctx = click.get_current_context(silent=True)
             debug = ctx.obj.get("debug", False) if ctx and ctx.obj else False
 
             if debug:
-                import logging
-
-                logging.error(f"❌ Error: {e}", exc_info=True)
+                with error_on_stderr():
+                    logging.error(f"❌ Error: {e}", exc_info=True)
             else:
                 click.echo(colored(f"❌ Error: {e}", "red"), err=True)
             sys.exit(1)
@@ -124,7 +145,14 @@ def handle_errors(func: Callable) -> Callable:
 def setup_logging(debug: bool = False, verbose: bool = False) -> None:
     """Configure logging based on debug and verbose flags.
 
-    Uses LoggerFactory when available, falls back to basic logging.
+    Uses LoggerFactory when available, falls back to basic logging. The level
+    a flag sets is marked ``level_from_cli``, so a run's configured level does
+    not replace it on the consoles; the log files take the run's level, but
+    while ``debug_file_logging`` is on (its default) the files of PANTHER's
+    own loggers take DEBUG, or the run's level when it is more verbose.
+    Without a flag the level is WARNING until a run's
+    configuration sets one, and the mark an earlier flagged call in the same
+    process left is cleared.
 
     Args:
         debug: Enable debug-level logging
@@ -139,6 +167,7 @@ def setup_logging(debug: bool = False, verbose: bool = False) -> None:
                 {
                     "level": "DEBUG",
                     "enable_colors": True,
+                    "level_from_cli": True,
                 }
             )
         elif verbose:
@@ -146,6 +175,7 @@ def setup_logging(debug: bool = False, verbose: bool = False) -> None:
                 {
                     "level": "INFO",
                     "enable_colors": True,
+                    "level_from_cli": True,
                 }
             )
         else:
@@ -153,6 +183,7 @@ def setup_logging(debug: bool = False, verbose: bool = False) -> None:
                 {
                     "level": "WARNING",
                     "enable_colors": True,
+                    "level_from_cli": False,
                 }
             )
     except ImportError:
@@ -170,6 +201,73 @@ def setup_logging(debug: bool = False, verbose: bool = False) -> None:
         logging.basicConfig(
             level=level, format=format_str, handlers=[logging.StreamHandler()]
         )
+
+
+class DroppingStream(io.TextIOBase):
+    """A text stream that drops what it is given, for a process with no stderr."""
+
+    def write(self, text: str) -> int:
+        """Drop ``text``.
+
+        Args:
+            text: The text to drop.
+
+        Returns:
+            The number of characters dropped.
+        """
+        return len(text)
+
+
+@contextlib.contextmanager
+def result_on_stdout(machine: bool) -> Iterator[None]:
+    """Keep stdout for a command's machine-readable result while the block runs.
+
+    When ``machine`` is true, PANTHER's console log lines go to stderr inside
+    the block, those of loggers made while the command runs included, so the
+    CLI messages (``info_message`` and the others) go there too. When there is
+    no stderr (``sys.stderr`` is None, as under ``2>&-`` in a shell), those
+    lines are dropped. When ``machine`` is false, nothing changes.
+
+    Args:
+        machine: Whether the command writes a machine-readable result to stdout.
+
+    Yields:
+        None.
+    """
+    if not machine:
+        yield
+        return
+
+    from panther.core.utils.logger_factory import LoggerFactory
+
+    # console_to takes None for "no block runs", which logs to stdout
+    stderr = sys.stderr if sys.stderr is not None else cast(TextIO, DroppingStream())
+    with LoggerFactory.console_to(stderr):
+        yield
+
+
+@contextlib.contextmanager
+def error_on_stderr() -> Iterator[None]:
+    """Send the console lines about a failed command to stderr while the block runs.
+
+    stdout may carry a command's machine-readable result, whose own
+    :func:`result_on_stdout` block has ended by now. When stdout cannot take the
+    text it still holds (its reader has gone, or the disk is full), that text is
+    given up and stdout is closed: a later flush, the one at Python's exit
+    included, would fail again and hide the error or the exit code.
+
+    Yields:
+        None.
+    """
+    if sys.stdout is not None and not sys.stdout.closed:
+        try:
+            sys.stdout.flush()
+        except OSError:
+            # Closing flushes once more, and closes the stream all the same
+            with contextlib.suppress(OSError):
+                sys.stdout.close()
+    with result_on_stdout(True):
+        yield
 
 
 def pass_context_and_setup_logging(func: Callable) -> Callable:
@@ -198,16 +296,16 @@ def pass_context_and_setup_logging(func: Callable) -> Callable:
 
 
 _MESSAGE_STYLES = {
-    "success": ("✅ ", "green", "info"),
-    "info": ("ℹ️  ", "blue", "info"),
-    "warning": ("⚠️  ", "yellow", "warning"),
-    "error": ("❌ ", "red", "error"),
+    "success": ("✅ ", "info"),
+    "info": ("ℹ️  ", "info"),
+    "warning": ("⚠️  ", "warning"),
+    "error": ("❌ ", "error"),
 }
 
 
 def _cli_message(message: str, style: str) -> None:
-    """Print a styled CLI message with LoggerFactory/logging/click fallback."""
-    prefix, color, log_level = _MESSAGE_STYLES[style]
+    """Log a prefixed CLI message through LoggerFactory, or plain logging if absent."""
+    prefix, log_level = _MESSAGE_STYLES[style]
     formatted = f"{prefix}{message}"
     try:
         from panther.core.utils.logger_factory import LoggerFactory
@@ -215,12 +313,9 @@ def _cli_message(message: str, style: str) -> None:
         logger = LoggerFactory.get_logger("cli")
         getattr(logger, log_level)(formatted)
     except ImportError:
-        try:
-            import logging
+        import logging
 
-            getattr(logging, log_level)(formatted)
-        except Exception:
-            click.echo(colored(formatted, color), err=(style == "error"))
+        getattr(logging, log_level)(formatted)
 
 
 def success_message(message: str) -> None:
@@ -255,7 +350,81 @@ def find_project_root() -> Path:
     return current
 
 
-def rmtree_onerror(func, path, exc_info):
+def read_panther_project(project_root: Path) -> dict:
+    """Read the project table of PANTHER's own pyproject.toml.
+
+    Args:
+        project_root: The directory that holds pyproject.toml.
+
+    Returns:
+        The table, whose name is PANTHER's in any spelling.
+
+    Raises:
+        ImportError: If this Python has no TOML reader.
+        OSError: If pyproject.toml cannot be read.
+        ValueError: If it is not valid TOML or is not PANTHER's.
+    """
+    try:  # Python 3.11 and later
+        import tomllib
+    except ImportError:
+        try:
+            import tomli as tomllib
+        except ImportError:  # pip brings its own copy
+            from pip._vendor import tomli as tomllib
+
+    text = (project_root / "pyproject.toml").read_text(encoding="utf-8")
+    project = tomllib.loads(text).get("project", {})
+    if not isinstance(project, dict):
+        raise ValueError("its project is not a table")
+    name = project.get("name")
+    if not isinstance(name, str):
+        raise ValueError("it gives no project name")
+    if canonicalize_name(name) != PANTHER_PACKAGE:
+        raise ValueError(f"it names the project {name!r}")
+    return project
+
+
+def find_panther_checkout() -> Path:
+    """Find PANTHER's source folder, or stop the command.
+
+    For a command that deletes, installs or writes in the folder it finds. The
+    folder is the one ``find_project_root`` gives. When its pyproject.toml is
+    missing, cannot be read or is another project's, the command ends here: an
+    error names the folder and says where to start.
+
+    Returns:
+        The folder, whose pyproject.toml is PANTHER's.
+
+    Raises:
+        SystemExit: With code 1, if the folder is not PANTHER's, or if nothing
+            can tell.
+    """
+    root = find_project_root()
+    try:
+        read_panther_project(root)
+        return root
+    except FileNotFoundError:
+        reason = "neither it nor a folder above it has a pyproject.toml"
+    except ImportError:
+        reason = (
+            "its pyproject.toml cannot be read, because this Python has no TOML "
+            "reader: install tomli"
+        )
+    except OSError as exc:
+        reason = f"its pyproject.toml cannot be read: {exc}"
+    except ValueError as exc:
+        reason = f"its pyproject.toml does not name {PANTHER_PACKAGE}: {exc}"
+    error_message(
+        f"Stopped, and nothing was changed: {root} cannot be taken for PANTHER's "
+        f"source folder ({reason}). Start this command in a checkout of PANTHER's "
+        f"source, where pyproject.toml names the project {PANTHER_PACKAGE}, or in a "
+        "folder below it that belongs to no other project. An installed PANTHER "
+        "alone does not have that folder."
+    )
+    sys.exit(1)
+
+
+def rmtree_onerror(func, path, _exc_info):
     """Handle permission errors during shutil.rmtree."""
     try:
         os.chmod(path, stat.S_IRWXU)

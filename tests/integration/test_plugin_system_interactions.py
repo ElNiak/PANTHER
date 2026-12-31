@@ -1,5 +1,4 @@
-"""
-Integration tests for PANTHER plugin system interactions.
+"""Integration tests for PANTHER plugin system interactions.
 
 These tests verify that the plugin system components work together correctly:
 - PluginManager + PluginDiscovery + ServiceFactory + EnvironmentFactory
@@ -195,7 +194,7 @@ except ImportError:
                 setattr(self, key, value)
 
 
-pytestmark = [pytest.mark.integration, pytest.mark.plugin_test]
+pytestmark = [pytest.mark.plugin_test]
 
 
 class TestPluginSystemBasicIntegration:
@@ -587,7 +586,6 @@ class TestPluginConfigurationIntegration:
             generate_new_certificates=True,
         )
 
-        # Create service manager
         service_manager = manager.create_service_manager(
             protocol=protocol,
             implementation=implementation,
@@ -638,7 +636,6 @@ class TestPluginSystemPerformance:
         # Create plugin manager (loads plugins)
         manager = PluginManager()
 
-        # List available plugins
         plugins = manager.list_available_plugins()
 
         end_time = time.time()
@@ -738,7 +735,6 @@ class TestPluginSystemErrorHandling:
 
         # Test with invalid configuration
         try:
-            # Invalid protocol
             invalid_protocol = ProtocolConfig(
                 name="invalid_protocol", version="invalid", role="invalid"
             )
@@ -768,23 +764,20 @@ class TestPluginSystemErrorHandling:
         )
 
         # Attempt operations that might fail
-        try:
-            for i in range(3):
-                protocol = ProtocolConfig(name="quic", version="rfc9000", role="server")
-                implementation = ImplementationConfig(name=f"test_impl_{i}", type="iut")
-                service_config = ServiceConfig(name="test_service", timeout=60)
+        for i in range(3):
+            protocol = ProtocolConfig(name="quic", version="rfc9000", role="server")
+            implementation = ImplementationConfig(name=f"test_impl_{i}", type="iut")
+            service_config = ServiceConfig(name="test_service", timeout=60)
 
-                service = manager.create_service_manager(
-                    protocol=protocol,
-                    implementation=implementation,
-                    implementation_dir=Path(f"/mock/impl_{i}"),
-                    service_config_to_test=service_config,
-                )
+            service = manager.create_service_manager(
+                protocol=protocol,
+                implementation=implementation,
+                implementation_dir=Path(f"/mock/impl_{i}"),
+                service_config_to_test=service_config,
+            )
 
-                # Simulate cleanup
-                del service
-        except Exception:
-            pass
+            # Simulate cleanup
+            del service
 
         # System should remain stable regardless of failures
         assert manager is not None

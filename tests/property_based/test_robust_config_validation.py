@@ -2,13 +2,21 @@
 
 import json
 import string
-from pathlib import Path
 
 import pytest
-from hypothesis import HealthCheck, assume, example, given, settings
+from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
+from pydantic import ValidationError
 
-pytestmark = [pytest.mark.property_based, pytest.mark.config_validation]
+from panther.config.core.models.environment import NetworkEnvironmentConfig
+from panther.config.core.models.experiment import ExperimentConfig, TestConfig
+from panther.config.core.models.service import (
+    ImplementationConfig,
+    ProtocolConfig,
+    ServiceConfig,
+)
+
+pytestmark = [pytest.mark.config_validation]
 
 
 # Custom strategies for PANTHER-specific types
@@ -244,17 +252,18 @@ class TestCommandConfigurationValidation:
             st.text(min_size=0, max_size=100),
         )
     )
-    @settings(suppress_health_check=[HealthCheck.function_scoped_fixture])
+    @settings(
+        suppress_health_check=[HealthCheck.function_scoped_fixture], deadline=None
+    )
     def test_environment_variable_validation(self, env_vars):
-        """Test environment variable validation with various inputs."""
-        for var_name, var_value in env_vars.items():
-            # Environment variable names should be valid
-            assert isinstance(var_name, str)
-            assert len(var_name) > 0
-            assert var_name.replace("_", "").isalnum() or var_name.isupper()
+        """A service's configuration keeps each variable as it is written."""
+        service = ServiceConfig(
+            implementation=ImplementationConfig(name="picoquic", type="iut"),
+            protocol=ProtocolConfig(name="quic", role="server"),
+            environment=env_vars,
+        )
 
-            # Environment variable values should be strings
-            assert isinstance(var_value, str)
+        assert service.environment == env_vars
 
     @given(st.lists(st.text(min_size=1, max_size=200), min_size=0, max_size=10))
     @settings(suppress_health_check=[HealthCheck.function_scoped_fixture])
@@ -378,32 +387,54 @@ class TestExperimentConfigurationValidation:
 
     @given(
         st.lists(
-            st.dictionaries(st.just("name"), experiment_names()).flatmap(
-                lambda d: st.fixed_dictionaries(d).flatmap(
-                    lambda base: st.fixed_dictionaries(
-                        {
-                            **base,
-                            "services": st.dictionaries(
-                                panther_service_names(),
-                                panther_service_configs(),
-                                min_size=1,
-                                max_size=3,
-                            ),
-                            "network_environment": network_environments(),
-                        }
-                    )
-                )
+            st.fixed_dictionaries(
+                {
+                    "name": experiment_names(),
+                    "services": st.dictionaries(
+                        panther_service_names(),
+                        panther_service_configs(),
+                        min_size=1,
+                        max_size=3,
+                    ),
+                    "network_environment": network_environments(),
+                }
             ),
             min_size=1,
             max_size=5,
         )
     )
-    @settings(suppress_health_check=[HealthCheck.function_scoped_fixture])
+    @settings(
+        suppress_health_check=[
+            HealthCheck.function_scoped_fixture,
+            HealthCheck.too_slow,
+        ],
+        deadline=None,
+    )
     def test_multiple_experiment_validation(self, experiments):
         """Test validation of multiple experiments in a single configuration."""
-        # All experiments should have unique names
-        experiment_names = [exp["name"] for exp in experiments]
-        assert len(experiment_names) == len(set(experiment_names))
+        # The tests of one configuration need names of their own
+        names = [exp["name"] for exp in experiments]
+        tests = [
+            TestConfig(
+                name=name,
+                network_environment=NetworkEnvironmentConfig(type="docker_compose"),
+                services={
+                    "server": ServiceConfig(
+                        implementation=ImplementationConfig(
+                            name="picoquic", type="iut"
+                        ),
+                        protocol=ProtocolConfig(name="quic", role="server"),
+                    )
+                },
+            )
+            for name in names
+        ]
+        if len(names) == len(set(names)):
+            loaded = ExperimentConfig(tests=tests)
+            assert [test.name for test in loaded.tests] == names
+        else:
+            with pytest.raises(ValidationError, match="Test names must be unique"):
+                ExperimentConfig(tests=tests)
 
         # Each experiment should be valid
         for experiment in experiments:

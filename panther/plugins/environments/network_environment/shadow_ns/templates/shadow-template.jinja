@@ -1,10 +1,29 @@
+{# Text of one service, with its paths where the test's image holds them, as
+   Localhost's run.sh places them. The image's Dockerfile copies a formal
+   tester's /opt to /opt and every other service's to /opt/<service>, by the same
+   check as here, and every service writes its logs under /app/logs/<service>.
+   Each /opt/ and /app/logs/ in the text is moved, and so is a text that is /opt
+   and nothing else. A /opt with no slash after it inside a longer text, as in
+   the list /opt:/usr, is not. A variable's value is moved as it is written,
+   before the variables in it are expanded, as run.sh does: with BASE=/opt, the
+   list $BASE:/usr starts with the moved folder. #}
+{% macro in_place(service, text) -%}
+{% set logs = "/app/logs/" ~ service.service_name ~ "/" %}
+{% if service.is_formal_verification_tester is defined and service.is_formal_verification_tester() %}
+{{ text | replace("/app/logs/", logs) }}
+{%- elif text == "/opt" %}
+/opt/{{ service.service_name }}
+{%- else %}
+{{ text | replace("/opt/", "/opt/" ~ service.service_name ~ "/") | replace("/app/logs/", logs) }}
+{%- endif %}
+{%- endmacro %}
 general:
-  # stop after  {{ test_config.network_environment["general"]["stop_type"] | default(60) }} simulated seconds
-  stop_time: {{ test_config.network_environment["general"]["stop_type"] | default(60) }}s
+  # stop after  {{ additional_param.stop_time }} of simulated time
+  stop_time: {{ additional_param.stop_time }}
   # old versions of cURL use a busy loop, so to avoid spinning in this busy
   # loop indefinitely, we add a system call latency to advance the simulated
   # time when running non-blocking system calls
-  model_unblocked_syscall_latency: {{test_config.network_environment["general"]["model_unblocked_syscall_latency"]}}
+  model_unblocked_syscall_latency: {{ additional_param.model_unblocked_syscall_latency | tojson }}
 
 
 experimental:
@@ -16,25 +35,13 @@ network:
     # use a built-in network graph containing
     # a single vertex with a bandwidth of 1 Gbit
     # type: 1_gbit_switch
-    type: gml
+    type: {{ additional_param.network_graph_type }}
+    {% if additional_param.network_graph_gml is not none %}
     # file:
     # path: /app/topo.gml
     inline: |
-      graph [
-        directed 0
-        node [
-          id 0
-          host_bandwidth_down "100 Gbit"
-          host_bandwidth_up "100 Gbit"
-        ]
-        edge [
-          source 0
-          target 0
-          latency "{{ test_config.network_environment["network"]["latency"] }} ms"
-          jitter "{{ test_config.network_environment["network"]["jitter"] }} ms"
-          packet_loss {{ test_config.network_environment["network"]["packet_loss"] }}
-        ]
-      ]
+{{ additional_param.network_graph_gml | indent(6, true) }}
+    {% endif %}
 
 host_option_defaults:
   pcap_enabled: {{test_config.network_environment["host_option_defaults"]["pcap_enabled"]}}
@@ -43,13 +50,30 @@ host_option_defaults:
 # TODO improve process configuration -> make more modular (need better config format for experiment paramters and allowed values)
 hosts:
   {% for service in services %}
+  {# A role is an enum (read by its name) or a str (read as itself), lowercased; a None role reads client, as the role property does; any other value reads empty, so a server, as the network resolver reads it. #}
+  {% set role_name = service.role.name | default(service.role if service.role is string else ("client" if service.role is none else "")) | lower %}
   {{ service.service_name | replace('-', '.') | replace('_', '.') }}:
-    {% if not test_config.services[service.service_name].implementation.type.name == "testers" %}
-    {% set replacement_path = '/opt/' ~ service.service_name ~ '/' %}
-    {% else %}
-    {% set replacement_path = '/opt/'%}
-    {% endif %}
-    {% if service.role.name == "client" %}
+    {% set run = service.run_cmd["run_cmd"] %}
+    {# An absolute binary is itself, a relative one is in the working folder. #}
+    {% set binary = run["command_binary"] | default("", true) %}
+    {% set folder = run["working_dir"] | default("", true) %}
+    {% set program = binary if binary.startswith("/") or not folder else folder.rstrip("/") ~ "/" ~ binary %}
+    {# The simulator reads no redirection: it keeps each program's output itself. #}
+    {% set arguments = run["command_args"] | default("", true) %}
+    {% set arguments = (arguments if arguments is string else arguments | join(" ")).split(">")[0] | trim %}
+    {# Set as a shell sets them: the service's own variables, then the run
+       command's, which win and see the value a variable had before. #}
+    {% set environment = {"ROLE": role_name} %}
+    {% for key, value in (service.environments or {}).items() %}
+    {% set _ = environment.update({key: in_place(service, value)}) %}
+    {% endfor %}
+    {% set of_the_run = {} %}
+    {% for key, value in (run["environment"] or {}).items() %}
+    {% set _ = of_the_run.update({key: in_place(service, value)}) %}
+    {% endfor %}
+    {% set environment = resolve_environment(environment) %}
+    {% set _ = environment.update(resolve_environment(of_the_run, environment)) %}
+    {% if role_name == "client" %}
     network_node_id: 0
     ip_addr: "11.0.0.2"
     {% else %}
@@ -57,18 +81,16 @@ hosts:
     ip_addr: "11.0.0.1"
     {% endif %}
     processes:
-    - path: {{ service.run_cmd["run_cmd"]["working_dir"] | replace('/opt/', replacement_path) }}/{{ service.run_cmd["run_cmd"]["command_binary"] }}
-      args: {{ service.run_cmd["run_cmd"]["command_args"].split('>')[0] }}
-      {% if service.role.name == 'client' %}
+    - path: {{ in_place(service, program) | yaml_text }}
+      args: {{ in_place(service, arguments) | yaml_text }}
+      {% if role_name == 'client' %}
       start_time: 10s
       {% else %}
       start_time: 1s
       {% endif %}
-      {% if service.environments.items() |length  > 0 %}
       environment:
-        {% for key, value in service.environments.items() %}
-        {{ key }}: "{{ value }}"
+        {% for key, value in environment.items() %}
+        {{ key | yaml_text }}: {{ value | yaml_text }}
         {% endfor %}
-      {% endif %}
 
   {% endfor %}

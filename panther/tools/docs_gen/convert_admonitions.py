@@ -203,6 +203,7 @@ github_to_mkdocs = _github_to_mkdocs
 
 
 def main() -> None:
+    """Parse the command-line arguments and run the conversion."""
     parser = argparse.ArgumentParser(
         description="Convert between MkDocs admonitions and GitHub callouts.",
     )

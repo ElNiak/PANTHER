@@ -3,15 +3,26 @@
 Tests system call tracing functionality, configuration handling, and command generation.
 """
 
+import inspect
+import re
+import shlex
+import subprocess
 from pathlib import Path
-from typing import List
-from unittest.mock import MagicMock, Mock, call, patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
+import yaml
+from pydantic import ValidationError
 
+from panther.config import ConfigurationManager
+from panther.config.core.models import ProtocolRole
+from panther.config.core.models.experiment import TestConfig
 from panther.config.core.models.global_config import GlobalConfig
 from panther.core.observer.management.event_manager import EventManager
-from panther.plugins.environments.config_schema import EnvironmentConfig
+from panther.plugins.environments.execution_environment.command_generation_utils import (  # noqa: E501
+    ExecutionEnvironmentCommandBuilder,
+)
 from panther.plugins.environments.execution_environment.strace.config_schema import (
     StraceConfig,
 )
@@ -19,6 +30,45 @@ from panther.plugins.environments.execution_environment.strace.strace import (
     StraceEnvironment,
 )
 from panther.plugins.services.services_interface import IServiceManager
+
+
+def _post_processing_calls(command_builder):
+    """Return each add_post_processing call's arguments, by parameter name.
+
+    Each call is bound to the method's signature, so a call passing its
+    arguments by position reads the same as one passing them by keyword.
+
+    Args:
+        command_builder: The mock command builder the plugin was given.
+
+    Returns:
+        A list of dicts from parameter name to value, defaults included, in
+        call order.
+    """
+    signature = inspect.signature(
+        ExecutionEnvironmentCommandBuilder.add_post_processing
+    )
+    calls = []
+    for call in command_builder.add_post_processing.call_args_list:
+        bound = signature.bind(command_builder, *call.args, **call.kwargs)
+        bound.apply_defaults()
+        calls.append(dict(bound.arguments))
+    return calls
+
+
+def _post_processing_steps(command_builder):
+    """Return each add_post_processing call's file type, input file and output file.
+
+    Args:
+        command_builder: The mock command builder the plugin was given.
+
+    Returns:
+        A list of (file_type, input_file, output_file) tuples, in call order.
+    """
+    return [
+        (arguments["file_type"], arguments["input_file"], arguments["output_file"])
+        for arguments in _post_processing_calls(command_builder)
+    ]
 
 
 class TestStraceEnvironmentInitialization:
@@ -187,9 +237,11 @@ class TestStraceCommandGeneration:
         )
 
         command = env._build_strace_command("/tmp/strace.log")
+        setup_commands = env._strace_setup_commands("/tmp/strace.log", "svc")
 
         # Check basic command structure
-        assert "mkdir -p /tmp" in command
+        assert "mkdir -p /tmp" in setup_commands[0]
+        assert "mkdir" not in command
         assert "/usr/bin/strace" in command
         assert "-o /tmp/strace.log" in command
         assert "-tt" in command  # Timestamps
@@ -197,12 +249,10 @@ class TestStraceCommandGeneration:
     @patch(
         "panther.plugins.environments.execution_environment.base_execution_environment.BaseExecutionEnvironment.standardized_environment_initialization"
     )
-    @patch("panther.plugins.environments.execution_environment.strace.strace.platform")
     def test_build_strace_command_with_kernel_stack(
-        self, mock_platform, mock_std_init, temp_output_dir, event_manager
+        self, mock_std_init, temp_output_dir, event_manager
     ):
         """Test strace command generation with kernel stack enabled on x86_64."""
-        mock_platform.machine.return_value = "x86_64"
         config = StraceConfig(include_kernel_stack=True)
 
         env = StraceEnvironment(
@@ -211,11 +261,12 @@ class TestStraceCommandGeneration:
             env_type="execution",
             env_sub_type="strace",
             event_manager=event_manager,
+            target_platform="linux/amd64",
         )
 
         command = env._build_strace_command("/tmp/strace.log")
 
-        assert "-k" in command  # Kernel stack option only on x86_64
+        assert "-k" in command  # Kernel stack option only for an x86 image
 
     @patch(
         "panther.plugins.environments.execution_environment.base_execution_environment.BaseExecutionEnvironment.standardized_environment_initialization"
@@ -272,7 +323,7 @@ class TestStraceCommandGeneration:
     def test_build_strace_command_with_timeout(
         self, mock_std_init, temp_output_dir, event_manager
     ):
-        """Test strace command generation with timeout (timeout wrapper disabled)."""
+        """Test strace command generation with timeout: strace runs under it."""
         config = StraceConfig(timeout=30)
 
         env = StraceEnvironment(
@@ -285,9 +336,8 @@ class TestStraceCommandGeneration:
 
         command = env._build_strace_command("/tmp/strace.log")
 
-        # Timeout wrapper is now disabled - service-level timeout handles process lifecycle
-        assert "timeout 30" not in command
-        assert "/usr/bin/strace" in command
+        assert command.startswith("timeout 30 /usr/bin/strace -o /tmp/strace.log ")
+        assert command.count("timeout") == 1
 
     @patch(
         "panther.plugins.environments.execution_environment.base_execution_environment.BaseExecutionEnvironment.standardized_environment_initialization"
@@ -313,12 +363,10 @@ class TestStraceCommandGeneration:
     @patch(
         "panther.plugins.environments.execution_environment.base_execution_environment.BaseExecutionEnvironment.standardized_environment_initialization"
     )
-    @patch("panther.plugins.environments.execution_environment.strace.strace.platform")
     def test_build_strace_command_typed_config(
-        self, mock_platform, mock_std_init, temp_output_dir, event_manager
+        self, mock_std_init, temp_output_dir, event_manager
     ):
         """Test strace command generation reads config fields directly."""
-        mock_platform.machine.return_value = "x86_64"
         config = StraceConfig(
             include_kernel_stack=True, timeout=45, additional_parameters=["-c"]
         )
@@ -329,12 +377,13 @@ class TestStraceCommandGeneration:
             env_type="execution",
             env_sub_type="strace",
             event_manager=event_manager,
+            target_platform="linux/amd64",
         )
 
         command = env._build_strace_command("/tmp/strace.log")
 
         assert "-k" in command
-        # Timeout wrapper is disabled in source - service-level timeout handles this
+        assert command.startswith("timeout 45 /usr/bin/strace ")
         assert "-c" in command
 
 
@@ -356,51 +405,13 @@ class TestStraceCommandInterface:
         )
 
         command = env.to_command(output_file="/tmp/test.log")
+        setup_commands = env._strace_setup_commands("/tmp/test.log", "svc")
 
-        assert "mkdir -p /tmp" in command
+        assert "mkdir -p /tmp" in setup_commands[0]
+        assert "mkdir" not in command
         assert "/usr/bin/strace" in command
         assert "-o /tmp/test.log" in command
-
-    @patch(
-        "panther.plugins.environments.execution_environment.base_execution_environment.BaseExecutionEnvironment.standardized_environment_initialization"
-    )
-    def test_to_command_default_output_file(
-        self, mock_std_init, temp_output_dir, event_manager
-    ):
-        """Test to_command with default output file."""
-        config = StraceConfig(output_file="/custom/strace.log")
-        env = StraceEnvironment(
-            env_config_to_test=config,
-            output_dir=temp_output_dir,
-            env_type="execution",
-            env_sub_type="strace",
-            event_manager=event_manager,
-        )
-
-        command = env.to_command()
-
-        assert "-o /custom/strace.log" in command
-
-    @patch(
-        "panther.plugins.environments.execution_environment.base_execution_environment.BaseExecutionEnvironment.standardized_environment_initialization"
-    )
-    def test_to_command_fallback_default(
-        self, mock_std_init, temp_output_dir, event_manager
-    ):
-        """Test to_command fallback to absolute default."""
-        config = StraceConfig()
-        env = StraceEnvironment(
-            env_config_to_test=config,
-            output_dir=temp_output_dir,
-            env_type="execution",
-            env_sub_type="strace",
-            event_manager=event_manager,
-        )
-
-        command = env.to_command()
-
-        # Falls back to env_config_to_test.output_file default
-        assert "-o /app/logs/strace.log" in command
+        assert command.endswith(" --")
 
 
 class TestStraceAnalysisCommands:
@@ -434,8 +445,8 @@ class TestStraceAnalysisCommands:
         mock_builder.add_post_processing.assert_called_once()
 
         # Verify the post-processing command content
-        call_args = mock_builder.add_post_processing.call_args
-        processing_command = call_args[1]["processing_command"]
+        [arguments] = _post_processing_calls(mock_builder)
+        processing_command = arguments["processing_command"]
 
         assert "Strace Analysis for test_service" in processing_command
         assert "Top 20 System Calls" in processing_command
@@ -448,14 +459,15 @@ class TestStraceAnalysisCommands:
     @patch(
         "panther.plugins.environments.execution_environment.base_execution_environment.BaseExecutionEnvironment.standardized_environment_initialization"
     )
-    def test_add_strace_analysis_commands_with_detailed_analysis(
+    def test_add_strace_analysis_commands_with_generate_detailed(
         self, mock_std_init, temp_output_dir, event_manager
     ):
-        """Test strace analysis with detailed analysis enabled."""
-        config = StraceConfig()
-        # generate_detailed_analysis is not a declared field; set it as an
-        # extra attribute so _get_config_value (getattr) picks it up.
-        config.generate_detailed_analysis = True  # type: ignore[attr-defined]
+        """A config built with generate_detailed_analysis True adds the detailed step.
+
+        The summary step and the detailed step are both added, and the detailed
+        report's output file is registered as strace_detailed.
+        """
+        config = StraceConfig(generate_detailed_analysis=True)
 
         env = StraceEnvironment(
             env_config_to_test=config,
@@ -474,8 +486,12 @@ class TestStraceAnalysisCommands:
             mock_builder, "/tmp/strace.log", "/tmp/summary.txt"
         )
 
-        # Verify both basic and detailed post-processing were added
-        assert mock_builder.add_post_processing.call_count == 2
+        # The summary step, then the detailed step writing the registered file,
+        # each reading the strace log
+        assert _post_processing_steps(mock_builder) == [
+            ("strace_summary", "/tmp/strace.log", "/tmp/summary.txt"),
+            ("strace_detailed", "/tmp/strace.log", "/tmp/detailed.txt"),
+        ]
 
         # Verify detailed file was registered
         mock_builder.register_output_file.assert_called_once_with(
@@ -483,37 +499,6 @@ class TestStraceAnalysisCommands:
             extension="detailed.txt",
             description="Detailed strace analysis",
         )
-
-    @patch(
-        "panther.plugins.environments.execution_environment.base_execution_environment.BaseExecutionEnvironment.standardized_environment_initialization"
-    )
-    def test_add_strace_analysis_commands_with_generate_detailed(
-        self, mock_std_init, temp_output_dir, event_manager
-    ):
-        """Test strace analysis triggers detailed analysis via config attribute."""
-        config = StraceConfig()
-        # Set generate_detailed_analysis as extra attribute on the config
-        config.generate_detailed_analysis = True  # type: ignore[attr-defined]
-
-        env = StraceEnvironment(
-            env_config_to_test=config,
-            output_dir=temp_output_dir,
-            env_type="execution",
-            env_sub_type="strace",
-            event_manager=event_manager,
-        )
-
-        # Create mock command builder
-        mock_builder = Mock()
-        mock_builder.service_name = "test_service"
-        mock_builder.register_output_file.return_value = "/tmp/detailed.txt"
-
-        env._add_strace_analysis_commands(
-            mock_builder, "/tmp/strace.log", "/tmp/summary.txt"
-        )
-
-        # Should generate detailed analysis
-        assert mock_builder.add_post_processing.call_count == 2
 
 
 class TestStracePluginSpecificSetup:
@@ -556,7 +541,6 @@ class TestStracePluginSpecificSetup:
         mock_cmd_builder.build_and_apply.return_value = ["command1", "command2"]
         mock_builder.return_value = mock_cmd_builder
 
-        # Create mock service
         service = self.create_mock_service()
 
         with patch.object(env, "register_output_file") as mock_register:
@@ -758,7 +742,9 @@ class TestStraceErrorHandling:
         # Create service without service_name attribute
         service = Mock(spec=IServiceManager)
         del service.service_name  # Remove service_name attribute
-        service.__class__.__name__ = "TestStraceServiceManager"
+        # A class of its own: a mock with a spec reports the spec's class,
+        # and renaming that would rename IServiceManager itself.
+        service.__class__ = type("TestStraceServiceManager", (), {})
 
         with patch(
             "panther.plugins.environments.execution_environment.strace.strace.create_execution_environment_builder"
@@ -804,30 +790,27 @@ class TestStraceErrorHandling:
         # Should handle default values gracefully
         assert "/usr/bin/strace" in command
         assert "-o /tmp/strace.log" in command
-        # Should not include timeout wrapper (disabled in source)
-        assert "timeout None" not in command
+        # The default timeout (None) runs strace without a timeout wrapper
+        assert command.startswith("/usr/bin/strace ")
+        assert "timeout" not in command
 
 
-@pytest.mark.unit
 class TestStraceIntegration:
     """Integration-like tests within unit test scope."""
 
-    @patch("panther.plugins.environments.execution_environment.strace.strace.platform")
     @patch(
         "panther.plugins.environments.execution_environment.base_execution_environment.BaseExecutionEnvironment.standardized_environment_initialization"
     )
     def test_full_workflow_simulation(
-        self, mock_std_init, mock_platform, temp_output_dir, event_manager
+        self, mock_std_init, temp_output_dir, event_manager
     ):
         """Test a full workflow simulation."""
-        mock_platform.machine.return_value = "x86_64"
         config = StraceConfig(
             strace_binary="/usr/bin/strace",
             timeout=30,
             include_kernel_stack=True,
             trace_all_syscalls=False,
             trace_network_syscalls=True,
-            excluded_syscalls=["nanosleep", "gettimeofday"],
             additional_parameters=["-f"],
         )
 
@@ -837,23 +820,23 @@ class TestStraceIntegration:
             env_type="execution",
             env_sub_type="strace",
             event_manager=event_manager,
+            target_platform="linux/amd64",
         )
 
         # Test command generation
         command = env._build_strace_command("/tmp/test_strace.log")
+        setup_commands = env._strace_setup_commands("/tmp/test_strace.log", "svc")
 
-        assert "mkdir -p /tmp" in command
-        assert "/usr/bin/strace" in command
+        assert "mkdir -p /tmp" in setup_commands[0]
+        assert command.startswith("timeout 30 /usr/bin/strace ")
         assert "-o /tmp/test_strace.log" in command
-        assert "-k" in command  # Kernel stack (x86_64 mocked)
-        assert "-e trace=!nanosleep,gettimeofday" in command
+        assert "-k" in command  # Kernel stack (an x86 image)
         assert (
             "-e trace=network,read,write,send,recv,connect,bind,listen,accept"
             in command
         )
         assert "-f" in command  # Additional parameter
 
-        # Test to_command interface
         cmd_interface = env.to_command(output_file="/tmp/interface_test.log")
         assert "-o /tmp/interface_test.log" in cmd_interface
 
@@ -878,3 +861,806 @@ class TestStraceIntegration:
 
         # Should complete without errors
         assert True
+
+
+SERVICE = "server"
+TIMESTAMP = "ts1"
+LOG_FILE = f"/app/logs/{SERVICE}_strace_log_{TIMESTAMP}.log"
+WRAPPER_WRITE = re.compile(
+    r"cat > /app/logs/" + SERVICE + r"_exec_env_wrappers\.txt << 'EOF'\n(.*?)\nEOF",
+    re.S,
+)
+NETWORK_CLASSES = "network,read,write,send,recv,connect,bind,listen,accept"
+
+
+def _strace_options(config, tmp_path, monkeypatch):
+    """Set strace up for one service through setup_environment, with the real builder.
+
+    Returns the options between the output file and the "--" of the wrapper the
+    pre-run commands write to the service's wrapper file, split as a shell would.
+    """
+    # strace adds -k (kernel stacks, on by default) only for x86 images.
+    env = StraceEnvironment(
+        config,
+        str(tmp_path),
+        "execution_environment",
+        "strace",
+        EventManager(),
+        target_platform="linux/arm64",
+    )
+    service = SimpleNamespace(
+        service_name=SERVICE,
+        role=ProtocolRole.SERVER,
+        run_cmd={"pre_run_cmds": [], "post_run_cmds": []},
+        environments={},
+        service_config_to_test=SimpleNamespace(implementation=SimpleNamespace()),
+    )
+    env.setup_environment(
+        services_managers=[service],
+        test_config=MagicMock(spec=TestConfig),
+        global_config=GlobalConfig(),
+        timestamp=TIMESTAMP,
+        plugin_manager=MagicMock(),
+    )
+    [wrapper] = [
+        match.group(1)
+        for command in service.run_cmd["pre_run_cmds"]
+        for match in WRAPPER_WRITE.finditer(command)
+    ]
+    argv = shlex.split(wrapper)
+    assert argv[:3] == ["/usr/bin/strace", "-o", LOG_FILE]
+    assert argv[-2:] == ["--", "$@"]
+    return argv[3:-2]
+
+
+def test_the_default_wrapper_passes_each_flag_once(tmp_path, monkeypatch):
+    options = _strace_options(StraceConfig(), tmp_path, monkeypatch)
+
+    assert options == ["-tt", "-yy", "-f", "-e", "trace=all"]
+
+
+def test_decode_fds_false_drops_the_fd_decoding_flag(tmp_path, monkeypatch):
+    options = _strace_options(StraceConfig(decode_fds=False), tmp_path, monkeypatch)
+
+    assert options == ["-tt", "-f", "-e", "trace=all"]
+
+
+@pytest.mark.parametrize(
+    "timestamp_format, flags",
+    [("none", []), ("time", ["-t"]), ("relative", ["-r"]), ("unix", ["-ttt"])],
+)
+def test_timestamp_format_picks_the_timestamp_flag(
+    tmp_path, monkeypatch, timestamp_format, flags
+):
+    config = StraceConfig(timestamp_format=timestamp_format)
+
+    options = _strace_options(config, tmp_path, monkeypatch)
+
+    assert options == flags + ["-yy", "-f", "-e", "trace=all"]
+
+
+def test_the_default_timestamp_format_is_microseconds():
+    assert StraceConfig().timestamp_format == "us"
+
+
+def test_an_unknown_timestamp_format_is_refused():
+    with pytest.raises(ValidationError, match="Timestamp format must be one of"):
+        StraceConfig(timestamp_format="iso")
+
+
+def test_trace_children_false_drops_the_follow_forks_flag(tmp_path, monkeypatch):
+    config = StraceConfig(trace_children=False)
+
+    options = _strace_options(config, tmp_path, monkeypatch)
+
+    assert options == ["-tt", "-yy", "-e", "trace=all"]
+
+
+@pytest.mark.parametrize(
+    "trace_network_syscalls, trace_file_syscalls, trace",
+    [
+        (False, True, ["-e", "trace=file"]),
+        (True, True, ["-e", f"trace={NETWORK_CLASSES},file"]),
+        (True, False, ["-e", f"trace={NETWORK_CLASSES}"]),
+        (False, False, []),
+    ],
+)
+def test_trace_file_syscalls_adds_the_file_class_to_the_traced_set(
+    tmp_path, monkeypatch, trace_network_syscalls, trace_file_syscalls, trace
+):
+    config = StraceConfig(
+        trace_all_syscalls=False,
+        trace_network_syscalls=trace_network_syscalls,
+        trace_file_syscalls=trace_file_syscalls,
+    )
+
+    options = _strace_options(config, tmp_path, monkeypatch)
+
+    assert options == ["-tt", "-yy", "-f"] + trace
+
+
+def test_trace_file_syscalls_is_not_read_when_every_syscall_is_traced(
+    tmp_path, monkeypatch
+):
+    config = StraceConfig(trace_file_syscalls=True)
+
+    options = _strace_options(config, tmp_path, monkeypatch)
+
+    assert options == ["-tt", "-yy", "-f", "-e", "trace=all"]
+
+
+def test_a_string_limit_passes_the_string_size_flag(tmp_path, monkeypatch):
+    options = _strace_options(StraceConfig(string_limit=128), tmp_path, monkeypatch)
+
+    assert options == ["-tt", "-yy", "-f", "-s", "128", "-e", "trace=all"]
+
+
+def test_no_string_limit_leaves_strace_its_own_default(tmp_path, monkeypatch):
+    config = StraceConfig()
+
+    options = _strace_options(config, tmp_path, monkeypatch)
+
+    assert config.string_limit is None
+    assert "-s" not in options
+
+
+STRACE_EXAMPLE = (
+    Path(__file__).resolve().parents[6]
+    / "experiment-config"
+    / "examples"
+    / "execution_environment"
+    / "strace.yaml"
+)
+STRING_LIMIT_REFUSAL = "string_limit must be a non-negative integer or None"
+
+
+def _load_a_strace_entry(entry, tmp_path, monkeypatch):
+    """Load the strace example, its one entry replaced, as `panther run` loads it."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    data = yaml.safe_load(STRACE_EXAMPLE.read_text())
+    data["tests"][0]["execution_environment"] = [{"type": "strace", **entry}]
+    config_file = tmp_path / "strace.yaml"
+    config_file.write_text(yaml.safe_dump(data))
+    _, experiment = ConfigurationManager().load_full_config(str(config_file))
+    [test] = experiment.tests
+    [loaded] = test.execution_environment
+    return loaded
+
+
+@pytest.mark.parametrize(
+    "string_limit",
+    [-1, "-1", -1.0, "-0.5", "-0.9", True, False],
+    ids=["int", "str", "float", "str-half", "str-near-zero", "true", "false"],
+)
+def test_a_negative_or_boolean_string_limit_is_refused(string_limit):
+    with pytest.raises(ValidationError, match=STRING_LIMIT_REFUSAL):
+        StraceConfig(string_limit=string_limit)
+
+
+@pytest.mark.parametrize(
+    "string_limit", [-1, True, "-0.5"], ids=["int", "true", "str-half"]
+)
+def test_a_negative_or_boolean_string_limit_is_refused_at_load(
+    tmp_path, monkeypatch, string_limit
+):
+    with pytest.raises(ValidationError, match=STRING_LIMIT_REFUSAL):
+        _load_a_strace_entry({"string_limit": string_limit}, tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    "string_limit, loaded", [(0, 0), ("64", 64), (128, 128), (None, None)]
+)
+def test_a_string_limit_of_zero_or_more_or_none_loads(
+    tmp_path, monkeypatch, string_limit, loaded
+):
+    entry = _load_a_strace_entry({"string_limit": string_limit}, tmp_path, monkeypatch)
+
+    assert entry.string_limit == loaded
+
+
+@pytest.mark.parametrize(
+    ("string_limit", "refusal"),
+    [
+        ("64.7", "with fractional part"),
+        ("1.0e999", "is out of range"),
+    ],
+)
+def test_a_decimal_string_limit_that_is_not_a_whole_number_is_refused(
+    string_limit, refusal
+):
+    with pytest.raises(ValidationError, match=refusal):
+        StraceConfig(string_limit=string_limit)
+
+
+@pytest.mark.parametrize("field", ["timeout", "string_limit"])
+@pytest.mark.parametrize(
+    "value", ["-1_0", "-\u0661\u0660"], ids=["underscore", "arabic-indic-digits"]
+)
+def test_a_negative_spelling_the_conversion_refuses_gets_its_refusal(field, value):
+    # float() reads both as -10, but the integer conversion reads only ASCII
+    # digits without an underscore, so the refusal names the spelling, as it
+    # does for '1_0'.
+    with pytest.raises(
+        ValidationError,
+        match=re.escape(f"Invalid integer value '{value}' for field '{field}'"),
+    ):
+        StraceConfig(**{field: value})
+
+
+@pytest.mark.parametrize(
+    ("field", "refusal"),
+    [
+        ("timeout", "timeout must be 0 or more seconds or None"),
+        ("string_limit", STRING_LIMIT_REFUSAL),
+    ],
+)
+def test_a_negative_number_between_no_break_spaces_gets_the_sign_message(
+    field, refusal
+):
+    # The surrounding whitespace, of any script, is dropped before the
+    # spelling is read, as the integer conversion drops it. Read as a
+    # spelling, '-0.5' would get the conversion's fractional-part refusal.
+    with pytest.raises(ValidationError, match=refusal):
+        StraceConfig(**{field: "\u00a0-0.5\u00a0"})
+
+
+def test_the_file_class_description_names_only_syscalls_that_take_a_file_name():
+    description = StraceConfig.model_fields["trace_file_syscalls"].description
+    named = {
+        name.strip()
+        for examples in re.findall(r"\(([^)]*)\)", description)
+        for name in examples.split(",")
+    }
+    # The text about the syscalls, before the sentence on when the field is read.
+    syscall_text = description.split("Only read when")[0]
+
+    assert {"open", "openat", "unlink"} <= named
+    assert not named & {"read", "write"}
+    assert not re.search(r"\b(read|write)\b", syscall_text)
+
+
+def test_the_network_class_description_says_when_the_field_is_read():
+    # Alone, trace_network_syscalls renders '-e trace=all': trace_all_syscalls
+    # defaults to True, and the selected classes are read only without it.
+    description = StraceConfig.model_fields["trace_network_syscalls"].description
+
+    assert "Only read when trace_all_syscalls is False" in description
+
+
+def test_the_network_class_description_names_the_syscalls_strace_traces(
+    tmp_path, monkeypatch
+):
+    description = StraceConfig.model_fields["trace_network_syscalls"].description
+    named = re.search(r"\(strace's (\w+) class plus ([^)]*)\)", description)
+    config = StraceConfig(trace_all_syscalls=False, trace_network_syscalls=True)
+    [traced] = [
+        option
+        for option in _strace_options(config, tmp_path, monkeypatch)
+        if option.startswith("trace=")
+    ]
+
+    assert named is not None, description
+    assert [named[1], *named[2].split(", ")] == traced.removeprefix("trace=").split(",")
+
+
+def test_inject_errors_passes_the_injection_spec(tmp_path, monkeypatch):
+    config = StraceConfig(inject_errors="connect:error=ECONNREFUSED:when=1")
+
+    options = _strace_options(config, tmp_path, monkeypatch)
+
+    assert options == [
+        "-tt",
+        "-yy",
+        "-f",
+        "-e",
+        "trace=all",
+        "-e",
+        "inject=connect:error=ECONNREFUSED:when=1",
+    ]
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        pytest.param({"excluded_syscalls": ["read'"]}, id="excluded_syscalls"),
+        pytest.param(
+            {"additional_parameters": ["-e", "trace=read'"]},
+            id="additional_parameters",
+        ),
+        pytest.param({"inject_errors": "connect:error='EIO"}, id="inject_errors"),
+    ],
+)
+def test_a_wrapper_value_that_leaves_a_quote_open_fails_setup(
+    tmp_path, monkeypatch, fields
+):
+    """The wrapper is checked on its own, outside the here-document that writes it."""
+    with pytest.raises(ValueError, match="Command validation failed") as refusal:
+        _strace_options(StraceConfig(**fields), tmp_path, monkeypatch)
+
+    assert "Unbalanced single quotes" in str(refusal.value)
+
+
+def test_every_flag_field_together(tmp_path, monkeypatch):
+    config = StraceConfig(
+        decode_fds=False,
+        timestamp_format="unix",
+        trace_children=False,
+        trace_all_syscalls=False,
+        trace_file_syscalls=True,
+        string_limit=128,
+        inject_errors="open:error=ENOENT",
+    )
+
+    options = _strace_options(config, tmp_path, monkeypatch)
+
+    assert options == [
+        "-ttt",
+        "-s",
+        "128",
+        "-e",
+        "trace=file,open",
+        "-e",
+        "inject=open:error=ENOENT",
+    ]
+
+
+@pytest.mark.parametrize(
+    "class_field, inject_errors, trace",
+    [
+        ("trace_file_syscalls", "connect:error=EACCES", "trace=file,connect"),
+        (
+            "trace_file_syscalls",
+            "connect,accept:error=EACCES:when=1",
+            "trace=file,connect,accept",
+        ),
+        ("trace_file_syscalls", "connect,connect:error=EIO", "trace=file,connect"),
+        ("trace_file_syscalls", "?connect:error=EACCES", "trace=file,?connect"),
+        ("trace_network_syscalls", "connect:error=EACCES", f"trace={NETWORK_CLASSES}"),
+        (
+            "trace_network_syscalls",
+            "connect,openat:error=EACCES",
+            f"trace={NETWORK_CLASSES},openat",
+        ),
+        (
+            "trace_file_syscalls",
+            "accept4,epoll_wait:error=EIO",
+            "trace=file,accept4,epoll_wait",
+        ),
+    ],
+    ids=[
+        "one-name",
+        "two-names",
+        "a-name-twice",
+        "a-question-mark-name",
+        "a-name-the-class-list-holds",
+        "a-held-name-and-a-new-one",
+        "names-with-a-digit-and-an-underscore",
+    ],
+)
+def test_an_injected_syscall_joins_the_traced_classes(
+    tmp_path, monkeypatch, class_field, inject_errors, trace
+):
+    config = StraceConfig(
+        trace_all_syscalls=False, inject_errors=inject_errors, **{class_field: True}
+    )
+
+    options = _strace_options(config, tmp_path, monkeypatch)
+
+    assert options == ["-tt", "-yy", "-f", "-e", trace, "-e", f"inject={inject_errors}"]
+
+
+@pytest.mark.parametrize(
+    "injected_set",
+    ["%network", "/^send", "all", "none", "42", "connect@64", "_newselect"],
+)
+def test_an_injected_set_without_a_plain_name_leaves_the_trace_list_alone(
+    tmp_path, monkeypatch, injected_set
+):
+    config = StraceConfig(
+        trace_all_syscalls=False,
+        trace_file_syscalls=True,
+        inject_errors=f"{injected_set}:error=EIO",
+    )
+
+    options = _strace_options(config, tmp_path, monkeypatch)
+
+    assert options == [
+        "-tt",
+        "-yy",
+        "-f",
+        "-e",
+        "trace=file",
+        "-e",
+        f"inject={injected_set}:error=EIO",
+    ]
+
+
+@pytest.mark.parametrize(
+    "fields, trace",
+    [
+        ({"trace_all_syscalls": False}, []),
+        (
+            {"trace_all_syscalls": False, "excluded_syscalls": ["read"]},
+            ["-e", "trace=!read"],
+        ),
+        ({"excluded_syscalls": ["read"]}, ["-e", "trace=!read"]),
+    ],
+    ids=["no-class", "no-class-and-an-exclusion", "all-but-an-exclusion"],
+)
+def test_an_injected_syscall_does_not_narrow_a_trace_without_classes(
+    tmp_path, monkeypatch, fields, trace
+):
+    config = StraceConfig(inject_errors="connect:error=EIO", **fields)
+
+    options = _strace_options(config, tmp_path, monkeypatch)
+
+    assert options == ["-tt", "-yy", "-f", *trace, "-e", "inject=connect:error=EIO"]
+
+
+@pytest.mark.parametrize("inject_errors", [None, ""], ids=["none", "empty"])
+def test_an_unset_injection_adds_no_option(tmp_path, monkeypatch, inject_errors):
+    entry = _load_a_strace_entry(
+        {
+            "trace_all_syscalls": False,
+            "trace_file_syscalls": True,
+            "inject_errors": inject_errors,
+        },
+        tmp_path,
+        monkeypatch,
+    )
+
+    options = _strace_options(entry, tmp_path, monkeypatch)
+
+    assert options == ["-tt", "-yy", "-f", "-e", "trace=file"]
+
+
+@pytest.mark.parametrize(
+    "inject_errors",
+    [
+        "!connect:error=EIO",
+        "!connect,accept:error=EIO",
+    ],
+    ids=["one-name", "two-names"],
+)
+@pytest.mark.parametrize("trace_all_syscalls", [True, False])
+def test_an_injection_into_a_negated_set_is_refused_at_load(
+    tmp_path, monkeypatch, trace_all_syscalls, inject_errors
+):
+    entry = {"trace_all_syscalls": trace_all_syscalls, "inject_errors": inject_errors}
+
+    with pytest.raises(ValidationError, match="inject_errors must not start with '!'"):
+        _load_a_strace_entry(entry, tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    "excluded_syscalls, inject_errors, named",
+    [
+        (["connect"], "connect:error=EIO", "connect"),
+        (["read", "connect"], "accept,connect:error=EIO", "connect"),
+        (["connect"], "?connect:error=EIO", r"\?connect"),
+        (["?connect"], "connect:error=EIO", "connect"),
+        (["connect"], "accept, connect:error=EIO", "connect"),
+        (["pread64"], "pread64:error=EIO", "pread64"),
+    ],
+    ids=[
+        "one-name",
+        "the-second-of-two-names",
+        "a-question-mark-injected",
+        "a-question-mark-excluded",
+        "a-space-after-the-comma",
+        "a-name-with-a-digit",
+    ],
+)
+@pytest.mark.parametrize("trace_all_syscalls", [True, False])
+def test_an_injection_into_an_excluded_syscall_is_refused_at_load(
+    tmp_path, monkeypatch, trace_all_syscalls, excluded_syscalls, inject_errors, named
+):
+    entry = {
+        "trace_all_syscalls": trace_all_syscalls,
+        "excluded_syscalls": excluded_syscalls,
+        "inject_errors": inject_errors,
+    }
+
+    with pytest.raises(
+        ValidationError, match=f"inject_errors names {named}, which excluded_syscalls"
+    ):
+        _load_a_strace_entry(entry, tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("injected_set", ["accept", "%network", "/^conn", "all"])
+def test_an_injection_is_checked_against_the_exclusion_by_plain_name(injected_set):
+    config = StraceConfig(
+        excluded_syscalls=["connect"], inject_errors=f"{injected_set}:error=EIO"
+    )
+
+    assert config.inject_errors == f"{injected_set}:error=EIO"
+
+
+def test_excluded_syscalls_render_one_trace_qualifier(tmp_path, monkeypatch):
+    config = StraceConfig(excluded_syscalls=["nanosleep", "gettimeofday"])
+
+    options = _strace_options(config, tmp_path, monkeypatch)
+
+    assert options == ["-tt", "-yy", "-f", "-e", "trace=!nanosleep,gettimeofday"]
+
+
+@pytest.mark.parametrize(
+    "excluded_syscalls, trace",
+    [
+        ([""], ["-e", "trace=all"]),
+        (["", ""], ["-e", "trace=all"]),
+        (["", "read", ""], ["-e", "trace=!read"]),
+    ],
+    ids=["one-empty-name", "two-empty-names", "a-name-between-empty-names"],
+)
+def test_an_empty_excluded_name_is_left_out_when_every_syscall_is_traced(
+    tmp_path, monkeypatch, excluded_syscalls, trace
+):
+    config = StraceConfig(excluded_syscalls=excluded_syscalls)
+
+    options = _strace_options(config, tmp_path, monkeypatch)
+
+    assert options == ["-tt", "-yy", "-f"] + trace
+
+
+@pytest.mark.parametrize(
+    "excluded_syscalls, trace",
+    [
+        (["read"], ["-e", "trace=!read"]),
+        ([""], ["-e", "trace=!"]),
+        (["", ""], ["-e", "trace=!,"]),
+    ],
+    ids=["one-name", "one-empty-name", "two-empty-names"],
+)
+def test_the_exclusion_list_renders_as_given_when_not_every_syscall_is_traced(
+    tmp_path, monkeypatch, excluded_syscalls, trace
+):
+    config = StraceConfig(trace_all_syscalls=False, excluded_syscalls=excluded_syscalls)
+
+    options = _strace_options(config, tmp_path, monkeypatch)
+
+    assert options == ["-tt", "-yy", "-f"] + trace
+
+
+@pytest.mark.parametrize(
+    "excluded_syscalls, class_fields",
+    [
+        (["openat"], ["trace_file_syscalls"]),
+        (["connect"], ["trace_network_syscalls"]),
+        (["openat"], ["trace_network_syscalls", "trace_file_syscalls"]),
+        ([""], ["trace_file_syscalls"]),
+    ],
+    ids=["file", "network", "both-classes", "an-empty-name-and-file"],
+)
+def test_an_exclusion_beside_a_syscall_class_is_refused_at_load(
+    tmp_path, monkeypatch, excluded_syscalls, class_fields
+):
+    entry = {
+        "trace_all_syscalls": False,
+        "excluded_syscalls": excluded_syscalls,
+        **dict.fromkeys(class_fields, True),
+    }
+    refusal = f"excluded_syscalls cannot be combined with {' and '.join(class_fields)}"
+
+    with pytest.raises(ValidationError, match=refusal) as error:
+        _load_a_strace_entry(entry, tmp_path, monkeypatch)
+
+    assert "strace cannot subtract syscalls from a class" in str(error.value)
+
+
+def test_an_exclusion_beside_an_unread_syscall_class_loads():
+    # The class fields are read only when trace_all_syscalls is False.
+    config = StraceConfig(excluded_syscalls=["openat"], trace_file_syscalls=True)
+
+    assert config.excluded_syscalls == ["openat"]
+
+
+# One line per syscall the analyses look for, each after the prefix strace writes.
+SYSCALL_LINES = [
+    'execve("/usr/bin/server", ["server"], 0x7ffd0000 /* 3 vars */) = 0',
+    'openat(AT_FDCWD, "/etc/missing", O_RDONLY) = -1 ENOENT (No such file or'
+    " directory)",
+    'read(3</etc/hosts>, "x", 1) = 1',
+    'pread64(3</etc/hosts>, "x", 1, 0) = 1',
+    'write(1</dev/null>, "x", 1) = 1',
+    'sendto(4<UDP:[127.0.0.1:4443]>, "x", 1, 0, NULL, 0) = 1',
+    "kill(4243, SIGTERM) = 0",
+]
+TRACED_SYSCALLS = ["execve", "openat", "read", "pread64", "write", "sendto", "kill"]
+# One line for each name the summary's counts and the detailed file and network
+# lists look for. No line's arguments hold another name followed by '(', so
+# each line is counted or listed through its own name only.
+NAMED_SYSCALL_LINES = [
+    ("socket", "socket(AF_INET, SOCK_DGRAM, IPPROTO_IP) = 4"),
+    ("connect", "connect(4, {sa_family=AF_INET, sin_port=4443}, 16) = 0"),
+    ("bind", "bind(5, {sa_family=AF_INET, sin_port=4443}, 16) = 0"),
+    ("listen", "listen(5, 128) = 0"),
+    ("accept", "accept(5, NULL, NULL) = 6"),
+    ("accept4", "accept4(5, NULL, NULL, SOCK_CLOEXEC) = 7"),
+    ("send", 'send(6, "x", 1, 0) = 1'),
+    ("sendto", 'sendto(4, "x", 1, 0, NULL, 0) = 1'),
+    ("sendmsg", "sendmsg(4, {msg_name=NULL, msg_iovlen=1}, 0) = 1"),
+    ("recv", 'recv(6, "x", 1, 0) = 1'),
+    ("recvfrom", 'recvfrom(4, "x", 1, 0, NULL, NULL) = 1'),
+    ("recvmsg", "recvmsg(4, {msg_name=NULL, msg_iovlen=1}, 0) = 1"),
+    ("read", 'read(3, "x", 1) = 1'),
+    ("write", 'write(1, "x", 1) = 1'),
+    ("open", 'open("/etc/hosts", O_RDONLY) = 3'),
+    ("openat", 'openat(AT_FDCWD, "/etc/hosts", O_RDONLY) = 3'),
+    ("creat", 'creat("/tmp/out", 0644) = 8'),
+    ("close", "close(3) = 0"),
+    ("execve", 'execve("/usr/bin/server", ["server"], 0x7ffd0000 /* 3 vars */) = 0'),
+    ("fork", "fork() = 4243"),
+    ("clone", "clone(child_stack=NULL, flags=SIGCHLD) = 4244"),
+    ("exit_group", "exit_group(0) = ?"),
+    ("signal", "signal(SIGPIPE, SIG_IGN) = SIG_DFL"),
+    ("kill", "kill(4243, SIGTERM) = 0"),
+    ("rt_sigaction", "rt_sigaction(SIGTERM, {sa_handler=SIG_DFL}, NULL, 8) = 0"),
+]
+FILE_OPERATIONS = ["open", "openat", "creat"]
+NETWORK_OPERATIONS = [
+    "socket",
+    "connect",
+    "bind",
+    "listen",
+    "accept4",
+    "sendto",
+    "sendmsg",
+    "recvfrom",
+    "recvmsg",
+]
+# The prefix of each line for the flags that write one: -f's process id, then
+# the time of the timestamp_format flag, then the instruction pointer of -i.
+# When strace cannot read the instruction pointer, -i writes 16 or 8 question
+# marks in its place.
+LINE_PREFIXES = [
+    ("4242  12:00:00.000001 ", "default-f-and-tt"),
+    ("4242  1700000000.000001 ", "f-and-ttt"),
+    ("4242  12:00:00 ", "f-and-t"),
+    ("4242       0.000123 ", "f-and-r"),
+    ("123456 12:00:00.000001 ", "six-digit-pid"),
+    ("12:00:00.000001 ", "tt-without-f"),
+    ("     0.000123 ", "r-without-f"),
+    ("4242  ", "f-without-a-timestamp"),
+    ("4242  12:00:00.000001 [00007f1234567890] ", "f-and-tt-and-i"),
+    ("[00007f1234567890] ", "i-alone"),
+    ("4242  12:00:00.000001 [????????????????] ", "f-and-tt-and-unread-i"),
+    ("[????????] ", "unread-8-wide-i-alone"),
+    ("", "no-prefix"),
+]
+
+
+def _strace_log(prefix, syscall_lines):
+    """Return a strace log in which each of syscall_lines follows prefix."""
+    lines = [prefix + line for line in syscall_lines]
+    return "\n".join([*lines, f"{prefix}+++ exited with 0 +++", ""])
+
+
+def _run_strace_step(config, tmp_path, monkeypatch, marker, log_text):
+    """Set strace up for one service, then run its post-run step holding marker.
+
+    The step runs under bash on a strace log holding log_text, with /app/logs
+    pointed at a directory under tmp_path. Returns that directory.
+    """
+    env = StraceEnvironment(
+        config,
+        str(tmp_path),
+        "execution_environment",
+        "strace",
+        EventManager(),
+        target_platform="linux/arm64",
+    )
+    service = SimpleNamespace(
+        service_name=SERVICE,
+        role=ProtocolRole.SERVER,
+        run_cmd={"pre_run_cmds": [], "post_run_cmds": []},
+        environments={},
+        service_config_to_test=SimpleNamespace(implementation=SimpleNamespace()),
+    )
+    env.setup_environment(
+        services_managers=[service],
+        test_config=MagicMock(spec=TestConfig),
+        global_config=GlobalConfig(),
+        timestamp=TIMESTAMP,
+        plugin_manager=MagicMock(),
+    )
+    [step] = [c for c in service.run_cmd["post_run_cmds"] if marker in c]
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / Path(LOG_FILE).name).write_text(log_text)
+    result = subprocess.run(
+        ["bash", "-c", step.replace("/app/logs", str(logs))],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    return logs
+
+
+def _section(lines, header):
+    """Return the lines after header, up to the next empty line."""
+    rest = lines[lines.index(header) + 1 :]
+    return rest[: rest.index("")] if "" in rest else rest
+
+
+def _count_after(lines, label):
+    """Return the count on the line after label (wc -l pads it on some systems)."""
+    return int(lines[lines.index(label) + 1].strip())
+
+
+@pytest.mark.parametrize(
+    "prefix", [prefix for prefix, _ in LINE_PREFIXES], ids=[i for _, i in LINE_PREFIXES]
+)
+def test_the_summary_counts_a_default_shaped_log(tmp_path, monkeypatch, prefix):
+    logs = _run_strace_step(
+        StraceConfig(),
+        tmp_path,
+        monkeypatch,
+        "Top 20 System Calls",
+        _strace_log(prefix, SYSCALL_LINES),
+    )
+    [summary] = logs.glob(f"{SERVICE}_strace_summary_*.txt")
+    lines = summary.read_text().splitlines()
+
+    top = [line.split() for line in _section(lines, "=== Top 20 System Calls ===")]
+    errors = [line.split() for line in _section(lines, "Common errors found:")]
+    assert sorted(name for _, name in top) == sorted(TRACED_SYSCALLS)
+    assert {count for count, _ in top} == {"1"}
+    assert _count_after(lines, "Network system calls:") == 1
+    assert _count_after(lines, "File I/O operations:") == 3
+    assert _count_after(lines, "Process lifecycle:") == 1
+    assert _count_after(lines, "Signal handling:") == 1
+    assert errors == [["1", "openat"]]
+
+
+@pytest.mark.parametrize(
+    "prefix", [prefix for prefix, _ in LINE_PREFIXES], ids=[i for _, i in LINE_PREFIXES]
+)
+def test_the_summary_counts_every_syscall_name_each_count_looks_for(
+    tmp_path, monkeypatch, prefix
+):
+    log = _strace_log(prefix, [line for _, line in NAMED_SYSCALL_LINES])
+
+    logs = _run_strace_step(
+        StraceConfig(), tmp_path, monkeypatch, "Top 20 System Calls", log
+    )
+    [summary] = logs.glob(f"{SERVICE}_strace_summary_*.txt")
+    lines = summary.read_text().splitlines()
+
+    # socket, connect, bind, listen, accept, accept4, send, sendto, sendmsg,
+    # recv, recvfrom and recvmsg.
+    assert _count_after(lines, "Network system calls:") == 12
+    # read, write, open, openat and close.
+    assert _count_after(lines, "File I/O operations:") == 5
+    # execve, fork, clone and exit_group.
+    assert _count_after(lines, "Process lifecycle:") == 4
+    # signal, kill and rt_sigaction.
+    assert _count_after(lines, "Signal handling:") == 3
+
+
+@pytest.mark.parametrize(
+    "prefix", [prefix for prefix, _ in LINE_PREFIXES], ids=[i for _, i in LINE_PREFIXES]
+)
+def test_the_detailed_analysis_lists_a_default_shaped_logs_syscalls(
+    tmp_path, monkeypatch, prefix
+):
+    config = StraceConfig(generate_detailed_analysis=True)
+    log = _strace_log(prefix, [line for _, line in NAMED_SYSCALL_LINES])
+
+    logs = _run_strace_step(
+        config, tmp_path, monkeypatch, "All Unique System Calls", log
+    )
+    [detailed] = logs.glob(f"{SERVICE}_strace_detailed_*.txt")
+    lines = detailed.read_text().splitlines()
+
+    assert _section(lines, "=== All Unique System Calls ===") == sorted(
+        name for name, _ in NAMED_SYSCALL_LINES
+    )
+    assert _section(lines, "=== File Operations ===") == [
+        prefix + line for name, line in NAMED_SYSCALL_LINES if name in FILE_OPERATIONS
+    ]
+    assert _section(lines, "=== Network Operations ===") == [
+        prefix + line
+        for name, line in NAMED_SYSCALL_LINES
+        if name in NETWORK_OPERATIONS
+    ]

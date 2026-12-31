@@ -4,50 +4,31 @@ FROM ${BASE_IMAGE}
 ENV DEBIAN_FRONTEND=noninteractive
 # Define build arguments for version-specific configurations
 ARG VERSION=master
-ARG DEPENDENCIES="[]"  # JSON-formatted list of dependencies
-ARG USER_N=root  # Define USER_N with default value
+# JSON-formatted list of dependencies
+ARG DEPENDENCIES="[]"
+# Define USER_N with default value
+ARG USER_N=root
 ENV VERSION=${VERSION}
-ENV DEPENDENCIES=${DEPENDENCIES}
-
-# Perl stuff is for the picotls test code
-RUN echo install Test::TCP | perl -MCPAN -
-RUN echo install Scope::Guard | perl -MCPAN -
-
-# Install jq for JSON parsing
-RUN apt-get install --fix-missing -y jq
 
 USER ${USER_N}
 
-# Function to parse and build dependencies
-# TODO make more modular
+# The repository aioquic is cloned from. PANTHER passes SOURCE_REPOSITORY
+# only when a repository is named (a service's source_repository or a
+# SOURCE_REPOSITORY build argument); otherwise this default applies.
+ARG SOURCE_REPOSITORY=https://github.com/aiortc/aioquic.git
+# VERSION is the version config's commit, a release tag. requirements/examples.txt
+# names the packages the example programs import (wsproto; starlette and jinja2
+# for the server's demo app).
 RUN cd /opt && \
-    echo "Starting dependency installation..." && \
-    echo $DEPENDENCIES | jq -c '.[]' | while read -r dep; do \
-    DEP_NAME=$(echo $dep | jq -r '.name'); \
-    DEP_URL=$(echo $dep | jq -r '.url'); \
-    DEP_COMMIT=$(echo $dep | jq -r '.commit'); \
-    if [ -n "$DEP_NAME" ] && [ -n "$DEP_URL" ] && [ -n "$DEP_COMMIT" ]; then \
-    echo "Cloning dependency '$DEP_NAME' from '$DEP_URL' at commit '$DEP_COMMIT'" && \
-    git clone "$DEP_URL" "$DEP_NAME" && \
-    cd "$DEP_NAME" && \
-    git checkout "$DEP_COMMIT" && \
-    git submodule update --init --recursive && \
-    OPENSSL_INCLUDE_DIR="/usr/include/openssl" cmake . && \
-    make && \
-    make check && \
-    echo "Successfully built dependency '$DEP_NAME'"; \
-    else \
-    echo "Invalid dependency configuration: $dep"; \
-    exit 1; \
-    fi; \
-    done
-
-
-RUN cd /opt && \
-    git clone https://github.com/aiortc/aioquic.git && \
+    git clone -- "${SOURCE_REPOSITORY}" aioquic && \
     cd /opt/aioquic && \
     git checkout ${VERSION} && \
-    pip install -e .
+    pip install -e . -r requirements/examples.txt
+
+# The run command's interpreter: a link to the executable of the Python pip
+# installed aioquic for. /usr/local/bin/python3 is a pyenv shim, a bash script,
+# which the entrypoint's ldd check refuses.
+RUN ln -s /root/.pyenv/versions/3.10.12/bin/python3.10 /usr/local/bin/aioquic-python
 
 # Expose necessary ports
 EXPOSE 4443

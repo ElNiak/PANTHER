@@ -1,13 +1,73 @@
 #!/bin/bash -x
 # -x: trace every command (with expansions)
+{% import 'service_environment.jinja' as service_environment %}
 {# Jinja2 Macros for reducing code duplication #}
-{% macro handle_control_operator_command(cmd_obj, phase_name, loop_index) %}
+{# Text written inside a double-quoted shell string. shell_expanded escapes a
+   backslash, a double quote and a backtick, so the string holds the text as
+   written except for $, which the shell still expands where the string is
+   read (a $(resolve_hostname ...) placeholder expands even inside the text's
+   own single quotes). shell_literal also escapes $, so the string holds the
+   text exactly and runs nothing, as a log line needs. #}
+{% macro shell_expanded(text) %}{{ text | default('', true) | string | replace('\\', '\\\\') | replace('"', '\\"') | replace('`', '\\`') }}{% endmacro %}
+{% macro shell_literal(text) %}{{ shell_expanded(text) | replace('$', '\\$') }}{% endmacro %}
+{# The run command as one line for shell_expanded: each newline left in the
+   text becomes a space, so bash -c reads one command and not several. A newline
+   in the binary or in a list argument reaches here and becomes a word break (a
+   space inside the word when it stands inside quotes); the command processor
+   has already deleted each newline of a string argument, gluing the words on
+   either side of it. #}
+{% macro shell_expanded_line(text) %}{{ shell_expanded(text | default('', true) | string | replace('\n', ' ')) }}{% endmacro %}
+{# Around a command that carries a secret, or calls a function that does: bash
+   traces none of it, in the script and in each bash that inherits SHELLOPTS, and
+   traces again after it when it did before, unless the command itself may have
+   turned the tracing off (stays_off). PANTHER_HIDDEN_XTRACE holds the options of
+   the shell from trace_off to trace_on. #}
+{% macro trace_off() %}
+# A command that may show a secret follows: bash does not trace it, and its log
+# lines show it with the secret masked
+{ PANTHER_HIDDEN_XTRACE="$-"; set +x; } 2>/dev/null
+{% endmacro %}
+{% macro trace_on(indent="", stays_off=false) %}
+{% if not stays_off %}
+{{ indent }}case "${PANTHER_HIDDEN_XTRACE:-}" in *x*) set -x ;; esac
+{% endif %}
+{{ indent }}unset PANTHER_HIDDEN_XTRACE
+{% endmacro %}
+{# The line that says which command runs in the script's own shell, where bash
+   would trace it had the tracing not been turned off for it. #}
+{% macro shown_line(text) %}case "${PANTHER_HIDDEN_XTRACE:-}" in *x*) echo "+ {{ shell_literal(text | replace('\n', ' ')) }}" >&2 ;; esac{% endmacro %}
+{# The last argument of execute_with_error_tracking: the text its lines show in
+   place of the command's. #}
+{% macro shown_argument(shown) %}{% if shown %} "{{ shell_literal(shown) }}"{% endif %}{% endmacro %}
+{# Put a command's text into MULTILINE_CMD as it is written, so that only the
+   bash that runs the command reads it. Inside single quotes nothing is read; a
+   single quote of the text closes them, is escaped, and opens them again. A
+   $(resolve_hostname NAME FORMAT) placeholder is replaced here, since that bash
+   would leave one inside single quotes as it is. #}
+{% macro read_as_written(text) %}
+MULTILINE_CMD='{{ text | replace("'", "'\\''") }}'
+{% if "resolve_hostname" in text %}
+resolve_placeholders
+{% endif %}
+{% endmacro %}
+{# Run a command of one line that needs no treatment of its own. #}
+{% macro run_regular_command(cmd_obj, phase_name, loop_index, shown) %}
+{{ read_as_written(cmd_obj.command | default("", true) | string) }}
+execute_with_error_tracking "{{ phase_name }}" "$MULTILINE_CMD" "{{ loop_index }}" "false" "{% if cmd_obj.metadata.is_critical %}true{% else %}false{% endif %}"{{ shown_argument(shown) }} || {
+  {% if cmd_obj.metadata.is_critical %}
+  exit $?
+  {% else %}
+  log "WARNING: Non-critical command failed but continuing execution"
+  {% endif %}
+}
+{% endmacro %}
+{% macro handle_control_operator_command(cmd_obj, phase_name, loop_index, shown) %}
 # Handle command with && operator
-{% set safe_cmd = cmd_obj.shell_safe_command | default(cmd_obj.command | replace('"', '\\"')) %}
-log "Executing command with && operator: {{ cmd_obj.command | replace('"', '\"') }}"
+log "Executing command with && operator: {{ shell_literal(shown or cmd_obj.command) }}"
 
 # Since working directory is now handled via metadata, execute the full command directly
-execute_with_error_tracking "{{ phase_name }}" "{{ safe_cmd }}" "{{ loop_index }}" "false" "true"
+{{ read_as_written(cmd_obj.command | default("", true) | string) }}
+execute_with_error_tracking "{{ phase_name }}" "$MULTILINE_CMD" "{{ loop_index }}" "false" "true"{{ shown_argument(shown) }}
 CMD_STATUS=$?
 
 if [ "${CMD_STATUS:-1}" -ne 0 ]; then
@@ -15,7 +75,10 @@ if [ "${CMD_STATUS:-1}" -ne 0 ]; then
 fi
 {% endmacro %}
 
-{% macro execute_command_phase(commands, phase_name) %}
+{# hidden holds one entry for each command: the text shown in its place, empty
+   when the log shows the command itself, whether bash must not trace it, and
+   whether the command may turn the script's tracing off itself. #}
+{% macro execute_command_phase(commands, phase_name, hidden) %}
 {% if commands %}
 # Create phase-specific output directory
 PHASE_DIR="/app/logs/{{ phase_name | lower | replace('_', '-') }}"
@@ -32,6 +95,8 @@ echo "[$(date '+%Y-%m-%d %H:%M:%S')] === Starting {{ phase_name }} phase ===" > 
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] === Starting {{ phase_name }} phase ===" > "$PHASE_STDERR"
 
 {% for cmd_obj in commands %}
+{% set shown = hidden[loop.index0].shown if hidden else "" %}
+{% set untraced = hidden[loop.index0].untraced if hidden else false %}
 # Set command type for this context
 cmd_type="{{ phase_name }}"
 
@@ -45,10 +110,16 @@ cd "{{ cmd_obj.metadata.working_directory }}" || {
 log "Changed to working directory: {{ cmd_obj.metadata.working_directory }}"
 {% endif %}
 
+{% if untraced %}
+{{ trace_off() }}
+{% endif %}
 {% if cmd_obj.metadata.is_empty %}
 log "Skipping empty $cmd_type command #{{ loop.index }}"
 
 {% elif cmd_obj.metadata.is_environment_variable_assignment %}
+{% if untraced %}
+{{ shown_line(shown or cmd_obj.command) }}
+{% endif %}
 {{ cmd_obj.command }}
 
 {% elif not cmd_obj.metadata.is_critical %}
@@ -60,7 +131,7 @@ ENDOFCOMMAND
 
 # This command is marked as non-critical, execute it but don't fail if it returns error
 log "Executing non-critical $cmd_type command #{{ loop.index }}"
-execute_with_error_tracking "{{ phase_name }}" "$MULTILINE_CMD" "{{ loop.index }}" "{% if cmd_obj.metadata.is_multiline %}true{% else %}false{% endif %}" "false" || {
+execute_with_error_tracking "{{ phase_name }}" "$MULTILINE_CMD" "{{ loop.index }}" "{% if cmd_obj.metadata.is_multiline %}true{% else %}false{% endif %}" "false"{{ shown_argument(shown) }} || {
   log "WARNING: Non-critical command failed but continuing execution"
 }
 {% elif cmd_obj.metadata.is_function_definition %}
@@ -71,11 +142,18 @@ ENDOFCOMMAND
 )
 # This is a function definition, needs to be defined in the global scope
 log "Executing function definition: {{ cmd_obj.metadata.description }}"
-# Export the function to ensure it's available to all subprocesses
+# The function is defined in this shell only. Its name alone as a later critical
+# command calls it here, and so can a command of several lines, a loop or an if.
+# Any other command runs in a bash of its own, which does not have the function
+# unless the definition also exports it (export -f).
+{% if untraced %}
+{{ shown_line(shown or cmd_obj.command) }}
+{% endif %}
 eval "$MULTILINE_CMD"
 # Verify the function was properly defined
 # Extract function name more reliably - handle both "name()" and "name() {" formats
-FUNC_NAME=$(echo "{{ cmd_obj.command }}" | grep -o '^[[:space:]]*[[:alnum:]_]*[[:space:]]*()' | sed 's/[[:space:]]*()$//' | xargs)
+# The definition is echoed as written: a quote, $ or backquote in it runs nothing.
+FUNC_NAME=$(echo "{{ shell_literal(cmd_obj.command) }}" | grep -o '^[[:space:]]*[[:alnum:]_]*[[:space:]]*()' | sed 's/[[:space:]]*()$//' | xargs)
 if ! declare -f "$FUNC_NAME" > /dev/null; then
   log "ERROR: Function $FUNC_NAME failed to define correctly"
   exit 1
@@ -90,22 +168,23 @@ ENDOFCOMMAND
 )
 # Execute multi-line command with error tracking
 log "Executing multi-line $cmd_type command #{{ loop.index }}"
-execute_with_error_tracking "{{ phase_name }}" "$MULTILINE_CMD" "{{ loop.index }}" "true" "true" || {
+execute_with_error_tracking "{{ phase_name }}" "$MULTILINE_CMD" "{{ loop.index }}" "true" "true"{{ shown_argument(shown) }} || {
   exit $?
 }
 
 {% elif cmd_obj.metadata.has_control_operators and '&&' in cmd_obj.metadata.control_operators %}
-{{ handle_control_operator_command(cmd_obj, phase_name, loop.index) }}
+{{ handle_control_operator_command(cmd_obj, phase_name, loop.index, shown) }}
 
 {% elif cmd_obj.metadata.is_variable_assignment or cmd_obj.metadata.is_shell_builtin or cmd_obj.metadata.is_control_structure %}
-# Handle special command types that need eval: variable assignment, shell builtin, control structure
+# Handle special command types: variable assignment, shell builtin, control structure
 MULTILINE_CMD=$(cat <<'ENDOFCOMMAND'
 {{ cmd_obj.command }}
 ENDOFCOMMAND
 )
-log "Executing {{ cmd_obj.metadata.is_variable_assignment and 'variable assignment' or cmd_obj.metadata.is_shell_builtin and 'shell builtin' or 'control structure' }}: {{ cmd_obj.command | replace('"', '\\"') }}"
-# Use execute_with_error_tracking but with eval mode for proper syntax handling
-execute_with_error_tracking "{{ phase_name }}" "eval \"$MULTILINE_CMD\"" "{{ loop.index }}" "{% if cmd_obj.metadata.is_multiline %}true{% else %}false{% endif %}" "{% if cmd_obj.metadata.is_critical %}true{% else %}false{% endif %}" || {
+log "Executing {{ cmd_obj.metadata.is_variable_assignment and 'variable assignment' or cmd_obj.metadata.is_shell_builtin and 'shell builtin' or 'control structure' }}: {{ shell_literal(shown or cmd_obj.command) }}"
+# The command text goes to execute_with_error_tracking as written, so bash
+# parses it once, in the bash -c that runs it.
+execute_with_error_tracking "{{ phase_name }}" "$MULTILINE_CMD" "{{ loop.index }}" "{% if cmd_obj.metadata.is_multiline %}true{% else %}false{% endif %}" "{% if cmd_obj.metadata.is_critical %}true{% else %}false{% endif %}"{{ shown_argument(shown) }} || {
   {% if cmd_obj.metadata.is_critical %}
   exit $?
   {% else %}
@@ -119,9 +198,9 @@ MULTILINE_CMD=$(cat <<'ENDOFCOMMAND'
 {{ cmd_obj.command }}
 ENDOFCOMMAND
 )
-log "Executing command with nested quotes: {{ cmd_obj.command | replace('"', '\\"') }}"
+log "Executing command with nested quotes: {{ shell_literal(shown or cmd_obj.command) }}"
 # Use execute_with_error_tracking for proper output capture and logging
-execute_with_error_tracking "{{ phase_name }}" "$MULTILINE_CMD" "{{ loop.index }}" "{% if cmd_obj.metadata.is_multiline %}true{% else %}false{% endif %}" "{% if cmd_obj.metadata.is_critical %}true{% else %}false{% endif %}" || {
+execute_with_error_tracking "{{ phase_name }}" "$MULTILINE_CMD" "{{ loop.index }}" "{% if cmd_obj.metadata.is_multiline %}true{% else %}false{% endif %}" "{% if cmd_obj.metadata.is_critical %}true{% else %}false{% endif %}"{{ shown_argument(shown) }} || {
   {% if cmd_obj.metadata.is_critical %}
   exit $?
   {% else %}
@@ -130,40 +209,50 @@ execute_with_error_tracking "{{ phase_name }}" "$MULTILINE_CMD" "{{ loop.index }
 }
 
 {% elif cmd_obj.metadata.is_function_call %}
-# Handle simple function call (only pure function calls, not assignments)
-log "Executing function call: {{ cmd_obj.command }}"
+# Handle a command of one word, with or without a '&' after it: a call of a
+# function defined in this shell, or else a program such as ldconfig
+{% set in_background = cmd_obj.metadata.runs_in_background %}
+{% set called = cmd_obj.command[:-1] if in_background else cmd_obj.command %}
+log "Executing function call: {{ shell_literal(shown or cmd_obj.command) }}"
 # Extract function name from command for validation
-FUNC_NAME="{{ cmd_obj.command.split()[0] if cmd_obj.command.split() else cmd_obj.command }}"
+FUNC_NAME="{{ shell_expanded(called.split()[0] if called.split() else called) }}"
 # Check if function exists first to avoid errors
 if declare -f "$FUNC_NAME" > /dev/null; then
-  {{ cmd_obj.command }} || {
+  {% if untraced %}
+  {{ shown_line(shown or cmd_obj.command) }}
+  {% endif %}
+  # The braces let the call end in a '&', after which bash refuses a '||'. The
+  # empty line ends a call whose last character is a backslash.
+  {
+    {{ cmd_obj.command }}
+
+  } || {
     {% if cmd_obj.metadata.is_critical %}
     exit $?
     {% else %}
     log "WARNING: Non-critical function call failed but continuing execution"
     {% endif %}
   }
-else
-  log "ERROR: Function $FUNC_NAME not defined"
+elif [ -z "$FUNC_NAME" ]; then
+  log "ERROR: The command has an empty name: {{ shell_literal(shown or cmd_obj.command) }}"
   {% if cmd_obj.metadata.is_critical %}
   exit 1
   {% else %}
   log "WARNING: Non-critical function call failed but continuing execution"
   {% endif %}
+else
+  log "No function has this name, running it as a command: {{ shell_literal(shown or cmd_obj.command) }}{% if not in_background %} (status 127 means that there is no such command either){% endif %}"
+{{ run_regular_command(cmd_obj, phase_name, loop.index, shown) }}
 fi
 
 {% else %}
 # Handle regular command
-{% set safe_cmd = cmd_obj.shell_safe_command | default(cmd_obj.command | replace('"', '\\"')) %}
-execute_with_error_tracking "{{ phase_name }}" "{{ safe_cmd }}" "{{ loop.index }}" "false" "{% if cmd_obj.metadata.is_critical %}true{% else %}false{% endif %}" || {
-  {% if cmd_obj.metadata.is_critical %}
-  exit $?
-  {% else %}
-  log "WARNING: Non-critical command failed but continuing execution"
-  {% endif %}
-}
+{{ run_regular_command(cmd_obj, phase_name, loop.index, shown) }}
 {% endif %}
 
+{% if untraced %}
+{{ trace_on(stays_off=hidden[loop.index0].stays_off) }}
+{% endif %}
 {% if cmd_obj.metadata.working_directory %}
 # Restore previous working directory
 cd "$SAVED_PWD" || {
@@ -236,10 +325,52 @@ check_connectivity() {
   fi
 }
 
+# Print the IPv4 addresses among the words on stdin, one per line, in order.
+# Every address reader below goes through it: with enable_ipv6, hostname -i,
+# getent and nslookup also answer IPv6 addresses, which resolve_hostname rejects.
+ipv4_only() {
+  tr -s ' \t' '\n\n' | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$'
+}
+# Exported because resolve_hostname, which calls it, is exported too: a
+# $(resolve_hostname ...) in a phase command runs in a child bash.
+export -f ipv4_only
+
+# Succeed when the IPv4 address $1 lies inside the IPv4 subnet $2, written
+# a.b.c.d/len with len from 0 to 32; an argument it cannot read is outside.
+# Whitespace in either argument is dropped first, so "10.0.0.0/24 " reads as
+# 10.0.0.0/24. An octet above 255 cannot be read, nor one of more than three
+# characters (0010), and neither can a length of more than two digits after its
+# leading zeros, so a length long enough to wrap bash's 64-bit arithmetic never
+# reaches the arithmetic. 10# reads a leading zero as decimal, not octal.
+{# Arithmetic in this template stays in [ "$(( ))" ] form, never a (( ))
+   command: the test that maps each entrypoint command to its image package
+   reads the commands word by word, and a (( )) command's words would read as
+   command names. #}
+ip_in_subnet() {
+  local addr="${1//[[:space:]]/}" cidr="${2//[[:space:]]/}" len addr_n net_n mask octet
+  local quad='^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$'
+  [[ "$cidr" == */* ]] || return 1
+  len="${cidr#*/}"
+  [[ "$len" =~ ^0*[0-9]{1,2}$ ]] || return 1
+  [ "$((10#$len))" -le 32 ] || return 1
+  [[ "$addr" =~ $quad ]] || return 1
+  for octet in "${BASH_REMATCH[@]:1}"; do [ "$((10#$octet))" -le 255 ] || return 1; done
+  addr_n=$(( (10#${BASH_REMATCH[1]} << 24) | (10#${BASH_REMATCH[2]} << 16) | (10#${BASH_REMATCH[3]} << 8) | 10#${BASH_REMATCH[4]} ))
+  [[ "${cidr%/*}" =~ $quad ]] || return 1
+  for octet in "${BASH_REMATCH[@]:1}"; do [ "$((10#$octet))" -le 255 ] || return 1; done
+  net_n=$(( (10#${BASH_REMATCH[1]} << 24) | (10#${BASH_REMATCH[2]} << 16) | (10#${BASH_REMATCH[3]} << 8) | 10#${BASH_REMATCH[4]} ))
+  mask=$(( (0xFFFFFFFF << (32 - 10#$len)) & 0xFFFFFFFF ))
+  [ "$(( addr_n & mask ))" -eq "$(( net_n & mask ))" ]
+}
+
 resolve_hostname() {
   local hostname="$1"
   local format="${2:-ip}"  # Default to IP format, can be: ip, decimal, hex
   local ip=""
+  # A decimal or hex address is read as a number, where the hostname echoed in
+  # its place reads as address 0: each such failed lookup is noted in this
+  # file, and the run step does not run a command that needed one.
+  local unresolved_file="/app/logs/{{additional_param.service_name}}_unresolved_addresses.txt"
 
   # Try service discovery file first (most reliable for our services)
   if [ -f "/app/coordination/${hostname}_ip.txt" ]; then
@@ -248,13 +379,19 @@ resolve_hostname() {
   fi
 
   if [ -z "$ip" ]; then
-    # Try getent (most reliable in Docker)
-    ip=$(getent hosts "$hostname" 2>/dev/null | awk '{ print $1 }' | head -n1)
+    # Try getent (most reliable in Docker). glibc's getent hosts can answer
+    # the IPv6 address alone, so ahostsv4 comes first; musl's getent (Alpine
+    # images) may lack ahostsv4, so getent hosts' IPv4 answers come next.
+    ip=$(getent ahostsv4 "$hostname" 2>/dev/null | awk '{ print $1 }' | ipv4_only | head -n1)
+  fi
+
+  if [ -z "$ip" ]; then
+    ip=$(getent hosts "$hostname" 2>/dev/null | awk '{ print $1 }' | ipv4_only | head -n1)
   fi
 
   if [ -z "$ip" ]; then
     # Fallback to nslookup
-    ip=$(nslookup "$hostname" 2>/dev/null | grep -A1 'Name:' | grep 'Address:' | tail -n1 | awk '{print $2}')
+    ip=$(nslookup "$hostname" 2>/dev/null | grep -A1 'Name:' | grep 'Address:' | awk '{print $2}' | ipv4_only | tail -n1)
   fi
 
   if [ -z "$ip" ]; then
@@ -266,6 +403,7 @@ resolve_hostname() {
     # Validate IP address format to prevent malformed conversions
     if ! echo "$ip" | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$' >/dev/null; then
       log "ERROR: Invalid IP address format: '$ip' for hostname '$hostname'" >&2
+      [[ "$format" != decimal && "$format" != hex ]] || echo "$hostname" >> "$unresolved_file"
       echo "$hostname"  # Return hostname if IP is malformed
       return 1
     fi
@@ -273,6 +411,7 @@ resolve_hostname() {
     # Validate IP address ranges (0-255 for each octet)
     if ! echo "$ip" | awk -F. '{ exit ($1<=255 && $2<=255 && $3<=255 && $4<=255 && $1>=0 && $2>=0 && $3>=0 && $4>=0) ? 0 : 1 }'; then
       log "ERROR: IP address out of range: '$ip' for hostname '$hostname'" >&2
+      [[ "$format" != decimal && "$format" != hex ]] || echo "$hostname" >> "$unresolved_file"
       echo "$hostname"  # Return hostname if IP is out of range
       return 1
     fi
@@ -309,6 +448,7 @@ resolve_hostname() {
     esac
   else
     log "WARNING: Could not resolve hostname '$hostname'" >&2
+    [[ "$format" != decimal && "$format" != hex ]] || echo "$hostname" >> "$unresolved_file"
     echo "$hostname"  # Return original hostname if resolution fails
   fi
 }
@@ -316,86 +456,23 @@ resolve_hostname() {
 # Export the function so it's available in subshells
 export -f resolve_hostname
 
+# Replace each $(resolve_hostname NAME FORMAT) in MULTILINE_CMD, inside single
+# quotes too, by what resolve_hostname answers. Nothing else in the text is read:
+# a call with another argument than plain words, such as a variable, stays for the
+# bash that runs the command.
+resolve_placeholders() {
+  local rest="$MULTILINE_CMD" text="" call
+  local placeholder='\$\([[:blank:]]*resolve_hostname[[:blank:]]+([a-zA-Z0-9_.-]+)([[:blank:]]+([a-zA-Z0-9_.-]+))?[[:blank:]]*\)'
+  while [[ "$rest" =~ $placeholder ]]; do
+    call="${BASH_REMATCH[0]}"
+    text+="${rest%%"$call"*}$(resolve_hostname "${BASH_REMATCH[1]}" "${BASH_REMATCH[3]}")" || :
+    rest="${rest#*"$call"}"
+  done
+  MULTILINE_CMD="$text$rest"
+}
+
 # Check current working directory
 log "Current working directory: $(pwd)"
-
-wait_for_dependency() {
-  local target="$1"
-  local port="${2:-4443}"
-  local timeout="${3:-300}"  # Default 5 minutes timeout
-  local interval="${4:-5}"   # Check every 5 seconds
-  local start_time=$(date +%s)
-
-  log "Waiting for dependency $target:$port to become ready (timeout: ${timeout}s)..."
-
-  # First wait for basic connectivity
-
-  if ! [[ "$target" == "tester" || "$target" == *"ivy"* ]]; then
-    while true; do
-      current_time=$(date +%s)
-      elapsed=$((current_time - start_time))
-
-      if [ $elapsed -gt $timeout ]; then
-        log "ERROR: Timeout waiting for $target after ${timeout} seconds"
-        return 1
-      fi
-
-      # Check if host is reachable
-      if ping -c 1 -W 2 "$target" >/dev/null 2>&1; then
-        log "Host $target is reachable, checking service port..."
-        break
-      fi
-
-      log "Waiting for $target to become reachable... (${elapsed}s elapsed)"
-      sleep $interval
-    done
-  fi
-
-  # For tester services, check for ready marker files
-  if [[ "$target" == *"ivy"* ]] || [[ "$target" == *"tester"* ]]; then
-    log "Detected tester service, checking for ready marker..."
-    local ready_marker="/app/coordination/*ivy*_ready"
-
-    while true; do
-      current_time=$(date +%s)
-      elapsed=$((current_time - start_time))
-
-      if [ $elapsed -gt $timeout ]; then
-        log "ERROR: Timeout waiting for tester service $target to be ready after ${timeout} seconds"
-        return 1
-      fi
-
-      # Check if the ready marker exists
-      if ls $ready_marker 1>/dev/null 2>&1; then
-        log "Tester service $target is ready (found ready marker)"
-        return 0
-      fi
-
-      log "Waiting for tester service $target to complete initialization... (${elapsed}s elapsed)"
-      sleep $interval
-    done
-  else
-    # For regular services, check port availability
-    while true; do
-      current_time=$(date +%s)
-      elapsed=$((current_time - start_time))
-
-      if [ $elapsed -gt $timeout ]; then
-        log "ERROR: Timeout waiting for $target:$port after ${timeout} seconds"
-        return 1
-      fi
-
-      # Use nc (netcat) to check if port is open
-      if nc -z -w 2 "$target" "$port" 2>/dev/null; then
-        log "Service $target:$port is ready"
-        return 0
-      fi
-
-      log "Waiting for $target:$port to become available... (${elapsed}s elapsed)"
-      sleep $interval
-    done
-  fi
-}
 
 report_exit() {
   local exit_status=$1
@@ -423,10 +500,111 @@ report_exit() {
   fi
 }
 
+# Succeed when a socket of protocol $1 (tcp or udp) on an address other than
+# loopback waits on local port $2, in one of the socket tables named after
+# them (the server readiness check passes /proc/net/tcp and /proc/net/tcp6
+# for tcp, /proc/net/udp and /proc/net/udp6 for udp). A table row reads
+# "sl local_address rem_address st ...", each address HEXADDR:HEXPORT. A row
+# counts only when its local port is $2, its state st is the one a socket
+# waiting for a client has (0A, LISTEN, for tcp, where a connection reads 01
+# or another state; 07, an unconnected socket, for udp, where a connected one
+# reads 01) and its local address is not loopback: 127.0.0.0/8, ::1, or
+# 127.0.0.0/8 mapped into IPv6 (::ffff:127.x.y.z), which a client in another
+# container cannot reach. The kernel prints each address as 32-bit words in
+# host byte order, and the patterns below assume a little-endian host
+# (x86_64, arm64): 127.0.0.1 reads 0100007F, ::1 reads
+# 00000000000000000000000001000000, and ::ffff:127.0.0.1 reads
+# 0000000000000000FFFF00000100007F. A table that is missing or unreadable is
+# skipped, and a port that is not a number, or a protocol other than tcp and
+# udp, never counts. The scan runs with xtrace off, so the entrypoint's -x
+# trace shows the call, one summary line and its return status, not each
+# table row. The summary names the socket that counts, or else the first one
+# on the port that does not (on loopback, or a connection), with its address
+# as text: 10.0.0.11:4443, [::1]:4443. It says "not listening" (tcp) or "not
+# bound" (udp) when no socket holds the port.
+port_bound() {
+  { local xtrace="$-"; set +x; } 2>/dev/null
+  local proto="$1" port="$2"
+  shift 2
+  local want table _slot local_address _remote state _rest status=1 summary
+  local kind="" address="" hex word group text="" waiting="" verb held
+  case "$proto" in
+    tcp) waiting="0A" verb="listening" held="held by a connection at" ;;
+    udp) waiting="07" verb="bound" held="held by a connected socket at" ;;
+    *) verb="bound" ;;
+  esac
+  if [[ -n "$waiting" && "$port" =~ ^[0-9]+$ ]]; then
+    # printf -v prints into the variable in this shell, with no subshell.
+    printf -v want '%04X' "$((10#$port))"
+    for table in "$@"; do
+      [[ -r "$table" ]] || continue
+      while read -r _slot local_address _remote state _rest; do
+        [[ "${local_address##*:}" == "$want" ]] || continue
+        if [[ "$state" != "$waiting" ]]; then
+          [[ -n "$kind" ]] || kind="$held" address="$local_address"
+          continue
+        fi
+        case "${local_address%:*}" in
+          ??????7F | 00000000000000000000000001000000 | \
+            0000000000000000FFFF0000??????7F)
+            [[ -n "$kind" ]] || kind="$verb on loopback at" address="$local_address"
+            continue
+            ;;
+        esac
+        status=0 kind="$verb at" address="$local_address"
+        break 2
+      done < "$table"
+    done
+  fi
+  if [[ -n "$kind" ]]; then
+    # Each 32-bit word of the address holds its bytes in reverse order.
+    hex="${address%:*}"
+    case "$hex" in
+      ????????)
+        printf -v text '%d.%d.%d.%d' "0x${hex:6:2}" "0x${hex:4:2}" "0x${hex:2:2}" "0x${hex:0:2}"
+        ;;
+      0000000000000000FFFF0000????????)
+        printf -v text '[::ffff:%d.%d.%d.%d]' "0x${hex:30:2}" "0x${hex:28:2}" "0x${hex:26:2}" "0x${hex:24:2}"
+        ;;
+      ????????????????????????????????)
+        for word in "${hex:0:8}" "${hex:8:8}" "${hex:16:8}" "${hex:24:8}"; do
+          printf -v group ':%x:%x' "0x${word:6:2}${word:4:2}" "0x${word:2:2}${word:0:2}"
+          text+="$group"
+        done
+        # The longest run of zero groups, the first of equal ones, reads "::".
+        word=":0:0:0:0:0:0:0:0:" text="$text:"
+        while [[ "$text" != *"$word"* && "$word" != ":0:0:" ]]; do word="${word#:0}"; done
+        [[ "$text" != *"$word"* ]] || text="${text/"$word"/::}"
+        [[ "$text" == ::* ]] || text="${text#:}"
+        [[ "$text" == *:: ]] || text="${text%:}"
+        text="[$text]"
+        ;;
+      *)
+        # An address of neither 8 nor 32 hex digits, which no kernel prints,
+        # shows as the table holds it.
+        text="$hex"
+        ;;
+    esac
+    summary="$kind $text:$((16#${address##*:}))"
+    [[ "$status" == 0 ]] || summary+=", not counted"
+  fi
+  case "$xtrace" in *x*) set -x ;; esac
+  : "port_bound $proto: port $port ${summary:-not $verb}"
+  return "$status"
+}
+
 set_environment() {
   # Set environment variables for the service
-  {% for key, value in additional_param.environments.items() %}
-  export {{ key }}={{ value }}
+  {# docker_compose.py's COMPOSE_FILE_ENVIRONMENT_KEYS keep PANTHER's values. #}
+  {# unexportable_names holds each name the shell cannot export, here and for #}
+  {# the run command below; PANTHER logs a WARNING for each. export_text keeps #}
+  {# the value as written inside the quotes, except for a dollar: its #}
+  {# docstring says which ones expand. Each variable is exported after #}
+  {# those its value refers to. One that names itself starts from the #}
+  {# image's value: the compose file does not set it. #}
+  {% set own = additional_param.environments or {} %}
+  {% for key in service_environment.export_order(own).split() if key not in (compose_file_environment_keys or []) and key not in (unexportable_names or []) %}
+  export {{ key }}="{{ own[key] | export_text }}"
   {% endfor %}
   : # No-op command to prevent empty function syntax error
 }
@@ -457,19 +635,65 @@ log "Phase directories created"
 
 # Service discovery: Write our IP to a shared file
 SERVICE_NAME="{{additional_param.service_name}}"
-SERVICE_IP=$(hostname -i | tr ' ' '\n' | grep -v '^127' | head -n 1)
+# The service address is IPv4: with enable_ipv6, hostname -i also lists an
+# IPv6 address, which resolve_hostname would reject when it reads the file.
+# hostname's errors are read apart from its addresses, so the logged line holds
+# only addresses; they still reach the entrypoint's stderr.
+HOSTNAME_ERRORS="/app/logs/${SERVICE_NAME}_hostname_errors.txt"
+HOSTNAME_ADDRESSES=$(hostname -i 2>"$HOSTNAME_ERRORS")
+HOSTNAME_STATUS=$?
+cat "$HOSTNAME_ERRORS" >&2
+if [ "$HOSTNAME_STATUS" -eq 0 ]; then
+  log "hostname -i: $HOSTNAME_ADDRESSES"
+else
+  log "WARNING: hostname -i failed (exit $HOSTNAME_STATUS): $(cat "$HOSTNAME_ERRORS")"
+  HOSTNAME_ADDRESSES=""
+fi
+rm -f "$HOSTNAME_ERRORS"
+SERVICE_IP=$(echo "$HOSTNAME_ADDRESSES" | ipv4_only | grep -v '^127' | head -n 1)
 # If multi-homed via Path α auxiliary network, prefer the non-aux IP so
 # the coordination file holds the primary panther_network address that
 # downstream readers (FRR neighbor config, resolve_hostname) need.
 if [ -n "${AUX_NETWORK_SUBNET:-}" ]; then
-  AUX_PREFIX="${AUX_NETWORK_SUBNET%.*/*}."
-  PRIMARY_IP=$(hostname -i | tr ' ' '\n' | grep -v '^127' | grep -vF "${AUX_PREFIX}" | head -n 1)
+  # An aux address is one the subnet's mask holds, whatever its length: a
+  # 10.0.0.0/16 drops 10.0.1.2, and a 10.0.0.0/24 keeps 110.0.0.5.
+  PRIMARY_IP=""
+  for AUX_CANDIDATE in $(echo "$HOSTNAME_ADDRESSES" | ipv4_only | grep -v '^127'); do
+    if ! ip_in_subnet "$AUX_CANDIDATE" "$AUX_NETWORK_SUBNET"; then PRIMARY_IP="$AUX_CANDIDATE"; break; fi
+  done
   [ -n "$PRIMARY_IP" ] && SERVICE_IP="$PRIMARY_IP"
 fi
 if [ -n "$SERVICE_IP" ]; then
   echo "$SERVICE_IP" > /app/coordination/${SERVICE_NAME}_ip.txt
   log "Registered service IP: $SERVICE_IP"
+elif [ "$HOSTNAME_STATUS" -eq 0 ]; then
+  # A failed hostname -i has logged its own warning above.
+  log "WARNING: No IPv4 address was registered: hostname -i listed none outside loopback, so ${SERVICE_NAME}_ip.txt was not written"
 fi
+{% if service_mtu %}
+
+# The service's network.mtu goes on the interface that holds its own
+# panther_network address (SERVICE_IP), which is not always eth0.
+# Only the container end of the veth changes: an mtu above the bridge's (1500 by
+# default) is set here, but frames larger than the bridge MTU are dropped on the
+# host side.
+# With enable_ipv6, an mtu below 1280 removes IPv6 from the interface (the
+# kernel's IPv6 minimum).
+if [ -z "$SERVICE_IP" ]; then
+  log "WARNING: No service address was registered; MTU {{ service_mtu }} not set, continuing"
+elif ! command -v ip >/dev/null 2>&1; then
+  log "WARNING: ip (iproute2) not found; MTU {{ service_mtu }} not set, continuing"
+else
+  MTU_IFACE=$(ip -o addr show 2>/dev/null | awk -v ip="$SERVICE_IP" '{ split($4, a, "/"); if (a[1] == ip) { sub(/@.*/, "", $2); print $2; exit } }')
+  if [ -z "$MTU_IFACE" ]; then
+    log "WARNING: No interface holds the service address '${SERVICE_IP}'; MTU {{ service_mtu }} not set, continuing"
+  elif MTU_ERROR=$(ip link set dev "$MTU_IFACE" mtu {{ service_mtu }} 2>&1); then
+    log "Set MTU {{ service_mtu }} on $MTU_IFACE ($SERVICE_IP)"
+  else
+    log "WARNING: Could not set MTU {{ service_mtu }} on $MTU_IFACE (${MTU_ERROR}); continuing"
+  fi
+fi
+{% endif %}
 
 # Ensure SSL keylog file exists for collection in artifacts directory
 if [ -n "$SSLKEYLOGFILE" ]; then
@@ -501,9 +725,15 @@ log "Created default stdout/stderr log files"
 execute_with_error_tracking() {
   local phase="$1"
   local cmd="$2"
+  # The command's place in its phase, or the name of one of this script's own
+  # checks, whose records then stand beside those of the phase's commands
   local cmd_num="$3"
   local is_multiline="$4"
   local is_critical="$5"
+{% if hides_commands %}
+  # $6 is the command as the log shows it, when it carries a secret. No variable
+  # holds it: the command could have one of that name.
+{% endif %}
 
   # Use phase-specific directory for output files
   local phase_dir="/app/logs/$(echo "$phase" | tr '[:upper:]' '[:lower:]' | tr '_' '-')"
@@ -516,23 +746,40 @@ execute_with_error_tracking() {
   local cmd_env_file="$phase_dir/cmd-$cmd_num-env.env"
 
   # Save current environment to a file for reference
-  env > "$cmd_env_file"
+  # Placeholders hide what must not show there: a first env gives one to each
+  # such variable that is set, and sed puts one in place of an address's user name
+  # and password. The command keeps the values. Without sed the file stays empty
+  # and the script goes on, also after a set -e
+  {{ environment_dump }} > "$cmd_env_file" || :
 
   # Append command header to phase stdout
   echo "" >> "$phase_stdout"
   echo "=== Command $cmd_num ===" >> "$phase_stdout"
-  echo "[$(date '+%Y-%m-%d %H:%M:%S')] Starting execution of $cmd" >> "$phase_stdout"
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] Starting execution of {{ "${6:-$cmd}" if hides_commands else "$cmd" }}" >> "$phase_stdout"
   echo "Is Multiline: $is_multiline" >> "$phase_stdout"
   echo "Is Critical: $is_critical" >> "$phase_stdout"
   echo "----------------------------------------" >> "$phase_stdout"
 
+{% if hides_commands %}
+  # bash would trace this command there, had the tracing not been turned off for
+  # it: write the one line that says what ran
+  if [[ "${PANTHER_HIDDEN_XTRACE:-}" == *x* ]] &&
+    [[ "$is_multiline" == "true" || "$(declare -p SHELLOPTS)" == "declare -rx "* ]]; then
+    echo "+ $(printf '%s' "${6:-$cmd}" | tr '\n' ' ')" >> "$phase_stderr"
+  fi
+  # The command that eval runs must not see that text as its own $6
+  if [ "$#" -gt 5 ]; then set -- "${@:1:5}"; fi
+
+{% endif %}
   # Execute the command and capture output to phase files
   if [ "$is_multiline" = "true" ]; then
     # For multiline commands, use eval
     eval "$cmd" >> "$phase_stdout" 2>> "$phase_stderr"
   else
-    # For single line commands, use bash -c
-    bash -c "source $cmd_env_file; source  ~/.bashrc; $cmd" >> "$phase_stdout" 2>> "$phase_stderr"
+    # For single line commands, use bash -c. The child bash inherits each exported
+    # variable and function. The environment file saved above is not read back:
+    # env prints values unquoted, so bash would run parts of them.
+    bash -c "source  ~/.bashrc; $cmd" >> "$phase_stdout" 2>> "$phase_stderr"
   fi
   local status=$?
 
@@ -558,17 +805,17 @@ execute_with_error_tracking() {
 
 # Execute pre-compilation setup commands
 log "Executing pre-compilation commands..."
-{{ execute_command_phase(structured_commands.get("pre_compile_cmds") if structured_commands else [], "PRE_COMPILE") }}
+{{ execute_command_phase(structured_commands.get("pre_compile_cmds") if structured_commands else [], "PRE_COMPILE", (hidden_commands or {}).get("pre_compile_cmds")) }}
 
 # Execute compilation commands with error checking
 log "Executing compilation commands..."
-{{ execute_command_phase(structured_commands.get("compile_cmds") if structured_commands else [], "COMPILE") }}
+{{ execute_command_phase(structured_commands.get("compile_cmds") if structured_commands else [], "COMPILE", (hidden_commands or {}).get("compile_cmds")) }}
 
 log "Compilation completed successfully."
 
 # Execute post-compilation commands
 log "Executing post-compilation commands..."
-{{ execute_command_phase(structured_commands.get("post_compile_cmds") if structured_commands else [], "POST_COMPILE") }}
+{{ execute_command_phase(structured_commands.get("post_compile_cmds") if structured_commands else [], "POST_COMPILE", (hidden_commands or {}).get("post_compile_cmds")) }}
 
 # Signal service readiness for coordination
 mkdir -p /app/coordination
@@ -582,18 +829,13 @@ log "Service $SERVICE_NAME ready - signaled to coordination volume"
 # (see __add_wait_for_testers method in base_network_environment.py)
 log "Service coordination handled by service manager - proceeding to pre-run commands"
 
-# Old dependency waiting logic - commented out in favor of coordination system
-# {% if additional_param.service_targets %}
-# log "This service depends on: {{ additional_param.service_targets }}"
-# wait_for_dependency "{{ additional_param.service_targets }}" "{{ additional_param.service_port | default(4443) }}" || {
-#   log "ERROR: Failed to connect to dependency {{ additional_param.service_targets }}"
-#   exit 1
-# }
-# {% endif %}
-
 # Execute pre-run commands
 log "Executing pre-run commands..."
-{{ execute_command_phase(structured_commands.get("pre_run_cmds") if structured_commands else [], "PRE_RUN") }}
+# Every wrapper write runs in the pre-run phase: remove the wrapper file an earlier
+# run left in a reused log directory, so it neither wraps this run nor makes the
+# first write warn that it replaces a wrapper.
+rm -f "/app/logs/{{additional_param.service_name}}_exec_env_wrappers.txt"
+{{ execute_command_phase(structured_commands.get("pre_run_cmds") if structured_commands else [], "PRE_RUN", (hidden_commands or {}).get("pre_run_cmds")) }}
 
 # Execution environment wrapper file (created by execution environments if needed)
 WRAPPER_FILE="/app/logs/{{additional_param.service_name}}_exec_env_wrappers.txt"
@@ -617,7 +859,13 @@ mkdir -p "$RUNTIME_DIR"
 log "Created runtime phase directory: $RUNTIME_DIR"
 
 pwd > "$RUNTIME_DIR/current_dir_during_exec.log"
-{% if structured_commands and structured_commands.get("run_cmd")%}
+{# A service has nothing to run when it has no run command, when the command's
+   program name is blank, or when its manager renders no run command and
+   ServiceManagerMixin.generate_run_command answers with its echo stand-in. #}
+{% set run_command = (structured_commands or {}).get("run_cmd") or {} %}
+{% set run_program = run_command.command_binary | default("", true) | string | trim %}
+{% set is_stand_in = run_program == "echo" and run_command.command_args == "No run command implemented" %}
+{% if run_program and not is_stand_in %}
 {% if structured_commands.get("run_cmd").working_dir %}
 cd "{{ structured_commands.get("run_cmd").working_dir }}" || {
   log "Failed to change to directory: {{ structured_commands.get("run_cmd").working_dir }}"
@@ -625,56 +873,132 @@ cd "{{ structured_commands.get("run_cmd").working_dir }}" || {
 }
 {% endif %}
 
+# resolve_hostname names in this file each service whose decimal or hex address
+# it cannot read. It starts empty here, before the run command's environment is
+# exported, so the lookups in that environment and in the command count, not
+# those of an earlier phase.
+UNRESOLVED_ADDRESSES="/app/logs/{{additional_param.service_name}}_unresolved_addresses.txt"
+: > "$UNRESOLVED_ADDRESSES"
+
 {% if structured_commands.get("run_cmd").environment %}
 # Set environment variables for the run command
-{% for key, value in structured_commands.get("run_cmd").environment.items() %}
-export {{ key }}={{ value }}
+{# One that names itself adds to the service's value. When the service sets #}
+{# it by the same text and set_environment exported it, it is not exported #}
+{# again: the same text is never added twice, whatever value a name behind #}
+{# it has here. #}
+{% set run_environment = structured_commands.get("run_cmd").environment %}
+{% set own = additional_param.environments or {} %}
+{% set circle = service_environment.names_in_a_circle(own).split() %}
+{% for key in service_environment.export_order(run_environment).split() if key not in (unexportable_names or []) %}
+{% if not (key in circle and own[key] | string == run_environment[key] | string and key not in (compose_file_environment_keys or [])) %}
+export {{ key }}="{{ run_environment[key] | export_text }}"
+{% endif %}
 {% endfor %}
 {% endif %}
 
 # Check dynamic linker and runtime availability
 ldd {{ structured_commands.get("run_cmd").command_binary }} >> "$RUNTIME_DIR/ldd_output.log" 2>> "$RUNTIME_DIR/ldd_error.log"
-execute_with_error_tracking "PRE_RUN" "ldd {{ structured_commands.get("run_cmd").command_binary }}" "1" "false" "true" || {
+execute_with_error_tracking "PRE_RUN" "ldd {{ structured_commands.get("run_cmd").command_binary }}" "ldd" "false" "true" || {
   log "ERROR: ldd command failed, exiting"
   exit 1
 }
 # Check uname for architecture compatibility
 uname -m >> "$RUNTIME_DIR/uname_output.log" 2>> "$RUNTIME_DIR/uname_error.log"
-execute_with_error_tracking "PRE_RUN" "uname -m" "2" "false" "true" || {
+execute_with_error_tracking "PRE_RUN" "uname -m" "uname" "false" "true" || {
   log "ERROR: uname command failed, exiting"
   exit 1
 }
 
 # Prepare command and execute it
-# Handle both string and list command_args
+# Handle both string and list command_args. The command goes into a
+# double-quoted assignment with its backslashes, double quotes and backticks
+# escaped: the assignment expands only $, such as a $(resolve_hostname ...)
+# placeholder, even inside the command's single quotes, and keeps the rest,
+# quotes included, for bash -c, which alone splits the command into words.
+# A newline still in the command (one in the binary or in a list argument; the
+# command processor deletes those of a string argument) is a space here, so
+# bash -c runs one command.
+{% if run_shown %}
+{{ trace_off() }}
+{% endif %}
 {% set cmd_args = structured_commands.get("run_cmd").command_args %}
 {% if cmd_args is string %}
-FULL_CMD="{{ structured_commands.get("run_cmd").command_binary }} {{ cmd_args }}"
+FULL_CMD="{{ shell_expanded_line(structured_commands.get("run_cmd").command_binary) }} {{ shell_expanded_line(cmd_args) }}"
 {% elif cmd_args is iterable and cmd_args is not string %}
-FULL_CMD="{{ structured_commands.get("run_cmd").command_binary }} {{ cmd_args | join(' ') }}"
+FULL_CMD="{{ shell_expanded_line(structured_commands.get("run_cmd").command_binary) }} {{ shell_expanded_line(cmd_args | join(' ')) }}"
 {% else %}
-FULL_CMD="{{ structured_commands.get("run_cmd").command_binary }}"
+FULL_CMD="{{ shell_expanded_line(structured_commands.get("run_cmd").command_binary) }}"
 {% endif %}
-FULL_CMD="$(echo "$FULL_CMD" | xargs)"  # Trim whitespace
+# Trim the whitespace around the command; its quotes stay for bash -c.
+FULL_CMD="${FULL_CMD#"${FULL_CMD%%[![:space:]]*}"}"
+FULL_CMD="${FULL_CMD%"${FULL_CMD##*[![:space:]]}"}"
+{% if run_shown %}
+# The command as the log lines show it: a secret in it is masked, and a variable
+# or a $(...) stays as written. What is done to FULL_CMD below is done to it too.
+# The names of the shown texts start with PANTHER_: the run command would see one
+# in place of a variable of the same name that the service exports.
+PANTHER_SHOWN_CMD="{{ shell_literal(run_shown) }}"
+{% endif %}
+{% set full_text = "$PANTHER_SHOWN_CMD" if run_shown else "$FULL_CMD" %}
+{% set wrapped_text = "$PANTHER_WRAPPED_SHOWN" if run_shown else "$WRAPPED_CMD" %}
 
 # Resolve hostnames to IPs for better compatibility
-# This helps with applications that have DNS resolution issues in Docker
-# Match any service pattern: *_server, *_client, *_tester, *_iut
-while [[ "$FULL_CMD" =~ ([a-zA-Z][a-zA-Z0-9_-]*_(server|client|tester|iut)) ]]; do
-  SERVICE_HOSTNAME="${BASH_REMATCH[0]}"
-  SERVICE_IP=$(resolve_hostname "$SERVICE_HOSTNAME")
-  if [ -n "$SERVICE_IP" ] && [ "$SERVICE_IP" != "$SERVICE_HOSTNAME" ]; then
-    FULL_CMD="${FULL_CMD//$SERVICE_HOSTNAME/$SERVICE_IP}"
-    log "Replaced hostname '$SERVICE_HOSTNAME' with IP '$SERVICE_IP' in command"
-  else
-    # If we can't resolve, break to avoid infinite loop
-    log "WARNING: Could not resolve hostname '$SERVICE_HOSTNAME', keeping it in command"
-    break
+# This helps with applications that have DNS resolution issues in Docker.
+# Only the experiment's own services whose names end in _server, _client,
+# _tester or _iut are rewritten, and only where a name stands as a host: after
+# the start, whitespace, =, @, a quote or ://, and before the end, whitespace,
+# :, / or a quote.
+# - A binary given by an absolute path or a ./ path is kept, and so is one whose
+#   name is no service name (a bare binary named exactly like a service is
+#   rewritten), and a name inside an absolute path, after a / (unless =, @ or a
+#   quote stands right before it).
+# - A name before a / is at a host position, so any relative path whose first
+#   part is a service name, such as picoquic_server/qlog, is rewritten, a
+#   binary's path included (picoquic_server/run runs as <address>/run).
+# - A name after a comma, a [ or a : that does not start :// is kept, and so is
+#   a name before a comma or a ]: a host list (a_server,b_server), a bracketed
+#   host ([a_server]:4443) and the second host of host:host keep their names.
+# A name is resolved only when it stands as a host, and one that does not
+# resolve is kept while the others are still rewritten.
+HOST_NAMES=({% for service in services or [] %} "{{ shell_literal(service.service_name) }}"{% endfor %})
+for HOST_NAME in "${HOST_NAMES[@]}"; do
+  [[ "$HOST_NAME" =~ ^[a-zA-Z][a-zA-Z0-9_-]*_(server|client|tester|iut)$ ]] || continue
+  # The command is read with a space added at each end, so its start and its
+  # end are whitespace too.
+  HOST_AT="([[:space:]=@\"']|://)${HOST_NAME}([[:space:]:/\"'])"
+  [[ " $FULL_CMD " =~ $HOST_AT ]] || continue
+  HOST_IP=$(resolve_hostname "$HOST_NAME")
+  if [ -z "$HOST_IP" ] || [ "$HOST_IP" == "$HOST_NAME" ]; then
+    log "WARNING: Could not resolve hostname '$HOST_NAME', keeping it in command"
+    continue
   fi
+  # Each match is replaced where it stands, left to right. The character after
+  # the name stays in the text still to read, since it may start the next match.
+{% for name in (["FULL_CMD", "PANTHER_SHOWN_CMD"] if run_shown else ["FULL_CMD"]) %}
+  HOST_REST=" ${{ name }} "
+  {{ name }}=""
+  while [[ "$HOST_REST" =~ $HOST_AT ]]; do
+    HOST_MATCH="${BASH_REMATCH[0]}"
+    HOST_BEFORE="${HOST_REST%%"$HOST_MATCH"*}"
+    {{ name }}+="${HOST_BEFORE}${BASH_REMATCH[1]}${HOST_IP}"
+    HOST_REST="${BASH_REMATCH[2]}${HOST_REST#*"$HOST_MATCH"}"
+  done
+  {{ name }}+="$HOST_REST"
+  {{ name }}="${{ "{" }}{{ name }}# }"
+  {{ name }}="${{ "{" }}{{ name }}% }"
+{% endfor %}
+  log "Replaced hostname '$HOST_NAME' with IP '$HOST_IP' in command"
 done
 
 # Execute the command if available
-if [[ -z "$FULL_CMD" ]]; then
+if [[ -s "$UNRESOLVED_ADDRESSES" ]]; then
+  # The command would carry a service name where a decimal or hex address
+  # belongs, which a tester reads as address 0, so it is not run. -667, like
+  # -666, is no status a command returns; the entrypoint exits with it as 101.
+  UNRESOLVED_NAMES=$(sort -u "$UNRESOLVED_ADDRESSES" | tr '\n' ' ')
+  log "ERROR: Could not resolve the decimal or hex address of ${UNRESOLVED_NAMES% }; the run command is not run"
+  RUN_STATUS=-667
+elif [[ -z "$FULL_CMD" ]]; then
   log "WARNING: No command to run, skipping execution"
   RUN_STATUS=-666
 else
@@ -684,15 +1008,27 @@ else
     EXEC_ENV_WRAPPERS=$(cat "$WRAPPER_FILE" 2>/dev/null || echo "")
   fi
 
-  {% if structured_commands.get("run_cmd").timeout %}
-  log "Setting timeout for main command: {{ structured_commands.get("run_cmd").timeout }} seconds"
-  FULL_CMD="timeout {{ structured_commands.get("run_cmd").timeout }} $FULL_CMD"
-  {% endif %}
-
   if [[ -n "$EXEC_ENV_WRAPPERS" ]]; then
     # Validate wrapper binary exists before attempting to use it
+    # awk gives the first word of every line, so a wrapper of two lines names no
+    # program and is left out: its second line would run the service on its own,
+    # outside the run timeout.
     WRAPPER_BINARY=$(echo "$EXEC_ENV_WRAPPERS" | awk '{print $1}')
-    if ! command -v "$WRAPPER_BINARY" >/dev/null 2>&1; then
+    if [[ "$WRAPPER_BINARY" == "timeout" ]] && command -v timeout >/dev/null 2>&1; then
+      # A wrapper with its own time limit starts with "timeout N": the program to
+      # look up is the word after it. When either word holds a character the shell
+      # reads, such as "$@", ~/gdb or a quoted path, nothing behind timeout is
+      # looked up. The list leaves out the parenthesis: behind a plain limit bash
+      # refuses one that stands bare. The words end at blanks, also when the
+      # service sets IFS.
+      IFS=$' \t\n' read -r -a WRAPPER_WORDS <<< "$EXEC_ENV_WRAPPERS"
+      SHELL_CHARACTER='["'\''`$\\~*?{;&|<>[]'
+      if [[ "${WRAPPER_WORDS[1]:-}" == [0-9]* && "${WRAPPER_WORDS[1]:-}" != *$SHELL_CHARACTER* &&
+        -n "${WRAPPER_WORDS[2]:-}" && "${WRAPPER_WORDS[2]:-}" != *$SHELL_CHARACTER* ]]; then
+        WRAPPER_BINARY="${WRAPPER_WORDS[2]}"
+      fi
+    fi
+    if ! command -v -- "$WRAPPER_BINARY" >/dev/null 2>&1; then
       log "WARNING: Wrapper binary '$WRAPPER_BINARY' not found. Falling back to direct execution."
       EXEC_ENV_WRAPPERS=""
     fi
@@ -703,23 +1039,139 @@ else
     # Split the wrapper into setup and trace parts
     log "Running command with execution environment wrappers"
     log "Wrapper: $EXEC_ENV_WRAPPERS"
-    log "Main command: $FULL_CMD"
+    log "Main command: {{ full_text }}"
     echo "Execution environment wrappers applied: $EXEC_ENV_WRAPPERS" >> /app/logs/{{additional_param.service_name}}_exec_env_wrapping.log
-    echo "Main command: $FULL_CMD" >> /app/logs/{{additional_param.service_name}}_exec_env_wrapping.log
+    echo "Main command: {{ full_text }}" >> /app/logs/{{additional_param.service_name}}_exec_env_wrapping.log
 
     # Properly substitute "$@" in wrapper with the actual command
     # Use simple bash string replacement to avoid sed escaping issues
     WRAPPED_CMD="${EXEC_ENV_WRAPPERS}"
+    # bash >= 5.2 (patsub_replacement) would expand an "&" in $FULL_CMD here; the images built on ubuntu:20.04 run its bash 5.0, which does not.
     WRAPPED_CMD="${WRAPPED_CMD//\"\$@\"/$FULL_CMD}"
+{% if run_shown %}
+    PANTHER_WRAPPED_SHOWN="${EXEC_ENV_WRAPPERS//\"\$@\"/$PANTHER_SHOWN_CMD}"
+{% endif %}
 
     # Debug: log the substitution result
     log "Before substitution: $EXEC_ENV_WRAPPERS"
-    log "After substitution: $WRAPPED_CMD"
-    echo "Wrapped command after substitution: $WRAPPED_CMD" >> /app/logs/{{additional_param.service_name}}_exec_env_wrapping.log
+    log "After substitution: {{ wrapped_text }}"
+    echo "Wrapped command after substitution: {{ wrapped_text }}" >> /app/logs/{{additional_param.service_name}}_exec_env_wrapping.log
   else
     WRAPPED_CMD="$FULL_CMD"
-    log "Running command: $WRAPPED_CMD"
+{% if run_shown %}
+    PANTHER_WRAPPED_SHOWN="$PANTHER_SHOWN_CMD"
+{% endif %}
   fi
+
+  {% if structured_commands.get("run_cmd").timeout %}
+  # The run timeout bounds the whole command, wrapper included: a wrapper's "$@"
+  # receives the bare service command, so the wrapper runs the service itself.
+  # timeout receives the value as one quoted word, without the spaces and tabs
+  # around it, so it reads or refuses the value whole; the status check below
+  # compares the run time with the compose environment's reading of that same
+  # word. The "Setting timeout" line and the status check's lines write a newline
+  # in the value as a space; the "Running command" line shows it as it stands.
+  log "Setting timeout for main command: {{ shell_literal(run_timeout.full_text | replace('\n', ' ')) }}"
+  WRAPPED_CMD="timeout {{ shell_literal(run_timeout.shell_word) }} $WRAPPED_CMD"
+{% if run_shown %}
+  PANTHER_WRAPPED_SHOWN="timeout {{ shell_literal(run_timeout.shell_word) }} $PANTHER_WRAPPED_SHOWN"
+{% endif %}
+  if [[ -n "$EXEC_ENV_WRAPPERS" ]]; then
+    echo "Wrapped command under the run timeout: {{ wrapped_text }}" >> /app/logs/{{additional_param.service_name}}_exec_env_wrapping.log
+  fi
+  {% endif %}
+  {% if stops_on_request %}
+  # PANTHER may end the test while the command still runs, and the tool the
+  # command runs under writes its reports only once it ends. PANTHER then sends
+  # USR1 to this script, which ends the command as its run timeout would and goes
+  # on to the post-run commands. Each line about it starts with $STOP_LINE.
+  STOP_LINE="PANTHER's stop request:"
+  STOP_REQUESTED=""
+  STOP_SENT=""
+  STOP_IN_WAIT=""
+  CMD_PID=""
+  # The tool's program when the image has none: the command runs without it
+  MISSING_TOOL=""
+  [[ -n "$EXEC_ENV_WRAPPERS" ]] || MISSING_TOOL="${WRAPPER_BINARY:-}"
+  # Succeed when process $1 is a timeout command that catches SIGALRM (signal
+  # 14, bit 0x2000 of the mask: the 2 of its fourth hex digit from the end), as
+  # GNU timeout does: the signal its own clock sends it. Another timeout command
+  # may run the program in its own place.
+  ends_on_alarm() {
+    local state
+    state=$(sed -n -e 's/^Name:[[:space:]]*//p' -e 's/^SigCgt:[[:space:]]*//p' "/proc/$1/status" 2>/dev/null)
+    [[ "$state" == "timeout"$'\n'*[2367abef]??? ]]
+  }
+  # Leave the command's output files as they stood at the request, so that what
+  # a stopped command says last is not read as an error of the test. The command
+  # goes on writing in the files beside them, which hold its whole output. A copy
+  # gets the file's name once it is whole; without one the file stays in place.
+  set_output_aside() {
+    local file whole
+    for file in "$STDOUT_FILE" "$STDERR_FILE"; do
+      whole="${file%.log}_to_the_end.log"
+      [[ -f "$file" && ! -e "$whole" ]] || continue
+      if cp "$file" "$file.copy" && mv "$file" "$whole"; then
+        mv "$file.copy" "$file" && continue
+        mv "$whole" "$file"
+      fi
+      rm -f "$file.copy"
+      log "$STOP_LINE no copy of $file could be made: it goes on growing"
+    done
+  }
+  pass_the_stop_on() {
+    local tries=0
+    if [[ -n "$MISSING_TOOL" ]]; then
+      log "$STOP_LINE no report: the image has no '$MISSING_TOOL', so the command was started without it"
+      return
+    fi
+    # The timeout command may still be starting
+    while kill -0 "$CMD_PID" 2>/dev/null; do
+      if ends_on_alarm "$CMD_PID"; then
+        set_output_aside
+        log "$STOP_LINE passed on to the command"
+        STOP_SENT=yes
+        kill -ALRM "$CMD_PID"
+        return
+      fi
+      tries=$((tries + 1))
+      if [[ $tries -gt 20 ]]; then
+        log "$STOP_LINE not passed on: no timeout command that catches SIGALRM runs the command"
+        return
+      fi
+      sleep 0.1
+    done
+    log "$STOP_LINE the command had already ended"
+  }
+  on_stop_request() {
+    # Any request interrupts the wait below, a second one too
+    STOP_IN_WAIT=yes
+    [[ -z "$STOP_REQUESTED" ]] || return
+    STOP_REQUESTED=yes
+    # Without a process yet, the request is passed on once there is one
+    [[ -z "$CMD_PID" ]] || pass_the_stop_on
+  }
+  # The container of a stopped command stays up as long as the run timeout would
+  # have let the command run, so its state is the one of a command that runs.
+  on_exit() {
+    local status=$?
+    if [[ -n "$STOP_REQUESTED" ]]; then
+      log "$STOP_LINE done"
+      if [[ -n "$STOP_SENT" ]]; then
+        {% if run_timeout and run_timeout.state == "armed" %}
+        local left=$(( RUN_START + {{ run_timeout.threshold_ms }} - $(run_clock_ms) ))
+        [[ $left -le 0 ]] || sleep $(( (left + 999) / 1000 ))
+        {% else %}
+        while sleep 3600; do :; done
+        {% endif %}
+      fi
+    fi
+    exit "$status"
+  }
+  trap on_stop_request USR1
+  trap on_exit EXIT
+  {% endif %}
+  log "Running command: {{ wrapped_text }}"
 
   # Use runtime phase directory for main command output
   # Use service-specific output redirections if available
@@ -734,7 +1186,7 @@ else
   # Initialize runtime log files
   echo "[$(date '+%Y-%m-%d %H:%M:%S')] === Starting RUNTIME phase ===" > "$STDOUT_FILE"
   echo "[$(date '+%Y-%m-%d %H:%M:%S')] === Starting RUNTIME phase ===" > "$STDERR_FILE"
-  echo "Command: $WRAPPED_CMD" >> "$STDOUT_FILE"
+  echo "Command: {{ wrapped_text }}" >> "$STDOUT_FILE"
   echo "----------------------------------------" >> "$STDOUT_FILE"
 
   log "Output will be redirected to: stdout=$STDOUT_FILE, stderr=$STDERR_FILE"
@@ -744,39 +1196,161 @@ else
     READY_FILE="/app/coordination/server_ready_{{additional_param.service_name}}"
   fi
 
+  # The status check below reads the command's run time to tell the run timeout
+  # from an earlier 124 or 137. run_clock_ms reads the clock in milliseconds, or
+  # in whole seconds where date has no %N: one that prints %N as it is, or
+  # drops it and prints a number below any time in nanoseconds since 2001.
+  # date reads the wall clock, not a monotonic one: a clock step during the run,
+  # such as an NTP correction or a resumed VM, moves the run time by its size.
+  run_clock_ms() {
+    local now
+    now=$(date +%s%N)
+    if [[ "$now" == *[!0-9]* || "$now" -lt 1000000000000000000 ]]; then
+      now=$(( $(date +%s) * 1000000000 ))
+    fi
+    echo $(( now / 1000000 ))
+  }
+  # The run time starts here, before setsid and timeout start the command, and
+  # ends once wait returns, so it also counts the milliseconds those steps take:
+  # a 124 or 137 that ends the command that close before the run timeout is
+  # still called the run timeout. For a server, wait starts only after the
+  # readiness wait below, which runs on after the server exits: the wait notes
+  # when it first finds the server process gone (RUN_END_NOTED), at most one
+  # pause late, and the run time ends there. A server still running when the
+  # wait ends, or once its port is ready, ends its run time when wait returns.
+  RUN_START=$(run_clock_ms)
+  RUN_END_NOTED=""
+{% if run_shown %}
+  # The one line that says what runs, where bash would trace it
+  if [[ "${PANTHER_HIDDEN_XTRACE:-}" == *x* && "$(declare -p SHELLOPTS)" == "declare -rx "* ]]; then
+    echo "+ $PANTHER_WRAPPED_SHOWN" >> "$STDERR_FILE"
+  fi
+{% endif %}
   # Replace shell with target to get correct PID & signal handling
   setsid bash -c "$WRAPPED_CMD" >> "$STDOUT_FILE" 2>> "$STDERR_FILE" &
   CMD_PID=$!
+{% if stops_on_request %}
+  if [[ -n "$STOP_REQUESTED" && -z "$STOP_SENT" ]]; then
+    pass_the_stop_on
+  fi
+{% endif %}
+{% if run_shown %}
+{{ trace_on("  ") }}
+{% endif %}
 
   if [[ "${ROLE:-}" == "server" ]]; then
-    # Wait for server to actually start listening before signaling ready
+    # Wait for server to actually start listening before signaling ready: a
+    # TCP socket listening on the port, or an unconnected UDP socket bound to
+    # it, on an address other than loopback, as the kernel's socket tables
+    # show them (port_bound). A listener bound only to loopback does not
+    # count, since a client in another container cannot reach it; one bound
+    # only to the container's own address counts. The wait does not stop
+    # when the server process exits, since a launcher may start a daemon and
+    # exit before the daemon listens: a daemon that opens the port during the
+    # wait gets the ready signal. When neither check finds the port by the
+    # end of the wait and the server process has exited, no ready signal is
+    # written, whatever the process left running: a daemon that listens on
+    # another port, or one the checks cannot see, gets none, and its client's
+    # wait for the signal runs out. A server process that still runs at the
+    # end of the wait gets the signal anyway.
     READY_WAIT=0
+    SERVER_LISTENING=0
     while [ $READY_WAIT -lt 120 ]; do
-      if nc -z localhost ${PORT:-4443} 2>/dev/null; then
-        log "Server port ${PORT:-4443} is open"
+{% if stops_on_request %}
+      [[ -z "$STOP_SENT" ]] || break
+{% endif %}
+      # The wait runs on after the server exits: note when the command ended.
+      if [[ -z "$RUN_END_NOTED" ]] && ! kill -0 "$CMD_PID" 2>/dev/null; then
+        RUN_END_NOTED=$(run_clock_ms)
+      fi
+      if port_bound tcp "${PORT:-4443}" /proc/net/tcp /proc/net/tcp6; then
+        log "Server TCP port ${PORT:-4443} is listening"
+        SERVER_LISTENING=1
+        break
+      fi
+      if port_bound udp "${PORT:-4443}" /proc/net/udp /proc/net/udp6; then
+        log "Server UDP port ${PORT:-4443} is bound"
+        SERVER_LISTENING=1
         break
       fi
       sleep 0.5
       READY_WAIT=$((READY_WAIT + 1))
     done
-    if [ $READY_WAIT -ge 120 ]; then
-      log "WARNING: Server port readiness check timed out after 60s, signaling ready anyway"
+{% if stops_on_request %}
+    if [ $SERVER_LISTENING -eq 0 ] && [[ -n "$STOP_SENT" ]]; then
+      log "$STOP_LINE it came before port ${PORT:-4443} was ready; no ready signal written"
+    elif [ $SERVER_LISTENING -eq 0 ] && ! kill -0 "$CMD_PID" 2>/dev/null; then
+{% else %}
+    if [ $SERVER_LISTENING -eq 0 ] && ! kill -0 "$CMD_PID" 2>/dev/null; then
+{% endif %}
+      log "ERROR: Server process $CMD_PID has exited and port ${PORT:-4443} never became ready; no ready signal written to $READY_FILE"
+    else
+      if [ $READY_WAIT -ge 120 ]; then
+        log "WARNING: Server port readiness check timed out after 60s, signaling ready anyway"
+      fi
+      printf 'server_ready' >"$READY_FILE"
+      log "Server ready signal written to $READY_FILE"
     fi
-    printf 'server_ready' >"$READY_FILE"
-    log "Server ready signal written to $READY_FILE"
   fi
+{% if stops_on_request %}
+  # A stop request interrupts wait, which then returns above 128 at once:
+  # wait again for the command itself
+  while :; do
+    STOP_IN_WAIT=""
+    wait "$CMD_PID"
+    RUN_STATUS=$?
+    [[ -n "$STOP_IN_WAIT" && $RUN_STATUS -gt 128 ]] || break
+  done
+{% else %}
   wait "$CMD_PID"
   RUN_STATUS=$?
+{% endif %}
 fi
+{% if run_shown %}
+# A command that was not started has not turned the tracing on again
+{{ trace_on() }}
+{% endif %}
 {% else %}
-# If no run command is defined, set RUN_STATUS to -666
+# The service has nothing to run: no run command, one with a blank program
+# name, or the stand-in of a manager that renders none. No directory is changed
+# and no program is checked with ldd. -666 is no status a command returns; the
+# status check below names it, and the entrypoint exits with it as 102.
 RUN_STATUS=-666
 log "No run command defined, skipping execution"
 {% endif %}
 # Check command exit status
+{% if stops_on_request %}
+if [[ -n "${STOP_SENT:-}" ]]; then
+  log "$STOP_LINE the command ended with status $RUN_STATUS"
+elif [[ $RUN_STATUS -ne 0 ]]; then
+{% else %}
 if [[ $RUN_STATUS -ne 0 ]]; then
+{% endif %}
   if [[ $RUN_STATUS -eq 124 || $RUN_STATUS -eq 137 ]]; then
-    log "WARNING: Command timed out after {{ (structured_commands.get("run_cmd").timeout if structured_commands and structured_commands.get("run_cmd") and structured_commands.get("run_cmd").timeout else "unknown") }} seconds"
+{% if run_timeout and run_timeout.state != "disabled" %}
+    # The run timeout ends the command with 124 once it has run that long; an
+    # inner timeout, such as a wrapper's own, or a SIGKILL ends it with 124 or 137
+    # earlier. The run time runs from the start to where the server readiness
+    # wait noted the command's end, or else to now, both read in milliseconds.
+    RUN_END=${RUN_END_NOTED:-$(run_clock_ms)}
+    RUN_ELAPSED_MS=$(( RUN_END - RUN_START ))
+    RUN_ELAPSED=$(( RUN_ELAPSED_MS / 1000 ))
+    # The run timeout in milliseconds, as the compose environment's run-timeout
+    # reader reads the value timeout was given: decimal, hex or inf, with its s,
+    # m, h or d suffix applied. Empty for inf or a duration no run reaches, and
+    # for a value timeout refuses, since timeout then exits 125 without running
+    # the command and no 124 or 137 comes from it.
+    RUN_TIMEOUT_MS={{ run_timeout.threshold_ms if run_timeout.state == "armed" else "" }}
+    if [[ -n "$RUN_TIMEOUT_MS" && $RUN_ELAPSED_MS -ge $RUN_TIMEOUT_MS ]]; then
+      log "WARNING: Command timed out after {{ shell_literal(run_timeout.full_text | replace('\n', ' ')) }}"
+    else
+      log "WARNING: Command ended with status $RUN_STATUS after $RUN_ELAPSED s, before the run timeout ({{ shell_literal(run_timeout.short_text | replace('\n', ' ')) }}): an inner timeout or a SIGKILL"
+    fi
+{% elif run_timeout %}
+    log "WARNING: Command ended with status $RUN_STATUS (run timeout {{ shell_literal(run_timeout.text | replace('\n', ' ')) }} sets none): an inner timeout or a SIGKILL"
+{% else %}
+    log "WARNING: Command ended with status $RUN_STATUS (no run timeout set): an inner timeout or a SIGKILL"
+{% endif %}
   elif [[ $RUN_STATUS -eq 139 ]]; then
     log "ERROR: Command terminated by signal (segmentation fault)"
   elif [[ $RUN_STATUS -eq 1 ]]; then
@@ -789,10 +1363,12 @@ if [[ $RUN_STATUS -ne 0 ]]; then
     log "ERROR: Command terminated by Ctrl+C (SIGINT)"
   elif [[ $RUN_STATUS -eq 255 ]]; then
     log "ERROR: Command failed with exit status 255 (general error)"
-  elif [[ $RUN_STATUS -eq 666 ]]; then
-    log "ERROR: Command failed with exit status 666 (no \"run_cmd\" command defined)"
+  elif [[ $RUN_STATUS -eq -666 ]]; then
+    log "ERROR: Service '{{additional_param.service_name}}' has nothing to run: no command ran"
   elif [[ $RUN_STATUS -eq 143 ]]; then
     log "ERROR: Command terminated by SIGTERM"
+  elif [[ $RUN_STATUS -eq -667 ]]; then
+    log "ERROR: Command not run: a decimal or hex address it needs did not resolve"
   else
     log "ERROR: Command failed with unknown exit status $RUN_STATUS"
   fi
@@ -800,11 +1376,20 @@ fi
 
 # Execute post-run commands
 log "Executing post-run commands..."
-{{ execute_command_phase(structured_commands.get("post_run_cmds") if structured_commands else [], "POST_RUN") }}
+{{ execute_command_phase(structured_commands.get("post_run_cmds") if structured_commands else [], "POST_RUN", (hidden_commands or {}).get("post_run_cmds")) }}
 
-if [[ $RUN_STATUS -eq 0 || $RUN_STATUS -eq -666 ]]; then
+{% if stops_on_request %}
+if [[ -n "${STOP_SENT:-}" ]]; then
+  log "$STOP_LINE service '{{additional_param.service_name}}' entrypoint complete"
+elif [[ $RUN_STATUS -eq 0 ]]; then
+{% else %}
+if [[ $RUN_STATUS -eq 0 ]]; then
+{% endif %}
   log "All commands executed successfully. Service '{{additional_param.service_name}}' entrypoint complete."
 else
-  log "Service '{{additional_param.service_name}}' entrypoint complete with errors (exit code: $RUN_STATUS)."
+  # exit keeps the low eight bits of its status, so -667 and -666 end the
+  # container with 101 and 102: the line names the code the container returns.
+  EXIT_CODE=$(( RUN_STATUS & 255 ))
+  log "Service '{{additional_param.service_name}}' entrypoint complete with errors (exit code: $EXIT_CODE)."
 fi
 exit $RUN_STATUS

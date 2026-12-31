@@ -69,14 +69,12 @@ class ITesterManager(IServiceManager, ABC):
             test_name = getattr(self, "test_to_compile", "unknown")
             self.emit_test_starting(
                 test_id=test_name,
-                test_type=self.service_type,
                 details={
                     "service_name": self.service_name,
                     "service_type": self.service_type,
                 },
             )
 
-            # Run the tests
             results = self._do_run_tests()
 
             # Notify test run completed

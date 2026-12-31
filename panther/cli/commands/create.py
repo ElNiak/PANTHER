@@ -1,9 +1,11 @@
 """Create Command - Plugin and component creation."""
 
+import contextlib
 import json
+import sys
 import traceback
 from pathlib import Path
-from typing import Optional
+from typing import NoReturn, Optional
 
 import click
 from termcolor import colored
@@ -14,15 +16,82 @@ from panther.cli.core.base import (
     handle_errors,
     info_message,
     pass_context_and_setup_logging,
+    result_on_stdout,
     success_message,
-    warning_message,
+)
+from panther.plugins.core.plugin_discovery import is_skipped_plugin_folder
+from panther.tools.plugins.plugin_creator import (
+    PLUGIN_HIERARCHY,
+    PLUGIN_KINDS,
+    find_plugin_folder,
+    get_plugin_destination,
+    missing_dockerfile_message,
+    skipped_folder_message,
 )
 
+# Every subplugin type of every plugin type; the argument's callback checks the pair.
+SUBPLUGIN_TYPES = [kind for kinds in PLUGIN_HIERARCHY.values() for kind in kinds]
 
-@featured_example("panther create plugin service my_service")
+# Each plugin type with its subplugin types, for the help of --with-subplugins.
+_SUBPLUGINS_OF_EACH_TYPE = "; ".join(
+    f"{folder[:-1]}: {', '.join(kinds)}" for folder, kinds in PLUGIN_HIERARCHY.items()
+)
+
+# Every plugin kind of every plugin type; the command checks the pair.
+PLUGIN_KIND_CHOICES = [kind for kinds in PLUGIN_KINDS.values() for kind in kinds]
+
+
+def _check_plugin_name(ctx, param, value):
+    """Refuse a plugin name that is not a Python identifier or that discovery skips.
+
+    The name becomes the plugin's base file, ``<name>.py``, and its class
+    name, so a name such as ``my-svc`` would give a module that does not
+    compile. It also names the plugin's folder, and plugin discovery never
+    looks inside a folder named, for example, ``_probe`` or ``tests``
+    (``is_skipped_plugin_folder``), so that plugin would never be
+    registered. The check runs while Click parses the arguments, so a
+    refused name exits 2 before anything is written.
+    """
+    if not value.isidentifier():
+        raise click.BadParameter(
+            f"{value!r} is not a Python identifier: use letters, digits and "
+            "underscores, not starting with a digit (for example my_plugin)"
+        )
+    if is_skipped_plugin_folder(value):
+        raise click.BadParameter(skipped_folder_message(value))
+    return value
+
+
+def _check_subplugin_type(ctx, param, value):
+    """Refuse a subplugin type that belongs to another plugin type.
+
+    Click processes the positional arguments in order, so ``plugin_type`` is
+    already in ``ctx.params`` here.
+    """
+    plugin_type = ctx.params.get("plugin_type")
+    kinds = PLUGIN_HIERARCHY.get(f"{plugin_type}s", [])
+    if plugin_type and value not in kinds:
+        raise click.BadParameter(
+            f"{value} is not a {plugin_type} subplugin type "
+            f"(choose from {', '.join(kinds)})"
+        )
+    return value
+
+
+def _refuse_usage(ctx, message: str) -> NoReturn:
+    """Print ``message`` as Click prints a usage error, then exit 2.
+
+    The command body runs inside ``handle_errors``, which turns any exception,
+    a ``click.UsageError`` included, into exit 1; ``sys.exit`` passes through.
+    """
+    click.UsageError(message, ctx).show()
+    sys.exit(2)
+
+
+@featured_example("panther create plugin service my_service --protocol quic")
 @click.group()
 def create():
-    r"""Create new plugins and components.
+    """Create new plugins and components.
 
     Powerful plugin and component creation tools for PANTHER development.
     Supports multiple plugin types with intelligent templating and development mode detection.
@@ -37,7 +106,7 @@ def create():
 
     \b
     Plugin Types:
-    🔌 Service: IUT implementations (QUIC, HTTP, etc.)
+    🔌 Service: IUT implementations (QUIC, MiniP, BGP, etc.)
     🌐 Environment: Network and execution environments
     🏗️ Protocol: Protocol-specific testing components
 
@@ -47,11 +116,14 @@ def create():
     🔧 Service: Service plugin configurations
     🌍 Environment: Environment plugin configurations
 
+    \b
     Examples:
-      panther create plugin service my_quic_impl
-      panther create subplugin service picoquic my_variant
-      panther create template experiment --output config.yaml
-    """
+
+    \b
+        panther create plugin service my_quic_impl --protocol quic
+        panther create subplugin service my_quic_impl tester
+        panther create template experiment --output config.yaml
+    """  # noqa: D301
     pass
 
 
@@ -59,7 +131,7 @@ def create():
 @click.argument(
     "plugin_type", type=click.Choice(["service", "environment", "protocol"])
 )
-@click.argument("plugin_name")
+@click.argument("plugin_name", callback=_check_plugin_name)
 @click.option(
     "--dev-mode",
     is_flag=True,
@@ -73,21 +145,34 @@ def create():
 @click.option(
     "--with-subplugins",
     is_flag=True,
-    help="Create plugin with subplugin support structure",
+    help=f"Also create the subplugins of the type ({_SUBPLUGINS_OF_EACH_TYPE})",
 )
 @click.option(
     "--output-dir",
     type=click.Path(exists=False),
-    help="Custom output directory for plugin creation",
+    help="Folder that receives the plugin's folder (default: the plugin directory)",
 )
 @click.option(
     "--template",
-    type=click.Choice(["minimal", "standard", "advanced"]),
+    type=click.Choice(["standard", "advanced"]),
     default="standard",
-    help="Plugin template complexity level",
+    help="Plugin template level (advanced also creates the default subplugins)",
 )
 @click.option(
-    "--force", is_flag=True, help="Force creation even if plugin already exists"
+    "--force",
+    is_flag=True,
+    help="Write the template files into an existing plugin folder",
+)
+@click.option(
+    "--kind",
+    type=click.Choice(PLUGIN_KIND_CHOICES),
+    default=None,
+    help="Kind of plugin, one of its type's kinds (default: the type's first)",
+)
+@click.option(
+    "--protocol",
+    default=None,
+    help="Protocol an iut implements (needed unless --output-dir is given)",
 )
 @pass_context_and_setup_logging
 @handle_errors
@@ -101,8 +186,10 @@ def plugin(
     output_dir: Optional[str],
     template: str,
     force: bool,
+    kind: Optional[str],
+    protocol: Optional[str],
 ):
-    r"""Create a new plugin.
+    """Create a new plugin.
 
     Creates a new plugin with the specified type and name. The plugin will be
     scaffolded with appropriate templates, configuration files, and directory structure.
@@ -114,7 +201,19 @@ def plugin(
     └── protocol    - Protocol-specific components
 
     \b
-    PLUGIN_NAME: Name of the plugin to create
+    PLUGIN_NAME: Name of the plugin to create, a Python identifier (my_plugin)
+
+    \b
+    Kinds (--kind; the first is the default):
+      service      - iut (with --protocol), tester
+      environment  - network_environment, execution_environment
+      protocol     - client_server, peer_to_peer
+
+    \b
+    Destination: <type>s/<kind>/[<protocol>/]<name>/, whose <name>.py
+    plugin discovery imports, under panther/plugins in a checkout and
+    under ~/.panther/plugins when installed (a tester's folder is testers).
+    --output-dir PARENT writes PARENT/<name>/ instead.
 
     \b
     Development Modes:
@@ -124,20 +223,28 @@ def plugin(
 
     \b
     Template Levels:
-    📋 minimal  - Basic structure and essential files
-    🏗️ standard - Complete plugin with common patterns
-    🚀 advanced - Full-featured with advanced integrations
+    🏗️ standard - The plugin's own template files
+    🚀 advanced - Also creates the default subplugins (as --with-subplugins)
 
+    \b
+    --force writes the template files into an existing plugin folder,
+    replacing the files of the same name and keeping every other file.
+
+    \b
     Examples:
-      # Create a standard QUIC service plugin
-      panther create plugin service my_quic_impl
 
-      # Create in development mode with subplugin support
-      panther create plugin service advanced_quic --dev-mode --with-subplugins
+    \b
+        # Create a standard QUIC IUT plugin
+        panther create plugin service my_quic_impl --protocol quic
 
-      # Create advanced environment plugin
-      panther create plugin environment k8s_env --template advanced
-    """
+    \b
+        # Create a tester plugin with subplugin support
+        panther create plugin service my_tester --kind tester --with-subplugins
+
+    \b
+        # Create advanced environment plugin
+        panther create plugin environment k8s_env --template advanced
+    """  # noqa: D301
     info_message(
         f"🔧 Creating {plugin_type} plugin: {colored(plugin_name, 'cyan', attrs=['bold'])}"
     )
@@ -168,21 +275,28 @@ def plugin(
         info_message(f"📁 Output directory: {colored(output_dir, 'blue')}")
 
     try:
-        # Import plugin creator
+        destination = get_plugin_destination(
+            plugin_type, plugin_name, development_mode, kind, protocol, output_dir
+        )
+    except ValueError as e:
+        _refuse_usage(ctx, str(e))
+
+    try:
         from panther.tools.plugins.plugin_creator import create_plugin
 
         # Display progress
         with click.progressbar(length=100, label="Creating plugin") as bar:
             bar.update(20)
 
-            # Create the plugin
             success = create_plugin(
                 plugin_type,
                 plugin_name,
                 in_development_mode=development_mode,
-                create_subplugins=with_subplugins,
+                create_subplugins=with_subplugins or template == "advanced",
                 force_overwrite=force,
-                # Additional parameters based on available API
+                output_dir=output_dir,
+                kind=kind,
+                protocol=protocol,
             )
 
             bar.update(80)
@@ -192,16 +306,18 @@ def plugin(
                 success_message(
                     f"✅ Plugin '{colored(plugin_name, 'green', attrs=['bold'])}' created successfully!"
                 )
+                needs_dockerfile = missing_dockerfile_message(plugin_type, destination)
+                if needs_dockerfile:
+                    # Printed: an info message is only logged
+                    click.echo(f"⚠️  {needs_dockerfile}")
 
                 # Provide next steps
                 info_message("\n📝 Next steps:")
-                info_message(
-                    f"  1. Navigate to plugin directory: cd panther/plugins/{plugin_type}s/{plugin_name}/"
-                )
-                info_message(f"  2. Review generated files and customize as needed")
-                info_message(f"  3. Run tests: pytest tests/")
+                info_message(f"  1. Navigate to plugin directory: cd {destination}")
+                info_message("  2. Review generated files and customize as needed")
+                info_message("  3. Run tests: pytest tests/")
                 if development_mode:
-                    info_message(f"  4. Install in dev mode: pip install -e .")
+                    info_message("  4. Install in dev mode: pip install -e .")
 
                 return 0
             else:
@@ -209,38 +325,43 @@ def plugin(
                 error_message(
                     f"❌ Failed to create plugin '{colored(plugin_name, 'red')}'"
                 )
-                return 1
+                sys.exit(1)
 
     except ImportError as e:
         error_message(f"❌ Plugin creator not available: {e}")
         error_message("💡 Make sure PANTHER plugin tools are properly installed")
-        return 1
+        sys.exit(1)
     except Exception as e:
         error_message(f"❌ Error creating plugin: {e}")
         if ctx.obj.get("debug", False):
             error_message("\n🔍 Full traceback:")
             traceback.print_exc()
-        return 1
+        sys.exit(1)
 
 
 @create.command()
 @click.argument(
     "plugin_type", type=click.Choice(["service", "environment", "protocol"])
 )
-@click.argument("plugin_name")
-@click.argument("subplugin_name")
+@click.argument("plugin_name", callback=_check_plugin_name)
+@click.argument(
+    "subplugin_type",
+    type=click.Choice(SUBPLUGIN_TYPES),
+    callback=_check_subplugin_type,
+)
 @click.option("--dev-mode", is_flag=True, help="Create subplugin in development mode")
 @click.option(
     "--production-mode", is_flag=True, help="Create subplugin in production mode"
 )
 @click.option(
-    "--template",
-    type=click.Choice(["minimal", "standard", "advanced"]),
-    default="standard",
-    help="Subplugin template complexity level",
+    "--output-dir",
+    type=click.Path(exists=False),
+    help="Folder that holds the parent plugin's folder (default: plugin directory)",
 )
 @click.option(
-    "--force", is_flag=True, help="Force creation even if subplugin already exists"
+    "--force",
+    is_flag=True,
+    help="Write the template files into an existing subplugin folder",
 )
 @pass_context_and_setup_logging
 @handle_errors
@@ -248,21 +369,29 @@ def subplugin(
     ctx,
     plugin_type: str,
     plugin_name: str,
-    subplugin_name: str,
+    subplugin_type: str,
     dev_mode: bool,
     production_mode: bool,
-    template: str,
+    output_dir: Optional[str],
     force: bool,
 ):
-    r"""Create a new subplugin.
+    """Create a new subplugin.
 
     Creates a new subplugin for an existing parent plugin. Subplugins allow
     modular extension of existing plugins with specialized functionality.
 
     \b
     PLUGIN_TYPE: Type of parent plugin
-    PLUGIN_NAME: Name of the existing parent plugin
-    SUBPLUGIN_NAME: Name of the subplugin to create
+    PLUGIN_NAME: Name of the existing parent plugin, a Python identifier
+    SUBPLUGIN_TYPE: Type of the subplugin to create, one of the parent type's
+      subplugin types:
+      service      - iut, tester
+      environment  - network_environment, execution_environment
+      protocol     - client, server, peer_to_peer
+
+    \b
+    Without --output-dir, the parent plugin is looked for in its type's
+    kind folders, where `panther create plugin` writes it.
 
     \b
     Subplugin Benefits:
@@ -271,15 +400,19 @@ def subplugin(
     ⚡ Specialized implementations for specific use cases
     🏗️ Organized code structure for maintainability
 
+    \b
     Examples:
-      # Create a subplugin for picoquic with custom features
-      panther create subplugin service picoquic custom_crypto
 
-      # Create advanced Docker Compose variant
-      panther create subplugin environment docker_compose k8s_hybrid --template advanced
-    """
+    \b
+        # Add a tester subplugin to the my_quic_impl service plugin
+        panther create subplugin service my_quic_impl tester
+
+    \b
+        # Add a network environment subplugin to a plugin created in ./plugins
+        panther create subplugin environment k8s network_environment --output-dir plugins
+    """  # noqa: D301
     info_message(
-        f"🔧 Creating subplugin '{colored(subplugin_name, 'cyan', attrs=['bold'])}' "
+        f"🔧 Creating subplugin '{colored(subplugin_type, 'cyan', attrs=['bold'])}' "
         f"for {plugin_type} plugin '{colored(plugin_name, 'yellow')}'"
     )
 
@@ -299,23 +432,23 @@ def subplugin(
     else:
         info_message("🤖 Auto-detecting development mode based on environment")
 
-    info_message(f"🎯 Template level: {colored(template, 'yellow')}")
+    if output_dir:
+        info_message(f"📁 Output directory: {colored(output_dir, 'blue')}")
 
     try:
-        # Import subplugin creator
         from panther.tools.plugins.plugin_creator import create_subplugin
 
         # Display progress
         with click.progressbar(length=100, label="Creating subplugin") as bar:
             bar.update(20)
 
-            # Create the subplugin
             success = create_subplugin(
                 plugin_type,
                 plugin_name,
-                subplugin_name,
+                subplugin_type,
                 in_development_mode=development_mode,
                 force_overwrite=force,
+                output_dir=output_dir,
             )
 
             bar.update(80)
@@ -323,35 +456,42 @@ def subplugin(
             if success:
                 bar.update(100)
                 success_message(
-                    f"✅ Subplugin '{colored(subplugin_name, 'green', attrs=['bold'])}' created successfully!"
+                    f"✅ Subplugin '{colored(subplugin_type, 'green', attrs=['bold'])}' created successfully!"
+                )
+
+                subplugin_dir = (
+                    find_plugin_folder(
+                        plugin_type, plugin_name, development_mode, output_dir
+                    )
+                    / subplugin_type
                 )
 
                 # Provide next steps
                 info_message("\n📝 Next steps:")
                 info_message(
-                    f"  1. Navigate to subplugin directory: cd panther/plugins/{plugin_type}s/{plugin_name}/{subplugin_name}/"
+                    f"  1. Navigate to subplugin directory: cd {subplugin_dir}"
                 )
-                info_message(f"  2. Customize subplugin implementation")
-                info_message(f"  3. Update parent plugin to register subplugin")
-                info_message(f"  4. Test integration with parent plugin")
+                info_message("  2. Customize subplugin implementation")
+                info_message("  3. Update parent plugin to register subplugin")
+                info_message("  4. Test integration with parent plugin")
 
                 return 0
             else:
                 bar.update(100)
                 error_message(
-                    f"❌ Failed to create subplugin '{colored(subplugin_name, 'red')}'"
+                    f"❌ Failed to create subplugin '{colored(subplugin_type, 'red')}'"
                 )
-                return 1
+                sys.exit(1)
 
     except ImportError as e:
         error_message(f"❌ Subplugin creator not available: {e}")
-        return 1
+        sys.exit(1)
     except Exception as e:
         error_message(f"❌ Error creating subplugin: {e}")
         if ctx.obj.get("debug", False):
             error_message("\n🔍 Full traceback:")
             traceback.print_exc()
-        return 1
+        sys.exit(1)
 
 
 @create.command()
@@ -388,7 +528,7 @@ def template(
     minimal: bool,
     interactive: bool,
 ):
-    r"""Create configuration templates.
+    """Create configuration templates.
 
     Generates configuration file templates for experiments, services, or environments.
     Templates provide starting points with best practices and common configurations.
@@ -406,60 +546,73 @@ def template(
     🎯 Sensible defaults for quick start
     🔧 Customizable for specific needs
 
+    \b
     Examples:
-      # Generate experiment template to file
-      panther create template experiment --output my_experiment.yaml
 
-      # Print minimal service template to stdout
-      panther create template service --minimal
+    \b
+        # Generate experiment template to file
+        panther create template experiment --output my_experiment.yaml
 
-      # Interactive experiment creation
-      panther create template experiment --interactive
-    """
-    info_message(f"🔧 Creating {colored(template_type, 'cyan')} template")
+    \b
+        # Print minimal service template to stdout
+        panther create template service --minimal
 
-    if minimal:
-        info_message("📋 Minimal template: Essential fields only")
+    \b
+        # Interactive experiment creation
+        panther create template experiment --interactive
+    """  # noqa: D301
+    with result_on_stdout(not output):
+        info_message(f"🔧 Creating {colored(template_type, 'cyan')} template")
 
-    if interactive:
-        info_message("🤖 Interactive mode: Guided template creation")
+        if minimal:
+            info_message("📋 Minimal template: Essential fields only")
 
-    try:
-        # Generate template content
-        template_content = _generate_template_content(
-            template_type, output_format, minimal, interactive
-        )
+        if interactive:
+            info_message("🤖 Interactive mode: Guided template creation")
 
-        if output:
-            # Write to file
-            output_path = Path(output)
-            output_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            # Without --output the prompts go to stderr, as stdout carries the
+            # template. click.prompt's err=True would leave the last character
+            # of each prompt on stdout
+            with contextlib.redirect_stdout(sys.stdout if output else sys.stderr):
+                template_content = _generate_template_content(
+                    template_type, output_format, minimal, interactive
+                )
 
-            with open(output_path, "w") as f:
-                f.write(template_content)
+            if output:
+                # Write to file
+                output_path = Path(output)
+                output_path.parent.mkdir(parents=True, exist_ok=True)
 
-            success_message(
-                f"✅ Template created: {colored(str(output_path), 'green')}"
-            )
+                with open(output_path, "w") as f:
+                    f.write(template_content)
 
-            # Show file info
-            file_size = output_path.stat().st_size
-            info_message(f"📊 File size: {file_size} bytes")
-            info_message(f"📁 Location: {output_path.absolute()}")
+                success_message(
+                    f"✅ Template created: {colored(str(output_path), 'green')}"
+                )
 
-        else:
-            # Print to stdout
-            info_message("📄 Template content:\n")
-            click.echo(template_content)
+                # Show file info
+                file_size = output_path.stat().st_size
+                info_message(f"📊 File size: {file_size} bytes")
+                info_message(f"📁 Location: {output_path.absolute()}")
 
-        return 0
+            else:
+                # Print to stdout
+                info_message("📄 Template content:\n")
+                click.echo(template_content)
 
-    except Exception as e:
-        error_message(f"❌ Error creating template: {e}")
-        if ctx.obj.get("debug", False):
-            error_message("\n🔍 Full traceback:")
-            traceback.print_exc()
-        return 1
+            return 0
+
+        except click.exceptions.Abort:
+            # Ctrl-C or the end of the input at a prompt: handle_errors tells it
+            raise
+        except Exception as e:
+            error_message(f"Error creating template: {e}")
+            if ctx.obj.get("debug", False):
+                error_message("\n🔍 Full traceback:")
+                # print_exc would write to stdout when there is no stderr
+                click.echo(traceback.format_exc(), err=True)
+            sys.exit(1)
 
 
 def _generate_template_content(
@@ -582,17 +735,34 @@ tests:
 
 
 def _get_service_template(output_format: str, minimal: bool, interactive: bool) -> str:
-    """Generate service plugin configuration template."""
+    """Generate service plugin configuration template.
+
+    With ``interactive``, the name, the type and, unless ``minimal``, the
+    description are prompted for; the defaults are the template's own values.
+    """
+    service_name = "my_service"
+    service_type = "iut"
+    description = "Custom service implementation"
+    if interactive:
+        service_name = click.prompt("Service name", default=service_name)
+        service_type = click.prompt(
+            "Service type",
+            default=service_type,
+            type=click.Choice(["iut", "tester"]),
+        )
+        if not minimal:
+            description = click.prompt("Description", default=description)
+
     if minimal:
-        template = """# Service Plugin Configuration
-name: my_service
-type: iut
+        template = f"""# Service Plugin Configuration
+name: {service_name}
+type: {service_type}
 """
     else:
-        template = """# Service Plugin Configuration Template
-name: my_service
-type: iut
-description: "Custom service implementation"
+        template = f"""# Service Plugin Configuration Template
+name: {service_name}
+type: {service_type}
+description: {json.dumps(description, ensure_ascii=False)}
 
 # Plugin metadata
 metadata:
@@ -623,17 +793,34 @@ dependencies:
 def _get_environment_template(
     output_format: str, minimal: bool, interactive: bool
 ) -> str:
-    """Generate environment plugin configuration template."""
+    """Generate environment plugin configuration template.
+
+    With ``interactive``, the name, the type and, unless ``minimal``, the
+    description are prompted for; the defaults are the template's own values.
+    """
+    environment_name = "my_environment"
+    environment_type = "network_environment"
+    description = "Custom environment setup"
+    if interactive:
+        environment_name = click.prompt("Environment name", default=environment_name)
+        environment_type = click.prompt(
+            "Environment type",
+            default=environment_type,
+            type=click.Choice(["network_environment", "execution_environment"]),
+        )
+        if not minimal:
+            description = click.prompt("Description", default=description)
+
     if minimal:
-        template = """# Environment Plugin Configuration
-name: my_environment
-type: network_environment
+        template = f"""# Environment Plugin Configuration
+name: {environment_name}
+type: {environment_type}
 """
     else:
-        template = """# Environment Plugin Configuration Template
-name: my_environment
-type: network_environment
-description: "Custom environment setup"
+        template = f"""# Environment Plugin Configuration Template
+name: {environment_name}
+type: {environment_type}
+description: {json.dumps(description, ensure_ascii=False)}
 
 # Plugin metadata
 metadata:

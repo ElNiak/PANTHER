@@ -45,6 +45,9 @@ class QuantConfig(ServiceConfig):
               role: client
     """
 
+    # The start command is rendered from the templates of the service's protocol
+    RENDERS_PROTOCOL_TEMPLATES: ClassVar[bool] = True
+
     VERSION_CLASS: ClassVar[Optional[type]] = QuantVersion
 
     implementation: ImplementationConfig = Field(
@@ -58,4 +61,22 @@ class QuantConfig(ServiceConfig):
     version: QuantVersion = Field(
         default_factory=lambda: QuantConfig.load_version(),
         description="Version configuration",
+    )
+
+    # Server-specific options
+    server_root: Optional[str] = Field(
+        default=None,
+        description=(
+            "Directory quant's server serves, passed as -d; it must be an"
+            " absolute path. /var/www when unset, empty or whitespace-only"
+        ),
+    )
+
+    # Client-specific options
+    request_path: Optional[str] = Field(
+        default=None,
+        description=(
+            "Path the client requests on the server, with a leading slash added"
+            " when it has none. /index.html when unset or empty"
+        ),
     )

@@ -1,3 +1,5 @@
+"""A plugin's registration record (nothing creates one at run time today)."""
+
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -12,7 +14,6 @@ class PluginRegistration:
     instance: Optional[Any] = None
     loaded: bool = False
     active: bool = False
-    load_order: int = -1
     error_message: Optional[str] = None
 
     @property

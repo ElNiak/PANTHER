@@ -1,18 +1,23 @@
 """Docker mixin for service managers."""
 
-import logging
-import os
+import re
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, List, Optional
+from typing import TYPE_CHECKING, Dict, Iterable, Iterator, Optional
 
 from docker.errors import DockerException
 from docker.errors import NotFound as DockerNotFound
 
+from panther.config.core.utils.sensitive_keys import mask_sensitive
 from panther.core.command_processor.mixins import CommandEventMixin
 from panther.core.docker_builder import DockerBuilder
 from panther.core.docker_builder.plugin_mixin.docker_operations_mixin import (
     DockerOperationsMixin,
 )
+from panther.core.docker_builder.tag_generator import (
+    declared_build_args,
+    effective_source_repository,
+)
+from panther.core.exceptions.fast_fail import DockerBuildException
 
 if TYPE_CHECKING:
     from panther.plugins.plugin_manager import PluginManager
@@ -27,11 +32,6 @@ class ServiceManagerDockerMixin(DockerOperationsMixin, CommandEventMixin):
     Now unified to use only DockerBuilder for all Docker operations,
     eliminating the previous duplication between DockerUtils and DockerBuilder.
     """
-
-    # Class-level tracking for base image to ensure it's built only once per experiment
-    # Note: _base_image_built access is NOT thread-safe.
-    # ExperimentManager executes in a single-threaded model.
-    _base_image_built = False
 
     def __init__(self, *args, **kwargs):  # noqa: D107
         super().__init__(*args, **kwargs)
@@ -63,9 +63,7 @@ class ServiceManagerDockerMixin(DockerOperationsMixin, CommandEventMixin):
             service_name=getattr(self, "service_name", "unknown"),
             details={
                 "operation": "docker_build",
-                "test_case": getattr(self, "_test_context", None)
-                or getattr(self, "test_context", None)
-                or "unknown_test",
+                "test_case": self.get_test_context() or "unknown_test",
             },
         )
 
@@ -74,9 +72,11 @@ class ServiceManagerDockerMixin(DockerOperationsMixin, CommandEventMixin):
             self.ensure_docker_available()
 
             # Use plugin_manager if available for service-specific builds
-            # Build base image only once per experiment
-            self._ensure_base_image_built(plugin_manager)
-            # Build service-specific image
+            # Build base image only once per experiment, and never for a
+            # service that uses a prebuilt image (build_from_source: false)
+            if self._builds_from_source():
+                self._ensure_base_image_built(plugin_manager)
+            # Build service-specific image (or look up the prebuilt one)
             self._generate_service_docker_image(plugin_manager)
             # Mark as prepared
             self._docker_prepared = True
@@ -88,9 +88,7 @@ class ServiceManagerDockerMixin(DockerOperationsMixin, CommandEventMixin):
                 service_name=getattr(self, "service_name", "unknown"),
                 details={
                     "operation": "docker_build",
-                    "test_case": getattr(self, "_test_context", None)
-                    or getattr(self, "test_context", None)
-                    or "unknown_test",
+                    "test_case": self.get_test_context() or "unknown_test",
                 },
             )
 
@@ -102,23 +100,27 @@ class ServiceManagerDockerMixin(DockerOperationsMixin, CommandEventMixin):
                 details={
                     "operation": "docker_build",
                     "error": str(e),
-                    "test_case": getattr(self, "_test_context", None)
-                    or getattr(self, "test_context", None)
-                    or "unknown_test",
+                    "test_case": self.get_test_context() or "unknown_test",
                 },
             )
             raise
 
-    def _ensure_base_image_built(self, plugin_manager: "PluginManager") -> None:
+    def _ensure_base_image_built(
+        self,
+        plugin_manager: "PluginManager",
+        service_platform: Optional[str] = None,
+    ) -> None:
         """Build base image only once per experiment session.
 
         Args:
             plugin_manager: Plugin manager for Docker operations
+            service_platform: The platform a service's build that is about to
+                start is for, when it is not the target platform. That build
+                needs the base image of its own platform: it is built only when
+                it is missing.
         """
-        # Determine runtime mode for base image
-        runtime_mode = self._determine_runtime_mode_from_execution_environment(
-            plugin_manager
-        )
+        # The runtime mode of the service's own image, which starts from it
+        runtime_mode = self._service_runtime_mode(plugin_manager)
 
         self.logger.debug(
             f"Ensuring base Docker image is built with runtime_mode='{runtime_mode}' and global_config='{getattr(self, 'global_config', None)}'"
@@ -129,14 +131,19 @@ class ServiceManagerDockerMixin(DockerOperationsMixin, CommandEventMixin):
             experiment_context=getattr(plugin_manager, "experiment_context", None),
         )
 
-        # Use docker_builder's tag generation for consistency
-        base_image_tag = docker_builder.generate_image_tag(
-            impl_name="panther_base_service",
-            version="",
-            tag_version="latest",
-            build_mode="",  # Base image uses default build mode
-            runtime_mode=runtime_mode,
-            target_platform=docker_builder.get_target_platform(),
+        def tag_for(platform: str) -> str:
+            # Use docker_builder's tag generation for consistency
+            return docker_builder.generate_image_tag(
+                impl_name="panther_base_service",
+                version="",
+                tag_version="latest",
+                build_mode="",  # Base image uses default build mode
+                runtime_mode=runtime_mode,
+                target_platform=platform,
+            )
+
+        base_image_tag = tag_for(
+            service_platform or docker_builder.get_target_platform()
         )
 
         force_build = False
@@ -150,15 +157,33 @@ class ServiceManagerDockerMixin(DockerOperationsMixin, CommandEventMixin):
                 self.global_config.docker, "force_build_docker_image", False
             )
 
-        if docker_builder.image_exists(base_image_tag) and (
+        is_there = (
             not force_build or DockerBuilder.was_built_this_session(base_image_tag)
-        ):
-            if self._verify_cached_image(docker_builder, base_image_tag):
-                self.logger.info(
-                    f"Base Docker image verified and exists, skipping build: {base_image_tag}"
+        ) and self._image_is_present(docker_builder, base_image_tag)
+
+        if not is_there:
+            # Imported here, so that loading this module does not load the services
+            import panther.plugins.services as services_package
+
+            # Select appropriate Dockerfile based on BuildKit availability
+            services_dir = Path(services_package.__file__).parent
+            base_dockerfile = self._select_optimal_dockerfile(services_dir)
+
+            if service_platform is None:
+                # The name the build gives: the one of the platform it is for
+                base_image_tag = tag_for(
+                    docker_builder.get_effective_build_platform(base_dockerfile)
                 )
-                self._base_image_built = True
-                return
+                is_there = (
+                    not docker_builder.config_forces_builds()
+                    or DockerBuilder.was_built_this_session(base_image_tag)
+                ) and self._image_is_present(docker_builder, base_image_tag)
+
+        if is_there:
+            self.logger.info(
+                f"Base Docker image verified and exists, skipping build: {base_image_tag}"
+            )
+            return
 
         self.logger.info(
             f"Building base Docker image with runtime_mode='{runtime_mode}' (once per experiment)"
@@ -172,17 +197,10 @@ class ServiceManagerDockerMixin(DockerOperationsMixin, CommandEventMixin):
             ),
         )
 
-        # Select appropriate Dockerfile based on BuildKit availability
-        services_dir = Path(os.path.join(os.getcwd(), "panther", "plugins", "services"))
-        base_dockerfile = self._select_optimal_dockerfile(services_dir)
-
         try:
             self.logger.debug(
                 f"Using Dockerfile at {base_dockerfile} for base image build with runtime_mode='{runtime_mode}'"
             )
-
-            # Set current dockerfile path for BuildKit detection
-            docker_builder._current_dockerfile_path = base_dockerfile
 
             # Build the base image using correct parameters for build_image with runtime mode
             docker_builder.build_image(
@@ -196,7 +214,6 @@ class ServiceManagerDockerMixin(DockerOperationsMixin, CommandEventMixin):
                 },  # Pass both modes to ensure consistent tag generation
                 tag_version="latest",
             )
-            self._base_image_built = True
             self.emit_docker_build_completed("panther_base_service", True)
             self.logger.info("Base Docker image built successfully")
         except Exception as e:
@@ -228,9 +245,7 @@ class ServiceManagerDockerMixin(DockerOperationsMixin, CommandEventMixin):
         if protocol_version:
             commit, dependencies = self.load_version_config()
 
-        # Extract build_mode and runtime_mode for 3-stage architecture
-        runtime_mode = "minimal"  # Default runtime mode
-
+        # Extract build_mode for 3-stage architecture
         if hasattr(self, "get_build_mode"):
             # Use the service's get_build_mode method if available
             build_mode = self.get_build_mode()
@@ -249,22 +264,7 @@ class ServiceManagerDockerMixin(DockerOperationsMixin, CommandEventMixin):
             self.logger.debug(f"Using z3_source from get_z3_source: '{z3_source}'")
 
         # Extract runtime_mode for 3-stage architecture support
-        # First try to get from execution environment plugin
-        runtime_mode = self._determine_runtime_mode_from_execution_environment(
-            plugin_manager
-        )
-        self.logger.debug(
-            f"Auto-detected runtime_mode from execution environment: '{runtime_mode}'"
-        )
-        # Allow manual override if specified in config
-        if hasattr(self, "service_config_to_test"):
-            if override_mode := getattr(
-                self.service_config_to_test, "runtime_mode", None
-            ):
-                self.logger.debug(
-                    f"Overriding auto-detected runtime_mode '{runtime_mode}' with service config: '{override_mode}'"
-                )
-                runtime_mode = override_mode
+        runtime_mode = self._service_runtime_mode(plugin_manager)
 
         # Use clean version (without build_mode suffix) - Docker builder will handle mode differentiation
         base_version = protocol_version or "latest"
@@ -281,7 +281,9 @@ class ServiceManagerDockerMixin(DockerOperationsMixin, CommandEventMixin):
                 gc.docker, service_docker_override, logger=self.logger
             )
             self.logger.debug(
-                f"Resolved Docker build config for service {self.implementation_name}: {resolved_docker}"
+                "Resolved Docker build config for service %s: %s",
+                self.implementation_name,
+                mask_sensitive(resolved_docker),
             )
 
         self.logger.debug(
@@ -294,17 +296,125 @@ class ServiceManagerDockerMixin(DockerOperationsMixin, CommandEventMixin):
             experiment_context=getattr(plugin_manager, "experiment_context", None),
         )
 
-        # Generate expected image tag for checking if image exists
-        # (Note: Docker builder will generate the actual tag during build)
-        expected_image_tag = docker_builder.generate_image_tag(
-            impl_name=self.implementation_name,
-            version=base_version,
-            tag_version="latest",
-            build_mode=build_mode,
-            runtime_mode=runtime_mode,
-            target_platform=docker_builder.get_target_platform(),
-            z3_source=z3_source,
+        # A service's source_repository reaches the build as SOURCE_REPOSITORY
+        # and gives its image its own tag; unset, the tag and build arguments
+        # stay as they are. A SOURCE_REPOSITORY in the build_args that reach
+        # the builder counts too, as the builder counts it.
+        source_repository = effective_source_repository(
+            getattr(self.service_config_to_test, "source_repository", None),
+            (resolved_docker or {}).get("build_args"),
         )
+        # gdb's debug_symbols and optimization_level, when gdb's wrapper runs
+        # on this service and its build file takes them; they reach the build
+        # as DEBUG_CFLAGS and give the image its own tag.
+        debug_cflags = self._gdb_compile_flags(plugin_manager, resolved_docker)
+        # The user's build arguments that the build file takes give the image its
+        # own tag too; the builder names the image it builds by the same method.
+        build_args = {}
+        if (resolved_docker or {}).get("build_args"):
+            build_file = self._service_build_file(plugin_manager, resolved_docker)
+            if build_file is not None:
+                build_args = docker_builder.build_args_in_name(
+                    build_file.with_name("Dockerfile"), resolved_docker
+                )
+
+        def tag_for(
+            platform: str, flags: str = debug_cflags, arguments: dict = build_args
+        ) -> str:
+            # Generate expected image tag for checking if image exists
+            # (Note: Docker builder will generate the actual tag during build)
+            return docker_builder.generate_image_tag(
+                impl_name=self.implementation_name,
+                version=base_version,
+                tag_version="latest",
+                build_mode=build_mode,
+                runtime_mode=runtime_mode,
+                target_platform=platform,
+                z3_source=z3_source,
+                source_repository=source_repository,
+                debug_cflags=flags,
+                build_args=arguments,
+            )
+
+        def platform_of_the_build() -> str:
+            build_file = self._service_build_file(plugin_manager, resolved_docker)
+            if build_file is not None and not build_file.exists():
+                build_file = None  # a prebuilt image's plugin may have no Dockerfile
+            return docker_builder.get_effective_build_platform(build_file)
+
+        def image_of_the_run() -> str:
+            # The image built, or found, can be the one for the machine's
+            # platform. The run then goes on with the target platform's, if
+            # there is one. That was asked above, unless the build is forced
+            if (
+                expected_image_tag != target_image_tag
+                and not target_was_asked_for
+                and self._image_is_present(docker_builder, target_image_tag)
+            ):
+                if not is_there:  # said where it is built, so once in a run
+                    self.logger.warning(
+                        "The run uses the image %s, which was there before, and "
+                        "not %s, which PANTHER builds now. To replace the old one, "
+                        "force a build with Buildx installed and the global "
+                        "docker.use_buildx: true, or remove it: docker rmi %s",
+                        target_image_tag,
+                        expected_image_tag,
+                        target_image_tag,
+                    )
+                return target_image_tag
+            return expected_image_tag
+
+        # An image is asked for under the target platform's name first. Without
+        # Buildx a build is for the machine's own platform and named after it:
+        # that name comes second.
+        target_platform = docker_builder.get_target_platform()
+        expected_image_tag = target_image_tag = tag_for(target_platform)
+
+        if not self._builds_from_source():
+
+            def tags_for(platform: str) -> Dict[str, Dict[str, str]]:
+                # A prebuilt image built without gdb's flags or without the
+                # build arguments still serves.
+                flags = {
+                    "gdb's compile flags": "the flags (debug_symbols, "
+                    "optimization_level)"
+                }
+                names = ", ".join(sorted(build_args))
+                arguments = {"its build arguments": f"the build arguments ({names})"}
+                tags = {tag_for(platform): {}}
+                # The tag is there already when the service has no such part
+                tags.setdefault(tag_for(platform, ""), flags)
+                tags.setdefault(tag_for(platform, arguments={}), arguments)
+                tags.setdefault(tag_for(platform, "", {}), {**flags, **arguments})
+                return tags
+
+            def prebuilt_tags() -> Iterator[Dict[str, Dict[str, str]]]:
+                yield tags_for(target_platform)
+                platform = platform_of_the_build()
+                if platform != target_platform:
+                    yield tags_for(platform)
+
+            self._use_prebuilt_service_image(
+                docker_builder,
+                prebuilt_tags(),
+                str(dockerfile_path),
+                runtime_mode,
+                build_mode,
+                z3_source,
+            )
+            return
+
+        if source_repository:
+            self._warn_when_no_repository_is_cloned(
+                self._service_build_file(plugin_manager, resolved_docker)
+            )
+
+        if build_args:
+            self.logger.info(
+                "The image of %s is named after its build arguments: %s",
+                self.implementation_name,
+                ", ".join(sorted(build_args)),
+            )
 
         # Check if we should force build (use resolved per-service config if available)
         force_build = False
@@ -321,22 +431,36 @@ class ServiceManagerDockerMixin(DockerOperationsMixin, CommandEventMixin):
         self.logger.debug(
             f"Force build flag is set to {force_build} for service {self.implementation_name}"
         )
-        if docker_builder.image_exists(expected_image_tag) and (
-            not force_build or DockerBuilder.was_built_this_session(expected_image_tag)
-        ):
-            if self._verify_cached_image(docker_builder, expected_image_tag):
-                self.logger.info(
-                    f"Service Docker image verified and exists, skipping build: {expected_image_tag}"
-                )
-                # Set runtime_mode even when using cached image (for docker-compose template)
-                self.runtime_mode = runtime_mode
-                self.build_mode = docker_builder.validate_build_mode_for_architecture(
-                    build_mode
-                )
-                self.z3_source = z3_source
-                self.docker_image_tag = expected_image_tag
-                self.emit_docker_build_completed(expected_image_tag, True)
-                return
+        target_was_asked_for = not force_build or DockerBuilder.was_built_this_session(
+            target_image_tag
+        )
+        is_there = target_was_asked_for and self._image_is_present(
+            docker_builder, target_image_tag
+        )
+        if not is_there:
+            build_platform = platform_of_the_build()
+            expected_image_tag = tag_for(build_platform)
+            is_there = (
+                not docker_builder.config_forces_builds(resolved_docker)
+                or DockerBuilder.was_built_this_session(expected_image_tag)
+            ) and self._image_is_present(docker_builder, expected_image_tag)
+
+        if is_there:
+            self.logger.info(
+                f"Service Docker image verified and exists, skipping build: {expected_image_tag}"
+            )
+            # Set runtime_mode even when using cached image (for docker-compose template)
+            self.runtime_mode = runtime_mode
+            self.build_mode = docker_builder.validate_build_mode_for_architecture(
+                build_mode
+            )
+            self.z3_source = z3_source
+            self.docker_image_tag = image_of_the_run()
+            self.emit_docker_build_completed(expected_image_tag, True)
+            return
+
+        if build_platform != target_platform:
+            self._ensure_base_image_built(plugin_manager, build_platform)
 
         self.logger.info(f"Building service Docker image: {expected_image_tag}")
 
@@ -360,23 +484,28 @@ class ServiceManagerDockerMixin(DockerOperationsMixin, CommandEventMixin):
                     "runtime_mode": runtime_mode,
                     "z3_source": z3_source,
                 }
+            if source_repository:
+                version_dict["source_repository"] = source_repository
+            if debug_cflags:
+                version_dict["debug_cflags"] = debug_cflags
             # Pass resolved per-service docker overrides to build_image()
             if resolved_docker is not None:
                 version_dict["resolved_docker"] = resolved_docker
                 self.logger.debug(
-                    f"Passing resolved per-service Docker config to build_image: {resolved_docker}"
+                    "Passing resolved per-service Docker config to build_image: %s",
+                    mask_sensitive(resolved_docker),
                 )
             self.runtime_mode = runtime_mode
             self.build_mode = self.docker_builder.validate_build_mode_for_architecture(
                 build_mode
             )
             self.z3_source = z3_source
-            self.docker_image_tag = expected_image_tag
+            self.docker_image_tag = image_of_the_run()
             self.logger.debug(
-                f"Using version configuration for Docker build: {version_dict}"
+                "Using version configuration for Docker build: %s",
+                mask_sensitive(version_dict),
             )
 
-            # Get plugin information
             plugin_info = plugin_manager.get_plugin(self.implementation_name)
             if (
                 not plugin_info
@@ -414,6 +543,94 @@ class ServiceManagerDockerMixin(DockerOperationsMixin, CommandEventMixin):
             self.logger.error(f"Failed to build service image: {str(e)}")
             raise
 
+    def _builds_from_source(self) -> bool:
+        """Return the service's ``build_from_source`` setting (default True)."""
+        return bool(
+            getattr(
+                getattr(self, "service_config_to_test", None),
+                "build_from_source",
+                True,
+            )
+        )
+
+    def _use_prebuilt_service_image(
+        self,
+        docker_builder: DockerBuilder,
+        image_tags: Iterable[Dict[str, Dict[str, str]]],
+        dockerfile: str,
+        runtime_mode: str,
+        build_mode: str,
+        z3_source: str,
+    ) -> None:
+        """Use an image already present locally instead of building one.
+
+        Called when the service sets ``build_from_source: false``. The image is
+        the service's ``docker_image`` when set, else the first of ``image_tags``
+        that is present. Nothing is built, even when ``force_build_docker_image``
+        is set. When a tag carries gdb's compile flags or build arguments and is
+        not present, an image built without them is used if it is, with a WARNING
+        that says what does not apply.
+
+        Args:
+            docker_builder: DockerBuilder instance for image lookups.
+            image_tags: For each platform a build of this service can be for,
+                in the order they are asked for: the image's tag first, then the
+                tags of the same image built with less. Each tag comes with what
+                its image lacks: the lacking part, and the settings that then do
+                not apply.
+            dockerfile: The service's Dockerfile path, named in the error.
+            runtime_mode: Runtime mode recorded for the compose template.
+            build_mode: Build mode recorded for the compose template.
+            z3_source: Z3 source recorded for the compose template.
+
+        Raises:
+            DockerBuildException: If the image is not present locally.
+        """
+        docker_image = getattr(self.service_config_to_test, "docker_image", None)
+        if docker_image:
+            image_tags = [{docker_image: {}}]
+
+        missing = []
+        for tags in image_tags:
+            full_tag = next(iter(tags))
+            image_tag = next(
+                (tag for tag in tags if self._image_is_present(docker_builder, tag)),
+                None,
+            )
+            if image_tag is not None:
+                if tags[image_tag]:
+                    self.logger.warning(
+                        "Image '%s' with %s is not present locally; using '%s' for "
+                        "%s: %s do not apply",
+                        full_tag,
+                        " and ".join(tags[image_tag]),
+                        image_tag,
+                        self.implementation_name,
+                        " and ".join(tags[image_tag].values()),
+                    )
+                break
+            missing.append(full_tag)
+        else:
+            also = "".join(f", nor is '{tag}'" for tag in missing[1:])
+            raise DockerBuildException(
+                f"build_from_source is false for {self.implementation_name}, "
+                f"but image '{missing[0]}' is not present locally{also}: build or "
+                "pull it first, or set build_from_source to true",
+                image_name=missing[0],
+                dockerfile=dockerfile,
+            )
+        self.logger.info(
+            f"Using prebuilt Docker image {image_tag} for {self.implementation_name} "
+            "(build_from_source is false)"
+        )
+        self.runtime_mode = runtime_mode
+        self.build_mode = docker_builder.validate_build_mode_for_architecture(
+            build_mode
+        )
+        self.z3_source = z3_source
+        self.docker_image_tag = image_tag
+        self.emit_docker_build_completed(image_tag, True)
+
     def load_version_config(self):  # noqa: D102
         commit = ""
         dependencies = []
@@ -439,7 +656,9 @@ class ServiceManagerDockerMixin(DockerOperationsMixin, CommandEventMixin):
                     commit = version_config.get("commit", "")
                     dependencies = version_config.get("dependencies", [])
                     self.logger.debug(f"Extracted commit: {commit}")
-                    self.logger.debug(f"Extracted dependencies: {dependencies}")
+                    self.logger.debug(
+                        f"Extracted dependencies: {mask_sensitive(dependencies)}"
+                    )
                 else:
                     self.logger.warning(
                         "version_config is empty for %s, using defaults",
@@ -483,29 +702,11 @@ class ServiceManagerDockerMixin(DockerOperationsMixin, CommandEventMixin):
 
         return commit, dependencies
 
-    @classmethod
-    def reset_base_image_flag(cls) -> None:
-        """Reset base image flag for new experiment.
-
-        This should be called at the start of each experiment to ensure
-        the base image is built once for the new experiment.
-        """
-        cls._base_image_built = False
-
-    def is_docker_prepared(self) -> bool:
-        """Check if Docker preparation has been completed.
-
-        Returns:
-            bool: True if prepared
-        """
-        return self._docker_prepared
-
-    def reset_docker_preparation(self) -> None:
-        """Reset the Docker preparation state.
-
-        Useful for forcing rebuild on next prepare() call.
-        """
-        self._docker_prepared = False
+    def _image_is_present(self, docker_builder: DockerBuilder, image_tag: str) -> bool:
+        """Return whether an image is there under ``image_tag``, as Docker says."""
+        return docker_builder.image_exists(image_tag) and self._verify_cached_image(
+            docker_builder, image_tag
+        )
 
     def _verify_cached_image(self, docker_builder, image_tag: str) -> bool:
         """Verify a cached image actually exists in the Docker daemon.
@@ -550,290 +751,190 @@ class ServiceManagerDockerMixin(DockerOperationsMixin, CommandEventMixin):
             docker_builder.image_cache.remove_image(image_tag)
             return False
 
+    def _service_build_file(
+        self,
+        plugin_manager: Optional["PluginManager"],
+        resolved_docker: Optional[dict],
+    ) -> Optional[Path]:
+        """Return the build file a build of this service's image uses.
+
+        Args:
+            plugin_manager: Plugin manager that locates the service's plugin
+                folder.
+            resolved_docker: The service's resolved Docker config, or None.
+
+        Returns:
+            ``Dockerfile.buildkit`` when use_buildx is on and that file exists,
+            else ``Dockerfile``, which need not exist; None when the plugin
+            folder is not known.
+        """
+        if plugin_manager is None:
+            return None
+        plugin_info = plugin_manager.get_plugin(self.implementation_name)
+        plugin_path = getattr(plugin_info, "path", None)
+        if not isinstance(plugin_path, (str, Path)) or not plugin_path:
+            return None
+        plugin_dir = (
+            Path(plugin_path).parent
+            if Path(plugin_path).is_file()
+            else Path(plugin_path)
+        )
+        if resolved_docker is not None:
+            use_buildx = resolved_docker.get("use_buildx", True)
+        else:
+            docker_config = getattr(
+                getattr(self, "global_config", None), "docker", None
+            )
+            use_buildx = bool(getattr(docker_config, "use_buildx", False))
+        if use_buildx and (plugin_dir / "Dockerfile.buildkit").exists():
+            return plugin_dir / "Dockerfile.buildkit"
+        return plugin_dir / "Dockerfile"
+
+    def _warn_when_no_repository_is_cloned(self, build_file: Optional[Path]) -> None:
+        """Log a WARNING when the image's program does not come from a repository.
+
+        A build file without ``ARG SOURCE_REPOSITORY`` ignores the repository that
+        the user names, so the image holds the program it always holds.
+
+        Args:
+            build_file: The build file of the service's image, or None when it is
+                not known; no warning is given then, or when it cannot be read.
+        """
+        if build_file is None:
+            return
+        try:
+            text = build_file.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return
+        if "SOURCE_REPOSITORY" not in declared_build_args(text):
+            self.logger.warning(
+                "source_repository has no effect on %s: its %s clones no such "
+                "repository, so the program is the usual one",
+                self.implementation_name,
+                build_file.name,
+            )
+
+    def _gdb_compile_flags(
+        self,
+        plugin_manager: Optional["PluginManager"],
+        resolved_docker: Optional[dict],
+    ) -> str:
+        """Return gdb's compile flags for this service's image, or ''.
+
+        The flags come from the gdb entry whose wrapper runs on the service
+        (``TestConfig.environment_wrapping``): ``-g`` when debug_symbols is
+        true and ``-O<level>`` when optimization_level is set. They apply
+        only when the build file the build will use
+        (:meth:`_service_build_file`) declares ``ARG DEBUG_CFLAGS``. A build
+        file without it runs the IUT as built, which one INFO line says.
+
+        Args:
+            plugin_manager: Plugin manager that locates the service's plugin
+                folder; without one, no flags apply.
+            resolved_docker: The service's resolved Docker config, or None.
+
+        Returns:
+            The space-separated flags, or '' when none apply.
+        """
+        from panther.config.core.models.experiment import TestConfig
+
+        test_config = getattr(getattr(self, "test_case", None), "test_config", None)
+        if not isinstance(test_config, TestConfig):
+            return ""
+        environment = test_config.environment_wrapping(
+            getattr(self, "service_name", None)
+        )
+        if environment is None or environment.type != "gdb":
+            return ""
+        # gdb's own defaults, for an entry built without the loader.
+        level = getattr(environment, "optimization_level", None)
+        flags = " ".join(
+            (["-g"] if getattr(environment, "debug_symbols", True) else [])
+            + ([f"-{level}"] if level else [])
+        )
+        if not flags:
+            return ""
+
+        build_file = self._service_build_file(plugin_manager, resolved_docker)
+        if build_file is None:
+            return ""
+        try:
+            text = build_file.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        if not re.search(r"^\s*ARG\s+DEBUG_CFLAGS\b", text, re.MULTILINE):
+            self.logger.info(
+                "%s's build file %s takes no compile flags: gdb runs it as built, "
+                "without %s",
+                self.implementation_name,
+                build_file.name,
+                flags,
+            )
+            return ""
+        return flags
+
+    def _service_runtime_mode(self, plugin_manager: Optional["PluginManager"]) -> str:
+        """Return the runtime mode of this service's image and of its base image.
+
+        Args:
+            plugin_manager: Plugin manager that holds the execution
+                environments' plugin metadata.
+
+        Returns:
+            The service's own ``runtime_mode`` when its config sets one, else
+            the mode the execution environments that wrap it need.
+        """
+        own_mode = getattr(
+            getattr(self, "service_config_to_test", None), "runtime_mode", None
+        )
+        if own_mode:
+            self.logger.debug(f"Using runtime_mode from service config: '{own_mode}'")
+            return own_mode
+        return self._determine_runtime_mode_from_execution_environment(plugin_manager)
+
     def _determine_runtime_mode_from_execution_environment(
         self, plugin_manager: Optional["PluginManager"] = None
     ) -> str:
-        """Automatically determine runtime_mode based on execution environment plugin.
+        """Return the largest runtime mode the environments on this service need.
+
+        The environments are the entries of the test's configured list that
+        wrap the service (``TestConfig.environments_wrapping``), and each
+        entry's mode is the ``runtime_mode`` its plugin declares. An entry
+        whose plugin is known but could not be created still counts: this
+        reads the configured list, not the created environments. A type with
+        no known plugin has no mode.
 
         Args:
-            plugin_manager: Plugin manager for accessing plugin metadata
+            plugin_manager: Plugin manager that holds the plugins' metadata.
 
         Returns:
-            str: Runtime mode (minimal, debug, profile) based on execution environment
+            "profile" when one of them needs it, else "debug" when one does,
+            else "minimal"; also "minimal" without a plugin manager, and when
+            the metadata cannot be read, which a DEBUG line says.
         """
-        try:
-            execution_env_name = None
+        from panther.config.core.models.experiment import TestConfig
 
-            # Debug: List all available attributes
-            if self.logger.isEnabledFor(logging.DEBUG):
-                self.logger.debug(
-                    "Available attributes: %s",
-                    [attr for attr in dir(self) if not attr.startswith("_")],
-                )
-
-            # Pattern 2: service_config_to_test.test_config.execution_environment (legacy)
-            self.logger.debug(
-                "Attempting to determine runtime_mode from execution environment"
-            )
-            if (
-                not execution_env_name
-                and hasattr(self, "service_config_to_test")
-                and self.service_config_to_test
-                and hasattr(self.service_config_to_test, "test_config")
-            ):
-                test_config = self.service_config_to_test.test_config
-                if (
-                    hasattr(test_config, "execution_environment")
-                    and test_config.execution_environment
-                ):
-                    execution_env_name = self._extract_env_name_from_config(
-                        test_config.execution_environment
-                    )
-                    self.logger.debug(
-                        f"Found execution_env_name from service_config_to_test: {execution_env_name}"
-                    )
-
-            # Pattern 3: test_case.execution_environment or test_case.test_config.execution_environment
-            self.logger.debug(
-                "Attempting to determine runtime_mode from test_case execution environment"
-            )
-            self.logger.debug(f"test_case available: {hasattr(self, 'test_case')}")
-            if not execution_env_name and hasattr(self, "test_case") and self.test_case:
-                self.logger.debug(
-                    f"test_case.execution_environment: {getattr(self.test_case, 'execution_environment', 'MISSING')}"
-                )
-                if (
-                    hasattr(self.test_case, "execution_environment")
-                    and self.test_case.execution_environment
-                ):
-                    execution_env_name = self._extract_env_name_from_config(
-                        self.test_case.execution_environment
-                    )
-                    self.logger.debug(
-                        f"Found execution_env_name from test_case: {execution_env_name}"
-                    )
-                # Fallback: TestCaseBase stores it in test_config.execution_environment
-                elif (
-                    hasattr(self.test_case, "test_config")
-                    and self.test_case.test_config
-                    and hasattr(self.test_case.test_config, "execution_environment")
-                    and self.test_case.test_config.execution_environment
-                ):
-                    execution_env_name = self._extract_env_name_from_config(
-                        self.test_case.test_config.execution_environment
-                    )
-                    self.logger.debug(
-                        f"Found execution_env_name from test_case.test_config: {execution_env_name}"
-                    )
-
-            self.logger.debug(
-                f"Final execution_env_name detected: {execution_env_name}"
-            )
-
-            # Pattern 4: Check plugin_manager for execution environment context
-            if not execution_env_name and plugin_manager:
-                try:
-                    # Check if plugin_manager has experiment_context with execution environment
-                    if hasattr(plugin_manager, "experiment_context"):
-                        experiment_context = plugin_manager.experiment_context
-                        self.logger.debug(
-                            f"Plugin manager experiment_context: {experiment_context}"
-                        )
-                        if experiment_context and hasattr(
-                            experiment_context, "execution_environment"
-                        ):
-                            exec_env_from_context = (
-                                experiment_context.execution_environment
-                            )
-                            self.logger.debug(
-                                f"Execution environment from context: {exec_env_from_context}"
-                            )
-                            self.logger.debug(
-                                f"Type: {type(exec_env_from_context)}, Length: {len(exec_env_from_context) if hasattr(exec_env_from_context, '__len__') else 'N/A'}"
-                            )
-
-                            # Workaround: If experiment_context.execution_environment is empty but we can see it in the string representation,
-                            # try multiple paths to access the execution environment
-                            if not exec_env_from_context and (
-                                hasattr(experiment_context, "omega_config")
-                                and experiment_context.omega_config
-                            ):
-                                omega_config = experiment_context.omega_config
-                                if "execution_environment" in omega_config:
-                                    exec_env_from_context = omega_config[
-                                        "execution_environment"
-                                    ]
-                                    self.logger.debug(
-                                        f"Retrieved from omega_config: {exec_env_from_context}"
-                                    )
-
-                            # Try accessing execution_environment directly from the service's test configuration
-                            if not exec_env_from_context and hasattr(
-                                self, "service_config_to_test"
-                            ):
-                                service_config = self.service_config_to_test
-                                if (
-                                    hasattr(service_config, "test_config")
-                                    and service_config.test_config
-                                ):
-                                    test_config = service_config.test_config
-                                    if hasattr(test_config, "execution_environment"):
-                                        exec_env_from_context = (
-                                            test_config.execution_environment
-                                        )
-                                        self.logger.debug(
-                                            f"Retrieved from service_config test_config: {exec_env_from_context}"
-                                        )
-
-                            # Debug: Show all available attributes on experiment_context
-                            if not exec_env_from_context and self.logger.isEnabledFor(
-                                logging.DEBUG
-                            ):
-                                available_attrs = [
-                                    attr
-                                    for attr in dir(experiment_context)
-                                    if not attr.startswith("_")
-                                ]
-                                self.logger.debug(
-                                    "Available experiment_context attributes: %s",
-                                    available_attrs,
-                                )
-
-                                # Try to understand the actual structure
-                                for attr in [
-                                    "test_config",
-                                    "config",
-                                    "test_case",
-                                    "original_config",
-                                ]:
-                                    if hasattr(experiment_context, attr):
-                                        attr_value = getattr(experiment_context, attr)
-                                        self.logger.debug(
-                                            f"experiment_context.{attr}: {type(attr_value)} = {attr_value}"
-                                        )
-                                        if hasattr(attr_value, "execution_environment"):
-                                            exec_env_candidate = getattr(
-                                                attr_value, "execution_environment"
-                                            )
-                                            self.logger.debug(
-                                                f"Found execution_environment in {attr}: {exec_env_candidate}"
-                                            )
-                                            if exec_env_candidate:
-                                                exec_env_from_context = (
-                                                    exec_env_candidate
-                                                )
-                                                break
-
-                            execution_env_name = self._extract_env_name_from_config(
-                                exec_env_from_context
-                            )
-                            self.logger.debug(
-                                f"Found execution_env_name from plugin_manager: {execution_env_name}"
-                            )
-                except Exception as e:
-                    self.logger.debug(
-                        f"Error accessing plugin_manager experiment_context: {e}"
-                    )
-
-            # Auto-discover runtime mode from execution environment type
-            # Check plugin metadata to determine if it's debug, profile, or minimal
-            if plugin_manager:
-                try:
-                    self.logger.debug(
-                        f"Auto-discovering runtime_mode for {execution_env_name} using plugin_manager"
-                    )
-                    plugin_info = plugin_manager.get_plugin(execution_env_name)
-                    self.logger.debug(f"Plugin info retrieved: {plugin_info}")
-                    if plugin_info and hasattr(plugin_info, "runtime_mode"):
-                        runtime_mode = plugin_info.runtime_mode
-                        self.logger.debug(
-                            f"Plugin {execution_env_name} has runtime_mode attribute: {runtime_mode}"
-                        )
-                        if runtime_mode:
-                            self.logger.debug(
-                                f"Auto-discovered runtime_mode '{runtime_mode}' from plugin metadata for {execution_env_name}"
-                            )
-                            return runtime_mode
-                        else:
-                            self.logger.debug(
-                                f"runtime_mode is None/empty for {execution_env_name}"
-                            )
-                    else:
-                        self.logger.debug(
-                            f"No runtime_mode attribute found in plugin metadata for {execution_env_name}"
-                        )
-                        if plugin_info:
-                            self.logger.debug(
-                                f"Available plugin_info attributes: {dir(plugin_info)}"
-                            )
-                except Exception as e:
-                    self.logger.debug(
-                        f"Exception during plugin metadata lookup for {execution_env_name}: {e}"
-                    )
-            else:
-                self.logger.debug(
-                    "No plugin_manager available for runtime_mode detection"
-                )
-
-            # Default fallback when plugin metadata unavailable
-            self.logger.debug(
-                f"No runtime_mode detected for {execution_env_name}, defaulting to minimal"
-            )
+        test_config = getattr(getattr(self, "test_case", None), "test_config", None)
+        if plugin_manager is None or not isinstance(test_config, TestConfig):
             return "minimal"
-
+        service_name = getattr(self, "service_name", None)
+        try:
+            modes = {
+                environment.type: getattr(
+                    plugin_manager.get_plugin(environment.type), "runtime_mode", None
+                )
+                for environment in test_config.environments_wrapping(service_name)
+            }
         except Exception as e:
             self.logger.debug(f"Error determining runtime mode: {e}")
             return "minimal"
-
-    def _extract_env_name_from_config(self, exec_env) -> Optional[str]:
-        """Extract environment name from execution environment config.
-
-        Handles both list and single object formats with multiple field names.
-
-        Args:
-            exec_env: Execution environment configuration (list or object)
-
-        Returns:
-            Optional[str]: Environment name if found, None otherwise
-        """
         self.logger.debug(
-            f"Extracting env name from config: {exec_env} (type: {type(exec_env)})"
+            f"Runtime modes of the environments that wrap {service_name}: {modes}"
         )
-
-        if isinstance(exec_env, list) and len(exec_env) > 0:
-            # Current format: execution_environment is a list
-            first_env = exec_env[0]
-            self.logger.debug(
-                f"First env in list: {first_env} (type: {type(first_env)})"
-            )
-            if hasattr(first_env, "get"):
-                # Dict-like object
-                env_name = first_env.get("type", None)
-                self.logger.debug(f"Dict-like extraction result: {env_name}")
-                return env_name
-            else:
-                # Object with attributes - try multiple possible field names
-                for field_name in ["type", "env_type", "env_sub_type", "name"]:
-                    if hasattr(first_env, field_name):
-                        env_name = getattr(first_env, field_name)
-                        self.logger.debug(
-                            f"Attribute extraction ({field_name}): {env_name}"
-                        )
-                        if env_name:
-                            return env_name
-        elif hasattr(exec_env, "get"):
-            # Single dict-like object
-            env_name = exec_env.get("type", None)
-            self.logger.debug(f"Single dict extraction: {env_name}")
-            return env_name
-        elif hasattr(exec_env, "type"):
-            # Single object with type attribute
-            env_name = getattr(exec_env, "type", None)
-            self.logger.debug(f"Single object extraction: {env_name}")
-            return env_name
-
-        self.logger.debug("No env name found, returning None")
-        return None
+        for mode in ("profile", "debug"):
+            if mode in modes.values():
+                return mode
+        return "minimal"
 
     def _select_optimal_dockerfile(self, services_dir: Path) -> Path:
         """Select the optimal Dockerfile based on BuildKit availability and preference.
@@ -863,13 +964,13 @@ class ServiceManagerDockerMixin(DockerOperationsMixin, CommandEventMixin):
             )
 
         # Check if use_buildx is enabled in config (use self.global_config, not docker_builder)
-        # Default to True only if config is not accessible (backwards compatibility)
+        # Default to True only if config is not accessible (the model's own default)
         gc = getattr(self, "global_config", None)
         if gc is not None and hasattr(gc, "docker") and gc.docker is not None:
             use_buildx_config = getattr(gc.docker, "use_buildx", True)
             self.logger.debug(f"use_buildx from global_config: {use_buildx_config}")
         else:
-            # No config available, default to buildkit for backwards compatibility
+            # No config available, default to buildkit (the model's use_buildx default)
             use_buildx_config = True
             self.logger.debug(
                 "No global_config.docker available, defaulting use_buildx=True"
@@ -889,8 +990,6 @@ class ServiceManagerDockerMixin(DockerOperationsMixin, CommandEventMixin):
 
         # Check if regular Dockerfile requires BuildKit features
         if regular_dockerfile.exists():
-            # Temporarily set dockerfile path for BuildKit detection
-            docker_builder._current_dockerfile_path = regular_dockerfile
             requires_buildkit = docker_builder._dockerfile_requires_buildkit(
                 regular_dockerfile
             )
@@ -911,69 +1010,3 @@ class ServiceManagerDockerMixin(DockerOperationsMixin, CommandEventMixin):
             f"No Dockerfile found in {services_dir}, using default path"
         )
         return regular_dockerfile
-
-    def get_docker_run_command(
-        self,
-        command: Optional[str] = None,
-        volumes: Optional[List[str]] = None,
-        environment: Optional[Dict[str, str]] = None,
-        ports: Optional[List[str]] = None,
-        network: Optional[str] = None,
-        name: Optional[str] = None,
-        detach: bool = True,
-        remove: bool = True,
-    ) -> List[str]:
-        """Generate a docker run command for this service.
-
-        Args:
-            command: Command to run in container
-            volumes: Volume mappings
-            environment: Environment variables
-            ports: Port mappings
-            network: Network to connect to
-            name: Container name
-            detach: Run in background
-            remove: Remove container after exit
-
-        Returns:
-            list: Docker run command as list of arguments
-        """
-        if not hasattr(self, "docker_image_name"):
-            raise AttributeError("docker_image_name must be set")
-
-        cmd = ["docker", "run"]
-
-        if detach:
-            cmd.append("-d")
-        if remove:
-            cmd.append("--rm")
-
-        if name:
-            cmd.extend(["--name", name])
-        elif hasattr(self, "service_name"):
-            cmd.extend(["--name", self.service_name])
-
-        if network:
-            cmd.extend(["--network", network])
-
-        # Add volumes
-        for volume in volumes or getattr(self, "volumes", []):
-            cmd.extend(["-v", volume])
-
-        # Add environment variables
-        env_vars = environment or getattr(self, "environments", {})
-        for key, value in env_vars.items():
-            cmd.extend(["-e", f"{key}={value}"])
-
-        # Add ports
-        for port in ports or getattr(self, "ports", []):
-            cmd.extend(["-p", port])
-
-        # Add image
-        cmd.append(self.docker_image_name)
-
-        # Add command if provided
-        if command:
-            cmd.extend(command.split() if isinstance(command, str) else command)
-
-        return cmd

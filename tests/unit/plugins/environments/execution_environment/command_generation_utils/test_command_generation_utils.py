@@ -1,5 +1,4 @@
-"""
-Comprehensive unit tests for command generation utilities.
+"""Comprehensive unit tests for command generation utilities.
 
 Tests all shared utilities used by execution environment plugins including:
 - Data classes and specifications
@@ -9,11 +8,10 @@ Tests all shared utilities used by execution environment plugins including:
 - Factory patterns
 """
 
-import hashlib
+import inspect
 import logging
-from pathlib import Path
-from typing import Any, Dict, List
-from unittest.mock import MagicMock, Mock, call, patch
+import subprocess
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -25,8 +23,9 @@ from panther.plugins.environments.execution_environment.command_generation_utils
     OutputFileManager,
     OutputFileSpec,
     WrapperCommandGenerator,
-    WrapperCommandSpec,
     create_execution_environment_builder,
+    pprof_filter_arguments,
+    profile_program_line,
 )
 from panther.plugins.services.services_interface import IServiceManager
 
@@ -72,49 +71,6 @@ class TestOutputFileSpec:
         assert spec1 != spec3
 
 
-class TestWrapperCommandSpec:
-    """Test suite for WrapperCommandSpec data class."""
-
-    def test_basic_creation(self):
-        """Test basic WrapperCommandSpec creation."""
-        spec = WrapperCommandSpec(
-            environment_name="strace",
-            service_name="server",
-            wrapper_setup="strace -o output.trace",
-        )
-
-        assert spec.environment_name == "strace"
-        assert spec.service_name == "server"
-        assert spec.wrapper_setup == "strace -o output.trace"
-        assert spec.pre_run_commands == []
-        assert spec.post_run_commands == []
-        assert spec.environment_vars == {}
-        assert spec.is_critical is False
-        assert spec.use_wrapper_chaining is True
-
-    def test_creation_with_all_fields(self):
-        """Test WrapperCommandSpec creation with all fields."""
-        spec = WrapperCommandSpec(
-            environment_name="gperf",
-            service_name="client",
-            wrapper_setup="gperf_cpu_profiler.start()",
-            pre_run_commands=["export CPUPROFILE=/tmp/prof"],
-            post_run_commands=["pprof --text /tmp/prof"],
-            environment_vars={"PROF_OUTPUT": "/tmp/output"},
-            is_critical=True,
-            use_wrapper_chaining=False,
-        )
-
-        assert spec.environment_name == "gperf"
-        assert spec.service_name == "client"
-        assert spec.wrapper_setup == "gperf_cpu_profiler.start()"
-        assert spec.pre_run_commands == ["export CPUPROFILE=/tmp/prof"]
-        assert spec.post_run_commands == ["pprof --text /tmp/prof"]
-        assert spec.environment_vars == {"PROF_OUTPUT": "/tmp/output"}
-        assert spec.is_critical is True
-        assert spec.use_wrapper_chaining is False
-
-
 class TestOutputFileManager:
     """Test suite for OutputFileManager class."""
 
@@ -128,7 +84,6 @@ class TestOutputFileManager:
         """Test OutputFileManager initialization."""
         assert self.manager.register_output_callback == self.mock_callback
         assert self.manager.logger == self.mock_logger
-        assert self.manager._registered_files == []
 
     def test_initialization_without_logger(self):
         """Test OutputFileManager initialization without logger."""
@@ -136,7 +91,6 @@ class TestOutputFileManager:
 
         assert manager.register_output_callback == self.mock_callback
         assert manager.logger is not None  # Should create default logger
-        assert manager._registered_files == []
 
     def test_generate_output_path_default_dir(self):
         """Test output path generation with default directory."""
@@ -179,12 +133,12 @@ class TestOutputFileManager:
 
         # Check callback was called
         self.mock_callback.assert_called_once_with(
-            "profile", "/tmp/test.prof", "test_service"
+            "profile",
+            "/tmp/test.prof",
+            "test_service",
+            description=None,
+            is_primary=True,
         )
-
-        # Check internal storage
-        assert len(self.manager._registered_files) == 1
-        assert self.manager._registered_files[0] == spec
 
         # Check logging - source uses lazy formatting: debug("...%s -> %s (%s)", ...)
         self.mock_logger.debug.assert_called_once()
@@ -209,56 +163,27 @@ class TestOutputFileManager:
         assert spec.description == "System call trace"
         assert spec.is_primary is False
 
-        self.mock_callback.assert_called_once_with("trace", "/logs/trace.out", "client")
+        self.mock_callback.assert_called_once_with(
+            "trace",
+            "/logs/trace.out",
+            "client",
+            description="System call trace",
+            is_primary=False,
+        )
 
-    def test_get_registered_files_all(self):
-        """Test getting all registered files."""
-        # Register multiple files
-        spec1 = self.manager.register_output_file("type1", "/path1", "service1")
-        spec2 = self.manager.register_output_file("type2", "/path2", "service2")
-        spec3 = self.manager.register_output_file("type3", "/path3", "service1")
-
-        all_files = self.manager.get_registered_files()
-
-        assert len(all_files) == 3
-        assert spec1 in all_files
-        assert spec2 in all_files
-        assert spec3 in all_files
-
-        # Verify it returns a copy (not the original list)
-        all_files.append("test")
-        assert len(self.manager._registered_files) == 3
-
-    def test_get_registered_files_filtered_by_service(self):
-        """Test getting registered files filtered by service name."""
-        # Register files for different services
-        spec1 = self.manager.register_output_file("type1", "/path1", "service1")
-        spec2 = self.manager.register_output_file("type2", "/path2", "service2")
-        spec3 = self.manager.register_output_file("type3", "/path3", "service1")
-
-        service1_files = self.manager.get_registered_files("service1")
-        service2_files = self.manager.get_registered_files("service2")
-
-        assert len(service1_files) == 2
-        assert spec1 in service1_files
-        assert spec3 in service1_files
-        assert spec2 not in service1_files
-
-        assert len(service2_files) == 1
-        assert spec2 in service2_files
-        assert spec1 not in service2_files
-        assert spec3 not in service2_files
-
-    def test_get_registered_files_no_matches(self):
-        """Test getting registered files for non-existent service."""
-        # Register some files
+    def test_register_output_file_calls_the_callback_once_per_file(self):
+        """Each registration reaches the callback, in order, with its service."""
         self.manager.register_output_file("type1", "/path1", "service1")
+        self.manager.register_output_file(
+            "type2", "/path2", "service2", description="second", is_primary=False
+        )
+        self.manager.register_output_file("type3", "/path3", "service1")
 
-        # Query for non-existent service
-        no_files = self.manager.get_registered_files("nonexistent")
-
-        assert len(no_files) == 0
-        assert no_files == []
+        assert self.mock_callback.call_args_list == [
+            call("type1", "/path1", "service1", description=None, is_primary=True),
+            call("type2", "/path2", "service2", description="second", is_primary=False),
+            call("type3", "/path3", "service1", description=None, is_primary=True),
+        ]
 
 
 class TestWrapperCommandGenerator:
@@ -278,91 +203,6 @@ class TestWrapperCommandGenerator:
         generator = WrapperCommandGenerator()
 
         assert generator.logger is not None  # Should create default logger
-
-    def test_generate_environment_wrapper_basic(self):
-        """Test basic environment wrapper generation."""
-        wrapper = self.generator.generate_environment_wrapper(
-            environment_name="strace",
-            wrapper_command="strace -o output.trace",
-            service_name="test_service",
-        )
-
-        expected_lines = [
-            "# Setup strace wrapper for test_service",
-            "# Execute wrapper command directly instead of writing to file",
-            "# This prevents wrapper file content concatenation issues",
-            'echo "Executing strace wrapper for test_service" >> /app/logs/test_service_exec_env_setup.log',
-            "strace -o output.trace",
-            'echo "Completed strace wrapper for test_service" >> /app/logs/test_service_exec_env_setup.log',
-        ]
-
-        for line in expected_lines:
-            assert line in wrapper
-
-        # Should not have environment variables section
-        assert "export" not in wrapper
-
-    def test_generate_environment_wrapper_with_env_vars(self):
-        """Test environment wrapper generation with environment variables."""
-        env_vars = {"STRACE_OUTPUT": "/tmp/trace.out", "STRACE_VERBOSE": "1"}
-
-        wrapper = self.generator.generate_environment_wrapper(
-            environment_name="strace",
-            wrapper_command="strace -o $STRACE_OUTPUT",
-            service_name="server",
-            additional_env_vars=env_vars,
-        )
-
-        # Check environment variable exports
-        assert "export STRACE_OUTPUT=/tmp/trace.out" in wrapper
-        assert "export STRACE_VERBOSE=1" in wrapper
-
-        # Check main structure
-        assert "# Setup strace wrapper for server" in wrapper
-        assert "strace -o $STRACE_OUTPUT" in wrapper
-        assert "/app/logs/server_exec_env_setup.log" in wrapper
-
-    def test_generate_conditional_wrapper_basic(self):
-        """Test basic conditional wrapper generation."""
-        wrapper = self.generator.generate_conditional_wrapper(
-            condition="command -v strace >/dev/null 2>&1",
-            environment_name="strace",
-            wrapper_command="strace -o output.trace",
-            service_name="client",
-        )
-
-        expected_lines = [
-            "# Conditional strace wrapper setup for client",
-            "if command -v strace >/dev/null 2>&1; then",
-            "# Setup strace wrapper for client",
-            "strace -o output.trace",
-            "fi",
-        ]
-
-        for line in expected_lines:
-            assert line in wrapper
-
-    def test_generate_conditional_wrapper_with_fallback(self):
-        """Test conditional wrapper generation with fallback message."""
-        wrapper = self.generator.generate_conditional_wrapper(
-            condition="command -v gperf >/dev/null 2>&1",
-            environment_name="gperf",
-            wrapper_command="gperf_start()",
-            service_name="server",
-            fallback_message="gperf not available, skipping profiling",
-        )
-
-        expected_lines = [
-            "# Conditional gperf wrapper setup for server",
-            "if command -v gperf >/dev/null 2>&1; then",
-            "gperf_start()",
-            "else",
-            'echo "gperf not available, skipping profiling" >> /app/logs/server_exec_env_setup.log',
-            "fi",
-        ]
-
-        for line in expected_lines:
-            assert line in wrapper
 
     def test_generate_post_processing_command_basic(self):
         """Test basic post-processing command generation."""
@@ -408,6 +248,77 @@ class TestWrapperCommandGenerator:
         assert "analyze_trace /tmp/trace.out > /tmp/summary.txt" in cmd
 
 
+class TestProfileProgramLine:
+    """The program of a gperftools profile comes from the profile's memory map."""
+
+    @pytest.mark.parametrize(
+        "profile, words",
+        [
+            (
+                b"MAPPED_LIBRARIES:\n"
+                b"55d000000000-55d000001000 r--p 00000000 08:01 12    /bin/server\n"
+                b"55d000001000-55d000002000 r-xp 00001000 08:01 12    /bin/server\n"
+                b"7f1200000000-7f1200178000 r-xp 00022000 08:01 9     /lib/libc.so\n",
+                b"</bin/server>",
+            ),
+            (
+                b"\x00\x03\xff\x80"
+                b"00400000-0048a000 r-xp 00000000 fe:01 7 /bin/my server\n",
+                b"</bin/my server>",
+            ),
+            (
+                b"7ffd00000000-7ffd00002000 r-xp 00000000 00:00 0     [vdso]\n"
+                b"7f0000000000-7f0000001000 r-xp 00000000 00:00 0 \n",
+                b"",
+            ),
+            (b"", b""),
+        ],
+        ids=["heap_dump", "binary_samples_then_a_space", "no_file_mapping", "empty"],
+    )
+    def test_the_program_is_one_word_or_none(self, tmp_path, profile, words):
+        path = tmp_path / "a profile"
+        path.write_bytes(profile)
+
+        line = profile_program_line('"$profile"')
+        result = subprocess.run(
+            [
+                "bash",
+                "-c",
+                f'profile=$1\n{line}\nfor word in ${{program:+"$program"}}\n'
+                'do printf "<%s>" "$word"\ndone',
+                "bash",
+                str(path),
+            ],
+            check=True,
+            capture_output=True,
+        )
+
+        assert "\n" not in line
+        assert result.stdout == words
+        assert result.stderr == b""
+
+
+class TestPprofFilterArguments:
+    """Each filter list becomes one quoted pprof option."""
+
+    @pytest.mark.parametrize(
+        "exclude, include, arguments",
+        [
+            ([], [], []),
+            (["malloc"], [], ["--ignore", "malloc"]),
+            (["malloc", "free"], [], ["--ignore", "'malloc|free'"]),
+            ([], ["main", "process_data"], ["--focus", "'main|process_data'"]),
+            (
+                ["std::.*"],
+                ["quic_(send|recv)"],
+                ["--ignore", "'std::.*'", "--focus", "'quic_(send|recv)'"],
+            ),
+        ],
+    )
+    def test_the_names_join_into_one_expression(self, exclude, include, arguments):
+        assert pprof_filter_arguments(exclude, include) == arguments
+
+
 class TestExecutionEnvironmentCommandBuilder:
     """Test suite for ExecutionEnvironmentCommandBuilder class."""
 
@@ -449,7 +360,9 @@ class TestExecutionEnvironmentCommandBuilder:
     def test_initialization_with_service_without_name(self):
         """Test initialization with service without service_name attribute."""
         service_without_name = Mock(spec=IServiceManager)
-        service_without_name.__class__.__name__ = "TestServiceManager"
+        # A class of its own: a mock with a spec reports the spec's class,
+        # and renaming that would rename IServiceManager itself.
+        service_without_name.__class__ = type("TestServiceManager", (), {})
         del service_without_name.service_name
         service_without_name.role = ProtocolRole.CLIENT
 
@@ -482,119 +395,158 @@ class TestExecutionEnvironmentCommandBuilder:
 
         assert builder.service_role == ProtocolRole.SERVER  # Default
 
-    @patch(
-        "panther.plugins.environments.execution_environment.command_generation_utils.CommandSummarizer"
-    )
-    def test_add_wrapper_command_basic(self, mock_summarizer):
-        """Test adding a basic wrapper command."""
-        mock_summarizer.summarize_single_command.return_value = "wrapper setup..."
-        self.mock_wrapper_generator.generate_environment_wrapper.return_value = (
-            "generated wrapper"
-        )
-
+    def test_add_wrapper_command_basic(self):
+        """Test that a wrapper is written, with "$@" appended, to the wrapper file."""
         result = self.builder.add_wrapper_command(
-            wrapper_command="strace -o output.trace"
+            main_command_wrapper="strace -o output.trace --"
         )
 
         # Should return self for method chaining
         assert result == self.builder
 
-        # Check wrapper generator was called
-        self.mock_wrapper_generator.generate_environment_wrapper.assert_called_once_with(
-            "test_env", "strace -o output.trace", "test_service", None
-        )
-
-        # Check command was added to command builder
+        # One command, the wrapper-file write, holding the wrapper and "$@"
         assert len(self.builder._wrapper_commands) == 1
-        assert self.builder._wrapper_commands[0] == "generated wrapper"
+        [command] = self.builder.command_builder.build_commands()
+        heredoc = (
+            "cat > /app/logs/test_service_exec_env_wrappers.txt << 'EOF'\n"
+            'strace -o output.trace -- "$@"\n'
+            "EOF\n"
+        )
+        assert heredoc in self.builder._wrapper_commands[0]
+        assert heredoc in command.command
 
-        # Check logging - source uses lazy formatting: debug("Added wrapper command for %s: %s", ...)
+        # Check logging - source uses lazy formatting: debug("Added wrapper for %s: ...", ...)
         self.mock_logger.debug.assert_called_once()
         log_call_args = self.mock_logger.debug.call_args[0]
-        assert "Added wrapper command for" in log_call_args[0]
+        assert "Added wrapper for" in log_call_args[0]
         assert "test_service" in log_call_args
+        assert "strace -o output.trace --" in log_call_args
 
-        # Check command summarization - source summarizes the original wrapper_command, not the generated wrapper
-        mock_summarizer.summarize_single_command.assert_called_once_with(
-            "strace -o output.trace"
+    def test_add_wrapper_command_first_positional_argument_is_the_main_wrapper(self):
+        """Test that a positional first argument is written to the wrapper file."""
+        builder = ExecutionEnvironmentCommandBuilder(
+            service=self.mock_service,
+            environment_name="test_env",
+            timestamp="20250101_120000",
+            output_file_manager=self.mock_output_manager,
+            wrapper_generator=WrapperCommandGenerator(),
+            logger=self.mock_logger,
         )
 
-    @patch(
-        "panther.plugins.environments.execution_environment.command_generation_utils.CommandSummarizer"
+        builder.add_wrapper_command("strace -o output.trace --")
+
+        [command] = builder.command_builder.build_commands()
+        assert (
+            "cat > /app/logs/test_service_exec_env_wrappers.txt << 'EOF'\n"
+            'strace -o output.trace -- "$@"\n'
+            "EOF\n"
+        ) in command.command
+
+    def test_add_wrapper_command_takes_the_main_wrapper_first(self):
+        """Test that the main wrapper is the first parameter after self."""
+        parameters = list(
+            inspect.signature(
+                ExecutionEnvironmentCommandBuilder.add_wrapper_command
+            ).parameters
+        )
+
+        assert parameters[:2] == ["self", "main_command_wrapper"]
+        assert "wrapper_command" not in parameters
+
+    @pytest.mark.parametrize(
+        "wrapper",
+        ["", "   ", "\n", None, ["strace", "--"]],
+        ids=["empty", "spaces", "newline", "none", "list"],
     )
-    def test_add_wrapper_command_with_all_params(self, mock_summarizer):
-        """Test adding wrapper command with all parameters."""
-        mock_summarizer.summarize_single_command.return_value = "wrapper setup..."
-        self.mock_wrapper_generator.generate_environment_wrapper.return_value = (
-            "complex wrapper"
-        )
+    def test_add_wrapper_command_rejects_a_missing_main_wrapper(self, wrapper):
+        """Test that a blank, None or non-string wrapper raises and adds nothing."""
+        with pytest.raises(ValueError, match="main_command_wrapper"):
+            self.builder.add_wrapper_command(
+                main_command_wrapper=wrapper, setup_commands=["mkdir -p /tmp/one"]
+            )
 
-        env_vars = {"VAR1": "value1", "VAR2": "value2"}
+        assert self.builder._wrapper_commands == []
+        assert self.builder._applied_wrappers == set()
+        assert self.builder.command_builder.build_commands() == []
 
+    def test_add_wrapper_command_rejection_does_not_print_the_wrapper(self):
+        """Test that a rejected wrapper's contents stay out of the error message."""
+        with pytest.raises(ValueError, match="main_command_wrapper") as excinfo:
+            self.builder.add_wrapper_command(
+                main_command_wrapper=["curl", "--password=hunter2", "--"]
+            )
+
+        assert "hunter2" not in str(excinfo.value)
+        assert "list" in str(excinfo.value)
+
+    def test_add_wrapper_command_with_all_params(self):
+        """Test that setup commands run before the wrapper-file write, with every option."""
         result = self.builder.add_wrapper_command(
-            wrapper_command="complex command",
+            main_command_wrapper="complex wrapper --",
             description="Custom wrapper description",
-            additional_env_vars=env_vars,
             is_critical=True,
+            setup_commands=["mkdir -p /tmp/one", "touch /tmp/one/two"],
         )
 
         assert result == self.builder
 
-        # Check wrapper generator was called with env vars
-        self.mock_wrapper_generator.generate_environment_wrapper.assert_called_once_with(
-            "test_env", "complex command", "test_service", env_vars
-        )
+        # The setup commands come first, in order, then the wrapper-file write
+        commands = self.builder.command_builder.build_commands()
+        assert [c.command for c in commands[:2]] == [
+            "mkdir -p /tmp/one",
+            "touch /tmp/one/two",
+        ]
+        assert [c.metadata.description for c in commands[:2]] == [
+            "Custom wrapper description setup 1",
+            "Custom wrapper description setup 2",
+        ]
+        assert 'complex wrapper -- "$@"' in commands[2].command
+        assert commands[2].metadata.description == "Write test_env wrapper to file"
+        assert len(commands) == 3
+        assert self.builder._wrapper_commands[:2] == [
+            "mkdir -p /tmp/one",
+            "touch /tmp/one/two",
+        ]
+        assert 'complex wrapper -- "$@"' in self.builder._wrapper_commands[2]
+        assert len(self.builder._wrapper_commands) == 3
 
-    @patch(
-        "panther.plugins.environments.execution_environment.command_generation_utils.CommandSummarizer"
-    )
-    def test_add_wrapper_command_deduplication(self, mock_summarizer):
+        # Every command carries the options
+        assert all(c.metadata.is_critical is True for c in commands)
+
+    def test_add_wrapper_command_deduplication(self):
         """Test wrapper command deduplication."""
-        mock_summarizer.summarize_single_command.return_value = "wrapper setup..."
-        self.mock_wrapper_generator.generate_environment_wrapper.return_value = (
-            "wrapper"
-        )
-
         # Add the same wrapper command twice
-        self.builder.add_wrapper_command("duplicate command")
-        self.builder.add_wrapper_command("duplicate command")
+        self.builder.add_wrapper_command(main_command_wrapper="duplicate command")
+        self.builder.add_wrapper_command(main_command_wrapper="duplicate command")
 
-        # Should only be called once due to deduplication
-        assert self.mock_wrapper_generator.generate_environment_wrapper.call_count == 1
+        # Only the first one is added
         assert len(self.builder._wrapper_commands) == 1
+        assert len(self.builder.command_builder.build_commands()) == 1
 
         # Should log about skipping duplicate
         debug_calls = [call[0][0] for call in self.mock_logger.debug.call_args_list]
         assert any("Skipping duplicate wrapper command" in call for call in debug_calls)
 
-    def test_add_conditional_wrapper(self):
-        """Test adding a conditional wrapper command."""
-        self.mock_wrapper_generator.generate_conditional_wrapper.return_value = (
-            "conditional wrapper"
-        )
+    def test_add_wrapper_command_logs_a_masked_summary(self):
+        """Test that both wrapper debug lines log a masked summary of at most 100 characters."""
+        wrapper = "tool --password=hunter2 " + "x" * 120 + " --"
+        self.builder.add_wrapper_command(main_command_wrapper=wrapper)
+        self.builder.add_wrapper_command(main_command_wrapper=wrapper)
 
-        result = self.builder.add_conditional_wrapper(
-            condition="command -v strace",
-            wrapper_command="strace -o trace.out",
-            description="Conditional strace",
-            fallback_message="strace not available",
-            is_critical=False,
-        )
+        # The wrapper file itself keeps the value: only the log lines are masked
+        assert "--password=hunter2 " in self.builder._wrapper_commands[0]
 
-        assert result == self.builder
-
-        # Check wrapper generator was called
-        self.mock_wrapper_generator.generate_conditional_wrapper.assert_called_once_with(
-            "command -v strace",
-            "test_env",
-            "strace -o trace.out",
-            "test_service",
-            "strace not available",
-        )
-
-        # Check command was added
-        assert len(self.builder._wrapper_commands) == 1
-        assert self.builder._wrapper_commands[0] == "conditional wrapper"
+        logged = [
+            arg
+            for call in self.mock_logger.debug.call_args_list
+            for arg in call[0][1:]
+            if isinstance(arg, str) and arg.startswith("tool ")
+        ]
+        assert len(logged) == 2  # the "Added wrapper" line and the duplicate line
+        for text in logged:
+            assert "hunter2" not in text
+            assert "password=<MASKED>" in text
+            assert len(text) <= 100
 
     def test_add_post_processing(self):
         """Test adding post-processing command."""
@@ -690,10 +642,7 @@ class TestExecutionEnvironmentCommandBuilder:
         mock_summarizer.summarize_command_list.return_value = "wrapper commands..."
 
         # Add wrapper command
-        self.mock_wrapper_generator.generate_environment_wrapper.return_value = (
-            "wrapper1"
-        )
-        self.builder.add_wrapper_command("wrapper command 1")
+        self.builder.add_wrapper_command(main_command_wrapper="wrapper command 1")
 
         # Mock command builder processing
         with patch.object(
@@ -779,14 +728,11 @@ class TestExecutionEnvironmentCommandBuilder:
         mock_summarizer.summarize_command_list.return_value = "commands..."
 
         # Add both types of commands
-        self.mock_wrapper_generator.generate_environment_wrapper.return_value = (
-            "wrapper1"
-        )
         self.mock_wrapper_generator.generate_post_processing_command.return_value = (
             "post1"
         )
 
-        self.builder.add_wrapper_command("wrapper command")
+        self.builder.add_wrapper_command(main_command_wrapper="wrapper command")
         self.builder.add_post_processing(
             "/tmp/input", "/tmp/output", "process", "Analysis"
         )
@@ -856,10 +802,7 @@ class TestExecutionEnvironmentCommandBuilder:
             del self.mock_service.environments
 
         # Add a wrapper command
-        self.mock_wrapper_generator.generate_environment_wrapper.return_value = (
-            "wrapper1"
-        )
-        self.builder.add_wrapper_command("wrapper command")
+        self.builder.add_wrapper_command(main_command_wrapper="wrapper command")
 
         with patch.object(
             self.builder.command_builder, "process_commands"
@@ -1019,7 +962,6 @@ class TestConvenienceFunction:
         assert result == mock_builder
 
 
-@pytest.mark.unit
 class TestCommandGenerationUtilsIntegration:
     """Integration-like tests within unit test scope."""
 
@@ -1049,7 +991,6 @@ class TestCommandGenerationUtilsIntegration:
         assert builder.service_name == "integration_service"
         assert builder.environment_name == "integration_test"
 
-        # Register an output file
         output_path = builder.register_output_file(
             file_type="test_output",
             extension="log",
@@ -1061,17 +1002,18 @@ class TestCommandGenerationUtilsIntegration:
 
         # Verify callback was called for output registration
         mock_callback.assert_called_with(
-            "test_output", expected_path, "integration_service"
+            "test_output",
+            expected_path,
+            "integration_service",
+            description="Integration test output",
+            is_primary=True,
         )
 
-        # Add wrapper command
         builder.add_wrapper_command(
-            wrapper_command="echo 'Starting integration test'",
+            main_command_wrapper="strace -o /tmp/integration.trace --",
             description="Integration test wrapper",
-            additional_env_vars={"TEST_MODE": "integration"},
         )
 
-        # Add post-processing
         builder.add_post_processing(
             input_file="/tmp/input.log",
             output_file="/tmp/processed.log",
@@ -1081,6 +1023,9 @@ class TestCommandGenerationUtilsIntegration:
 
         # Verify internal state
         assert len(builder._wrapper_commands) == 1
+        assert (
+            'strace -o /tmp/integration.trace -- "$@"' in builder._wrapper_commands[0]
+        )
         assert len(builder._post_run_commands) == 1
 
         # Test build and apply with mock modifier
@@ -1112,34 +1057,32 @@ class TestCommandGenerationUtilsIntegration:
         """Test OutputFileManager with real callback integration."""
         registered_files = []
 
-        def test_callback(file_type, file_path, service_name):
-            registered_files.append((file_type, file_path, service_name))
+        def test_callback(
+            file_type, file_path, service_name, description=None, is_primary=True
+        ):
+            registered_files.append(
+                (file_type, file_path, service_name, description, is_primary)
+            )
 
         manager = OutputFileManager(test_callback)
 
         # Register multiple files
-        spec1 = manager.register_output_file(
+        manager.register_output_file(
             "profile", "/tmp/profile1.prof", "service1", "CPU profile"
         )
-        spec2 = manager.register_output_file(
-            "trace", "/tmp/trace1.out", "service1", "System calls"
+        manager.register_output_file(
+            "trace", "/tmp/trace1.out", "service1", "System calls", is_primary=False
         )
-        spec3 = manager.register_output_file(
+        manager.register_output_file(
             "profile", "/tmp/profile2.prof", "service2", "Memory profile"
         )
 
-        # Verify callback was called for each registration
-        assert len(registered_files) == 3
-        assert ("profile", "/tmp/profile1.prof", "service1") in registered_files
-        assert ("trace", "/tmp/trace1.out", "service1") in registered_files
-        assert ("profile", "/tmp/profile2.prof", "service2") in registered_files
-
-        # Test filtering by service
-        service1_files = manager.get_registered_files("service1")
-        assert len(service1_files) == 2
-        assert spec1 in service1_files
-        assert spec2 in service1_files
-        assert spec3 not in service1_files
+        # Verify callback was called for each registration, with its extras
+        assert registered_files == [
+            ("profile", "/tmp/profile1.prof", "service1", "CPU profile", True),
+            ("trace", "/tmp/trace1.out", "service1", "System calls", False),
+            ("profile", "/tmp/profile2.prof", "service2", "Memory profile", True),
+        ]
 
         # Test path generation
         path = manager.generate_output_path(
@@ -1150,42 +1093,6 @@ class TestCommandGenerationUtilsIntegration:
     def test_wrapper_command_generator_integration(self):
         """Test WrapperCommandGenerator with complex scenarios."""
         generator = WrapperCommandGenerator()
-
-        # Test complex environment wrapper
-        wrapper = generator.generate_environment_wrapper(
-            environment_name="complex_profiler",
-            wrapper_command="profiler --start --output=/tmp/prof.out",
-            service_name="performance_test",
-            additional_env_vars={
-                "PROFILER_MODE": "detailed",
-                "PROFILER_INTERVAL": "1000",
-                "PROFILER_THREADS": "all",
-            },
-        )
-
-        # Verify structure and content
-        assert "# Setup complex_profiler wrapper for performance_test" in wrapper
-        assert "export PROFILER_MODE=detailed" in wrapper
-        assert "export PROFILER_INTERVAL=1000" in wrapper
-        assert "export PROFILER_THREADS=all" in wrapper
-        assert "profiler --start --output=/tmp/prof.out" in wrapper
-        assert "/app/logs/performance_test_exec_env_setup.log" in wrapper
-
-        # Test conditional wrapper with complex condition
-        conditional = generator.generate_conditional_wrapper(
-            condition="[ -x /usr/bin/profiler ] && [ -w /tmp ]",
-            environment_name="conditional_profiler",
-            wrapper_command="profiler --safe-mode",
-            service_name="safe_service",
-            fallback_message="Profiler not available or /tmp not writable",
-        )
-
-        # Verify conditional structure
-        assert "if [ -x /usr/bin/profiler ] && [ -w /tmp ]; then" in conditional
-        assert "profiler --safe-mode" in conditional
-        assert "else" in conditional
-        assert "Profiler not available or /tmp not writable" in conditional
-        assert "fi" in conditional
 
         # Test post-processing with error handling
         post_cmd = generator.generate_post_processing_command(

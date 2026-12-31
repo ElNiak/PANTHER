@@ -4,7 +4,7 @@ This module defines events specific to plugin lifecycle management.
 """
 
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from panther.core.events.base.event_base import BaseEvent, EventType
 
@@ -51,16 +51,6 @@ class PluginEvent(BaseEvent):
         self.event_type = event_type
         self.plugin_name = plugin_name
         self.plugin_type = plugin_type
-
-    @property
-    def plugin_name_property(self) -> str:
-        """Return the plugin name."""
-        return self.data.get("plugin_name", "")
-
-    @property
-    def plugin_type_property(self) -> str:
-        """Return the plugin type."""
-        return self.data.get("plugin_type", "")
 
 
 class PluginLoadingStartedEvent(PluginEvent):

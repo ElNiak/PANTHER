@@ -1,6 +1,5 @@
 """Tests for panther.core.outputs.service_health_analyzer."""
 
-from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -10,8 +9,6 @@ from panther.core.outputs.service_health_analyzer import (
     ServiceHealth,
     ServiceHealthAnalyzer,
 )
-
-pytestmark = [pytest.mark.unit]
 
 
 @pytest.fixture
@@ -136,6 +133,27 @@ class TestServiceHealthAnalyzer:
         assert result.phases_completed["compile"] is True
         assert result.phases_completed["pre-compile"] is False
         assert result.phases_completed["test"] is False
+
+    def test_empty_pre_created_logs_complete_no_phase(self, analyzer, service_log_dir):
+        """The entrypoint's empty stdout.log and stderr.log are not output."""
+        for phase in STANDARD_PHASES:
+            (service_log_dir / phase / "stdout.log").write_text("")
+            (service_log_dir / phase / "stderr.log").write_text("")
+
+        result = analyzer.analyze_service("svc", "iut", service_log_dir)
+
+        assert result.phases_completed == {phase: False for phase in STANDARD_PHASES}
+        assert result.status == "unknown"
+
+    def test_a_command_status_file_completes_its_phase(self, analyzer, service_log_dir):
+        """A phase whose command wrote its status file is complete."""
+        (service_log_dir / "runtime" / "cmd-1-status.txt").write_text("")
+        (service_log_dir / "runtime" / "stdout.log").write_text("")
+
+        result = analyzer.analyze_service("svc", "iut", service_log_dir)
+
+        assert result.phases_completed["runtime"] is True
+        assert result.phases_completed["compile"] is False
 
     def test_compilation_failure_detected(self, analyzer, service_log_dir):
         (service_log_dir / "compile" / "stderr.log").write_text(
@@ -269,6 +287,275 @@ class TestServiceHealthAnalyzer:
         assert result.compilation_succeeded
         assert result.exit_code is None
         assert not result.crashed
+
+
+def entrypoint_log(log_dir, *messages):
+    """Write what the service svc's entrypoint logged, one line per message."""
+    lines = [f"[2026-01-02 03:04:05] {message}\n" for message in messages]
+    (log_dir / "svc_entrypoint.log").write_text("".join(lines), encoding="utf-8")
+
+
+START = "Current working directory: /app"
+RUNS = "Running command: ./server -p 4443"
+POST_RUN = "Executing post-run commands..."
+LDD_FAILED = "ERROR: ldd command failed, exiting"
+NOT_FOUND = "ERROR: Command not found"
+NOT_STARTED = "The run command had not started when the outputs were read"
+
+
+class TestServiceThatDidNotRun:
+    """Tests of the grade read from the Docker Compose entrypoint's log."""
+
+    @pytest.mark.parametrize(
+        ("messages", "reason"),
+        [
+            # The last attempt's failure counts, not an earlier one's
+            (
+                [
+                    START,
+                    "ERROR: Service 'svc' has nothing to run: no command ran",
+                    POST_RUN,
+                    START,
+                    LDD_FAILED,
+                ],
+                "ldd command failed, exiting",
+            ),
+            # An attempt still under way leaves the one before it to say why
+            (
+                [START, LDD_FAILED, START, "Phase directories created"],
+                "ldd command failed, exiting",
+            ),
+            # ... but not an attempt further back
+            ([START, LDD_FAILED, START, "Compiling", START, "Compiling"], NOT_STARTED),
+            ([START, "WARNING: hostname -i failed (exit 1): x"], NOT_STARTED),
+            # A status a phase command reported is not the failure that ended it
+            (
+                [
+                    START,
+                    "Command 1 in phase PRE_RUN exited with status 0: Command 1",
+                    "ERROR: Function wait_peer not defined",
+                ],
+                "Function wait_peer not defined",
+            ),
+        ],
+    )
+    def test_the_reason_is_the_failure_that_ended_the_last_attempt(
+        self, analyzer, service_log_dir, messages, reason
+    ):
+        (service_log_dir / "runtime" / "current_dir_during_exec.log").write_text("/\n")
+        entrypoint_log(service_log_dir, *messages)
+
+        result = analyzer.analyze_service("svc", "iut", service_log_dir)
+
+        assert (result.status, result.not_run_reason) == ("failed", reason)
+        assert result.error_summary == reason
+        assert result.phases_completed["runtime"] is False
+
+    def test_the_ldd_reason_skips_the_shells_trace(self, analyzer, service_log_dir):
+        entrypoint_log(service_log_dir, START, LDD_FAILED)
+        (service_log_dir / "runtime" / "ldd_error.log").write_text(
+            "+ ldd ./server\n\n\tnot a dynamic executable\nmore\n"
+        )
+
+        result = analyzer.analyze_service("svc", "iut", service_log_dir)
+
+        assert result.not_run_reason == "ldd command failed: not a dynamic executable"
+
+    def test_an_exit_code_of_0_also_says_that_the_entrypoint_ended(
+        self, analyzer, service_log_dir
+    ):
+        entrypoint_log(service_log_dir, START)
+
+        result = analyzer.analyze_service(
+            "svc", "iut", service_log_dir, container_exit_code=0
+        )
+
+        assert (result.status, result.not_run_reason) == (
+            "failed",
+            "The entrypoint ended with exit code 0 before it started the run command",
+        )
+
+    def test_a_byte_that_is_not_utf8_in_the_entrypoint_log_is_replaced(
+        self, analyzer, service_log_dir
+    ):
+        (service_log_dir / "svc_entrypoint.log").write_bytes(
+            b"[2026-01-02 03:04:05] Current working directory: /app\n"
+            b"[2026-01-02 03:04:06] Failed to change to directory: /caf\xff\n"
+        )
+
+        result = analyzer.analyze_service("svc", "iut", service_log_dir)
+
+        assert (result.status, result.not_run_reason) == (
+            "failed",
+            "Failed to change to directory: /caf\ufffd",
+        )
+
+    def test_a_byte_that_is_not_utf8_in_the_ldd_error_is_replaced(
+        self, analyzer, service_log_dir
+    ):
+        entrypoint_log(service_log_dir, START, LDD_FAILED)
+        (service_log_dir / "runtime" / "ldd_error.log").write_bytes(
+            b"ldd: ./caf\xff: No such file or directory\n"
+        )
+
+        result = analyzer.analyze_service("svc", "iut", service_log_dir)
+
+        assert (result.status, result.not_run_reason) == (
+            "failed",
+            "ldd command failed: ldd: ./caf\ufffd: No such file or directory",
+        )
+
+    @pytest.mark.parametrize(
+        "messages",
+        [
+            [START, RUNS],
+            # A post-run command that is not found says nothing about the program
+            [START, RUNS, POST_RUN, NOT_FOUND],
+            # Not found once, then up
+            [START, RUNS, NOT_FOUND, POST_RUN, START, RUNS],
+            # A loop whose program ran once is not one that never ran
+            [START, RUNS, POST_RUN, START, LDD_FAILED],
+        ],
+    )
+    def test_a_program_that_ran_is_not_failed_by_the_entrypoints_log(
+        self, analyzer, service_log_dir, messages
+    ):
+        (service_log_dir / "runtime" / "stdout.log").write_text("ok")
+        entrypoint_log(service_log_dir, *messages)
+
+        result = analyzer.analyze_service("svc", "iut", service_log_dir)
+
+        assert (result.status, result.not_run_reason) == ("healthy", None)
+        assert result.phases_completed["runtime"] is True
+
+    def test_the_container_code_does_not_replace_the_programs(
+        self, analyzer, service_log_dir
+    ):
+        (service_log_dir / "runtime" / "stdout.log").write_text("ok")
+        entrypoint_log(service_log_dir, START, RUNS, POST_RUN)
+
+        result = analyzer.analyze_service(
+            "svc", "iut", service_log_dir, restart_count=0, container_exit_code=127
+        )
+
+        assert (result.status, result.exit_code) == ("healthy", 0)
+
+    def test_an_entrypoint_log_that_is_no_file_is_not_read(
+        self, analyzer, service_log_dir
+    ):
+        (service_log_dir / "runtime" / "stdout.log").write_text("ok")
+        (service_log_dir / "svc_entrypoint.log").mkdir()
+
+        result = analyzer.analyze_service("svc", "iut", service_log_dir)
+
+        assert result.status == "healthy"
+
+
+class TestRestartedService:
+    """Tests of the grade of a service Docker restarted."""
+
+    @pytest.mark.parametrize(
+        ("logged", "container_exit_code", "status", "exit_code", "reason"),
+        [
+            ("ok", None, "degraded", None, ""),
+            ("ok", 0, "degraded", 0, ""),
+            (
+                "ok",
+                139,
+                "failed",
+                139,
+                "The container ended with exit code 139 (signal 11, SIGSEGV); ",
+            ),
+            # A restart never lifts what the logs alone make failed
+            ("exit code: 5", 0, "failed", 5, ""),
+            ("exit code: 5", None, "failed", 5, ""),
+            (
+                "exit code: 5",
+                3,
+                "failed",
+                3,
+                "The container ended with exit code 3; ",
+            ),
+        ],
+    )
+    def test_the_grade_follows_the_containers_last_exit_code(
+        self,
+        analyzer,
+        service_log_dir,
+        logged,
+        container_exit_code,
+        status,
+        exit_code,
+        reason,
+    ):
+        (service_log_dir / "runtime" / "stdout.log").write_text(logged)
+
+        result = analyzer.analyze_service(
+            "svc",
+            "iut",
+            service_log_dir,
+            restart_count=2,
+            container_exit_code=container_exit_code,
+        )
+
+        assert (result.status, result.exit_code) == (status, exit_code)
+        assert result.error_summary == f"{reason}Docker restarted it 2 times"
+        assert result.to_dict()["restart_count"] == 2
+
+    def test_the_summary_keeps_the_count_beside_a_long_reason(
+        self, analyzer, service_log_dir
+    ):
+        entrypoint_log(
+            service_log_dir, START, f"Failed to change to directory: /{'d' * 300}"
+        )
+        (service_log_dir / "runtime" / "stderr.log").write_text("ERROR: boom\n")
+
+        result = analyzer.analyze_service(
+            "svc", "iut", service_log_dir, restart_count=21
+        )
+
+        assert len(result.error_summary) == 200
+        assert result.error_summary.endswith("ddd; Docker restarted it 21 times")
+
+    def test_the_summary_ends_with_the_first_error(self, analyzer, service_log_dir):
+        entrypoint_log(service_log_dir, START, RUNS, NOT_FOUND, POST_RUN)
+        (service_log_dir / "runtime" / "stderr.log").write_text(
+            "ERROR: boom\nERROR: again\n"
+        )
+
+        result = analyzer.analyze_service(
+            "svc", "iut", service_log_dir, restart_count=1
+        )
+
+        assert result.error_summary == (
+            "Command not found; Docker restarted it 1 time; ERROR: boom"
+        )
+
+    @pytest.mark.parametrize(
+        ("count", "code", "status"),
+        [
+            (3, 0, "degraded"),
+            (True, 0, "healthy"),
+            ("3", 0, "healthy"),
+            (0, 1, "failed"),
+            (0, True, "healthy"),
+            (0, "1", "healthy"),
+        ],
+    )
+    def test_the_managers_container_state_is_read_when_it_is_a_number(
+        self, analyzer, service_log_dir, count, code, status
+    ):
+        (service_log_dir / "runtime" / "stdout.log").write_text("ok")
+        manager = Mock(
+            service_name="svc",
+            container_restart_count=count,
+            container_last_exit_code=code,
+        )
+        manager.get_output_patterns.return_value = []
+
+        (result,) = analyzer.analyze_all_services([manager], lambda _: service_log_dir)
+
+        assert result.status == status
 
 
 class TestBashTraceFiltering:

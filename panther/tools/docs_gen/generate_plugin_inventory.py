@@ -83,29 +83,15 @@ def _get_relative_path(file_path: Optional[str], plugin_root: Path) -> str:
         return str(file_path)
 
 
-def _determine_dev_status(manifest, plugin_dir: Optional[Path]) -> str:
-    """Determine development status from tags or README fallback.
+def _determine_dev_status(manifest) -> str:
+    """Determine development status from the manifest tags.
 
-    Checks manifest.tags for 'wip' or 'experimental' first,
-    falls back to README.md warning check for backward compat.
+    A plugin tagged 'wip' or 'experimental' is experimental. Any other plugin
+    is ok when it has a docstring, and unknown otherwise.
     """
     tags = manifest.tags or []
     if "wip" in tags or "experimental" in tags:
         return "experimental"
-
-    # Fallback: check README for development status warning
-    if plugin_dir:
-        readme_path = plugin_dir / "README.md"
-        if readme_path.exists():
-            try:
-                content = readme_path.read_text(encoding="utf-8")
-                if '!!! warning "Development Status"' in content:
-                    return "not totally working"
-            except Exception:
-                pass
-            return "ok"
-
-    # No README and no tags — use docstring presence as proxy
     if _has_docstring(manifest):
         return "ok"
     return "unknown"
@@ -156,7 +142,7 @@ def _group_plugins(manifests, plugin_root: Path) -> Dict[str, Dict[str, list]]:
                 "supported_protocols": manifest.supported_protocols or [],
                 "tags": manifest.tags or [],
                 "has_docs": _has_readme(plugin_dir) or _has_docstring(manifest),
-                "development_status": _determine_dev_status(manifest, plugin_dir),
+                "development_status": _determine_dev_status(manifest),
             }
         )
 
@@ -178,14 +164,11 @@ def _group_protocols(protocol_plugins, plugin_root: Path) -> Dict[str, list]:
         class_name = metadata.get("class_name", "")
         file_path = None
         if class_name:
-            try:
-                module_name = class_name.rsplit(".", 1)[0]
-                import importlib
+            module_name = class_name.rsplit(".", 1)[0]
+            import importlib
 
-                mod = importlib.import_module(module_name)
-                file_path = getattr(mod, "__file__", None)
-            except Exception:
-                pass
+            mod = importlib.import_module(module_name)
+            file_path = getattr(mod, "__file__", None)
 
         plugin_dir = _get_plugin_dir(file_path) if file_path else None
         rel_path = (
@@ -308,7 +291,7 @@ def _output_markdown(grouped, missing_docs):
                 dev_status = plugin["development_status"]
                 status_label = (
                     "warning"
-                    if dev_status in ("not totally working", "experimental")
+                    if dev_status == "experimental"
                     else "ok" if dev_status == "ok" else "?"
                 )
 

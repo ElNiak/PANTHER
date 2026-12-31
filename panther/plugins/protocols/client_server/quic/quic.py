@@ -1,5 +1,4 @@
-"""
-QUIC Protocol Plugin
+"""QUIC Protocol Plugin.
 
 This plugin defines the QUIC protocol metadata including supported versions,
 capabilities, and configuration schema. Service implementations will
@@ -89,21 +88,19 @@ from panther.plugins.protocols.protocol_interface import IProtocolManager
     },
 )
 class QUICProtocol(IProtocolManager):
-    """
-    QUIC Protocol Manager
+    """QUIC Protocol Manager.
 
-    This class manages QUIC protocol configurations and provides
-    version-specific parameters for QUIC implementations.
+    This class manages QUIC protocol configurations and provides the
+    default server and client ports for QUIC implementations.
     """
 
     def __init__(self):
         """Initialize QUIC protocol manager.
 
-        Sets up logging and skips parent YAML loading since configuration
-        is handled through the decorator metadata system.
+        Skips parent YAML loading since configuration is handled through
+        the decorator metadata system.
         """
         # Skip parent init since we don't need the old YAML loading
-        self.logger = logging.getLogger("QUICProtocol")
 
     def validate_config(self):
         """Validate QUIC protocol configuration.
@@ -129,61 +126,6 @@ class QUICProtocol(IProtocolManager):
         """
         # Return the default config from decorator
         return self.get_protocol_metadata().get("default_config", {})
-
-    def get_version_parameters(self, version: str) -> dict:
-        """Get version-specific QUIC protocol parameters.
-
-        Retrieves configuration parameters that are specific to a particular
-        QUIC version, including version negotiation settings and vulnerability
-        testing parameters.
-
-        Args:
-            version: QUIC version identifier (e.g., 'rfc9000', 'draft-27').
-
-        Returns:
-            dict: Version-specific parameters including initial version hex,
-                  version negotiation flag, compatible versions list, and
-                  optional vulnerability test settings.
-
-        Examples:
-            >>> params = self.get_version_parameters('rfc9000')
-            >>> print(params['initial_version'])
-            '00000001'
-        """
-        # Version-specific parameters that might differ
-        version_params = {
-            "rfc9000": {
-                "initial_version": "00000001",
-                "version_negotiation": True,
-                "compatible_versions": ["rfc9000"],
-            },
-            "draft-29": {
-                "initial_version": "ff00001d",  # 0xFF00001D
-                "version_negotiation": True,
-                "compatible_versions": ["draft-29"],
-            },
-            "draft-27": {
-                "initial_version": "ff00001b",  # 0xFF00001B
-                "version_negotiation": True,
-                "compatible_versions": ["draft-27"],
-            },
-            "draft-27-vuln1": {
-                "initial_version": "ff00001b",
-                "version_negotiation": True,
-                "compatible_versions": ["draft-27"],
-                # Specific parameters for vulnerability testing
-                "enable_vuln_test": "vuln1",
-            },
-            "draft-27-vuln2": {
-                "initial_version": "ff00001b",
-                "version_negotiation": True,
-                "compatible_versions": ["draft-27"],
-                # Specific parameters for vulnerability testing
-                "enable_vuln_test": "vuln2",
-            },
-        }
-
-        return version_params.get(version, {})
 
     @classmethod
     def get_default_server_port(cls) -> int:
@@ -211,6 +153,12 @@ class QUICProtocol(IProtocolManager):
         """
         return 0  # Ephemeral port
 
+    @classmethod
+    def get_transport(cls) -> str:
+        """Get the transport QUIC runs over.
 
-# Import logging after class definition to avoid circular imports
-import logging
+        Returns:
+            str: ``"udp"``, so a QUIC service's default port mapping ends in
+            ``/udp``.
+        """
+        return "udp"

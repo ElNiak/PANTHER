@@ -1,5 +1,4 @@
-"""
-Unified Plugin Migration Tool for PANTHER
+"""Unified Plugin Migration Tool for PANTHER.
 
 This module provides a comprehensive plugin migration and management utility
 that combines enhanced introspection capabilities with practical migration features.
@@ -10,7 +9,7 @@ import logging
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional
 
 try:
     import yaml
@@ -30,13 +29,6 @@ try:
     HAS_EXTERNAL_RESOLVER = True
 except ImportError:
     HAS_EXTERNAL_RESOLVER = False
-
-try:
-    from panther.plugins.plugin_manager import PluginManager
-
-    HAS_MANAGERS = True
-except ImportError:
-    HAS_MANAGERS = False
 
 
 class PluginAnalyzer:
@@ -63,7 +55,7 @@ class PluginAnalyzer:
     # External runtime dependencies patterns
     EXTERNAL_TOOLS = {
         "docker": r"docker|container|dockerfile",
-        "docker-compose": r"docker-compose|compose\.(Union[yml, yaml])",
+        "docker-compose": r"docker-compose|compose\.(yml|yaml)",
         "valgrind": r"valgrind|memcheck|helgrind",
         "strace": r"strace|syscall|trace",
         "gperf": r"gperftools|profiling|tcmalloc",
@@ -73,11 +65,11 @@ class PluginAnalyzer:
     }
 
     def __init__(self):
+        """Create the analyzer's logger."""
         self.logger = logging.getLogger("PluginAnalyzer")
 
     def analyze_plugin_directory(self, plugin_path: Path) -> Dict[str, Any]:
-        """
-        Analyze a plugin directory to extract comprehensive metadata.
+        """Analyze a plugin directory to extract comprehensive metadata.
 
         Returns:
             Dictionary with analysis results including decorators, dependencies, etc.
@@ -234,7 +226,7 @@ class PluginAnalyzer:
                         if line.strip() and not line.startswith("#"):
                             metadata["description"] = line.strip()
                             break
-            except Exception:
+            except (OSError, UnicodeDecodeError):
                 pass
 
         # Extract type-specific metadata from path
@@ -276,33 +268,28 @@ class PluginAnalyzer:
                     deps.append("cmake>=3.10")
                 if "gcc" in content.lower() or "g++" in content.lower():
                     deps.append("gcc")
-        except Exception:
+        except (OSError, UnicodeDecodeError):
             pass
         return deps
 
 
 class PluginMigrationTool:
-    """
-    Unified plugin migration tool that provides comprehensive migration capabilities.
-    """
+    """Unified plugin migration tool that provides comprehensive migration capabilities."""
 
     def __init__(self):
+        """Create the logger, the analyzer and the optional components."""
         self.logger = logging.getLogger("PluginMigrationTool")
         self.analyzer = PluginAnalyzer()
 
         # Optional components
-        self.external_resolver = None
-        if HAS_EXTERNAL_RESOLVER:
-            try:
-                self.external_resolver = ExternalDependencyResolver()
-            except Exception:
-                pass
+        self.external_resolver = (
+            ExternalDependencyResolver() if HAS_EXTERNAL_RESOLVER else None
+        )
 
     def scan_plugins(
         self, base_path: Path, include_manifested: bool = False
     ) -> Dict[str, Any]:
-        """
-        Scan for plugins and return comprehensive analysis.
+        """Scan for plugins and return comprehensive analysis.
 
         Args:
             base_path: Base path to scan
@@ -365,8 +352,7 @@ class PluginMigrationTool:
     def generate_manifest(
         self, plugin_path: Path, plugin_type: Optional[PluginType] = None
     ) -> PluginManifest:
-        """
-        Generate a comprehensive manifest for a plugin.
+        """Generate a comprehensive manifest for a plugin.
 
         Args:
             plugin_path: Path to plugin directory
@@ -375,7 +361,6 @@ class PluginMigrationTool:
         Returns:
             Generated PluginManifest
         """
-        # Analyze the plugin
         analysis = self.analyzer.analyze_plugin_directory(plugin_path)
 
         # Use decorator info if available, otherwise infer
@@ -430,8 +415,7 @@ class PluginMigrationTool:
         force: bool = False,
         update_existing: bool = True,
     ) -> Dict[str, Any]:
-        """
-        Migrate plugins by generating or updating manifests.
+        """Migrate plugins by generating or updating manifests.
 
         Args:
             base_path: Base path to scan
@@ -466,7 +450,6 @@ class PluginMigrationTool:
                     results["skipped"].append(plugin_info["name"])
                     continue
 
-                # Generate new manifest
                 new_manifest = self.generate_manifest(
                     plugin_path, plugin_info["plugin_type"]
                 )
@@ -534,39 +517,10 @@ class PluginMigrationTool:
                 ],
             }
 
-        return self.external_resolver.validate_dependencies(
+        results = self.external_resolver.check_all_dependencies(
             manifest.external_dependencies
         )
-
-    def migrate_plugin_manager(self, old_manager, event_manager=None):
-        """Migrate from old PluginManager to PluginManager."""
-        if not HAS_MANAGERS:
-            raise RuntimeError("Plugin managers not available for migration")
-
-        # Extract plugin directories
-        plugin_dirs = []
-        if hasattr(old_manager, "plugin_manager") and old_manager.plugin_manager:
-            base_dir = getattr(old_manager.plugin_manager, "plugins_base_dir", None)
-            if base_dir:
-                plugin_dirs.append(str(base_dir))
-
-        # Create unified manager
-        unified_manager = PluginManager(
-            plugin_manager=old_manager.plugins_loader,
-            plugin_directories=plugin_dirs,
-            event_manager=event_manager or getattr(old_manager, "event_manager", None),
-        )
-
-        # Migrate cached plugins
-        for attr in [
-            "protocol_plugins",
-            "network_environment_plugins",
-            "execution_environment_plugins",
-        ]:
-            if hasattr(old_manager, attr):
-                setattr(unified_manager, attr, getattr(old_manager, attr))
-
-        return unified_manager
+        return {**results, "errors": []}
 
     def _manifest_from_decorator(
         self, plugin_path: Path, decorator_info: Dict[str, Any]
@@ -669,7 +623,11 @@ class PluginMigrationTool:
         return None
 
     def _infer_plugin_type(self, path: Path) -> Optional[PluginType]:
-        """Infer plugin type from path structure."""
+        """Infer plugin type from path structure.
+
+        A path under ``environments/`` that names neither environment subtype
+        holds no plugin (only support modules live there), so it has no type.
+        """
         path_str = str(path).lower()
 
         if "services" in path_str:
@@ -684,9 +642,7 @@ class PluginMigrationTool:
                 return PluginType.NETWORK_ENVIRONMENT
             elif "execution_environment" in path_str:
                 return PluginType.EXECUTION_ENVIRONMENT
-            else:
-                # Default to network environment for backward compatibility
-                return PluginType.NETWORK_ENVIRONMENT
+            return None
         elif "protocols" in path_str:
             return PluginType.PROTOCOL
         elif "observers" in path_str:
@@ -840,6 +796,9 @@ Examples:
 
   # Validate specific plugin
   panther-plugin-tool validate --plugin services/iut/picoquic
+
+  # Check a plugin's external tools (exits 1 when one is missing)
+  panther-plugin-tool check-deps --plugin services/iut/picoquic
         """,
     )
 
@@ -1025,6 +984,9 @@ Examples:
                 print("\nErrors:")
                 for dep in results["errors"]:
                     print(f"  ! {dep['dependency']}: {dep['error']}")
+
+            if results["missing"] or results["errors"]:
+                sys.exit(1)
 
         except Exception as e:
             print(f"Error checking dependencies: {e}")

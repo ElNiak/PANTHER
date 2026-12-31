@@ -31,7 +31,6 @@ observers:
     storage_path: "outputs/storage"
     enable_compression: true
     log_level: "INFO"
-    retention_days: 30
 
   experiment:
     enabled: true
@@ -44,7 +43,6 @@ observers:
 paths:
   output_dir: "outputs"
   log_dir: "outputs/logs"
-  config_dir: "panther/configs"
   plugin_dir: "panther/plugins"
 
 docker:
@@ -74,11 +72,11 @@ fast_fail:
   critical_only: false              # Detect cascades for all error types
   max_errors_before_fail: 3         # LOW threshold - fail after 3 errors
   timeout_cascade_threshold: 2      # AGGRESSIVE - fail after 2 consecutive timeouts
-  disk_space_threshold_gb: 0.1      # VERY LOW - 100MB threshold
+  disk_space_threshold_gb: 0.1      # VERY LOW - below 100MB free, end the run after a test with fast-fail on
 
 tests:
   - name: "Low Error Threshold Test"
-    description: "Test should fail fast after max_errors_before_fail (3 errors)"
+    description: "Sets max_errors_before_fail to 3; no fast-fail check reads it yet, so it does not cap the error count, while the per-category cascade thresholds still escalate repeated errors"
     fast_fail_enabled: true
     network_environment:
       type: "docker_compose"
@@ -98,7 +96,6 @@ tests:
           role: "client"
           target: "ivy_server_low_threshold"
         ports:
-          - "5000:5000"
           - "8081:8081"
         generate_new_certificates: true
 
@@ -119,7 +116,7 @@ tests:
           - "8080:8080"
         generate_new_certificates: true
     steps:
-      wait: 60
+      wait: 400
 
   - name: "Timeout Cascade Test"
     description: "Test should fail fast after timeout_cascade_threshold (2 consecutive timeouts)"
@@ -142,7 +139,6 @@ tests:
           role: "client"
           target: "ivy_server_timeout_cascade"
         ports:
-          - "5001:5000"
           - "8082:8081"
         generate_new_certificates: true
 
@@ -166,7 +162,7 @@ tests:
       wait: 120                      # LONGER wait to trigger timeout cascade
 
   - name: "Disk Space Threshold Test"
-    description: "Test should fail fast if disk space falls below threshold (100MB)"
+    description: "If a check during this test finds less free space than the threshold (100MB), the run should end after it, before the next test"
     fast_fail_enabled: true
     network_environment:
       type: "docker_compose"
@@ -186,7 +182,6 @@ tests:
           role: "client"
           target: "ivy_server_disk_test"
         ports:
-          - "5002:5000"
           - "8084:8081"
         generate_new_certificates: true
 
@@ -207,7 +202,7 @@ tests:
           - "8085:8080"
         generate_new_certificates: true
     steps:
-      wait: 60
+      wait: 400
 
   - name: "Cascade Disabled Test"
     description: "Test with fast-fail disabled should NOT trigger cascade detection"
@@ -230,7 +225,6 @@ tests:
           role: "client"
           target: "ivy_server_cascade_disabled"
         ports:
-          - "5003:5000"
           - "8086:8081"
         generate_new_certificates: true
 
@@ -258,7 +252,7 @@ tests:
     fast_fail_enabled: true
     network_environment:
       type: "docker_compose"
-    iterations: 2                    # Multiple iterations to increase error chances
+    iterations: 2                    # The whole test runs twice to increase error chances
     execution_environment: []
     debug_environment: []
     services:
@@ -274,7 +268,6 @@ tests:
           role: "client"
           target: "ivy_server_multi_error"
         ports:
-          - "5004:5000"
           - "8088:8081"
         generate_new_certificates: true
 
@@ -295,7 +288,7 @@ tests:
           - "8089:8080"
         generate_new_certificates: true
     steps:
-      wait: 60
+      wait: 400
 
   - name: "Resource Exhaustion Test"
     description: "Test designed to potentially trigger resource exhaustion errors"
@@ -318,7 +311,6 @@ tests:
           role: "client"
           target: "ivy_server_resource_test"
         ports:
-          - "5005:5000"
           - "8090:8081"
         generate_new_certificates: true
 
@@ -339,4 +331,4 @@ tests:
           - "8091:8080"
         generate_new_certificates: true
     steps:
-      wait: 60
+      wait: 400

@@ -1,28 +1,53 @@
 """Network environment interface for service orchestration."""
 
+import logging
 import os
 from abc import abstractmethod
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 if TYPE_CHECKING:
     from panther.plugins.plugin_manager import PluginManager
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
-from omegaconf import OmegaConf
 
 from panther.config.core.models.environment import EnvironmentConfig
 from panther.config.core.models.experiment import TestConfig
 from panther.config.core.models.global_config import GlobalConfig
+from panther.config.core.models.network_resolution import NetworkResolutionContext
+from panther.core.command_processor import masked_command_text, masked_commands
+from panther.core.exceptions.fast_fail import ConfigurationException
 from panther.core.observer.management.event_manager import EventManager
 from panther.core.utils import log_omega_config_summary
 from panther.plugins.environments.environment_interface import IEnvironmentPlugin
 from panther.plugins.environments.execution_environment.execution_environment_interface import (
     IExecutionEnvironment,
 )
+from panther.plugins.environments.network_environment.tester_build_sources import (
+    tester_build_sources,
+)
 from panther.plugins.services.services_interface import IServiceManager
 
 # PluginManager functionality now integrated into PluginManager
+
+
+def _shown_parameters(parameters: Any) -> str:
+    """Return the text a log line shows for a template's parameters, masked.
+
+    The names in the mapping are the ones the templates read, such as
+    ``compose_service_keys``. The mask would take that one for the name of a key
+    and hide its value, so it is given the values alone.
+
+    Args:
+        parameters: The parameters by name, or one value such as a service's
+            manager
+
+    Returns:
+        The text, which is ``str(parameters)`` when no value holds a secret
+    """
+    if not isinstance(parameters, dict):
+        return masked_command_text(parameters)
+    values = masked_commands(dict(enumerate(parameters.values()))).values()
+    return str(dict(zip(parameters, values)))
 
 
 class INetworkEnvironment(IEnvironmentPlugin):
@@ -55,7 +80,12 @@ class INetworkEnvironment(IEnvironmentPlugin):
         services_managers: Coordinated service management instances.
         jinja_env: Jinja2 template engine.
         plugin_setup: Flag tracking execution plugin initialization.
+        teardown_error: The error of the last teardown, None when it met none:
+            the one that ended it before its last step, or else the one that a
+            lifecycle manager kept.
     """
+
+    teardown_error: Optional[str] = None
 
     def __init__(
         self,
@@ -81,11 +111,12 @@ class INetworkEnvironment(IEnvironmentPlugin):
         self.test_config = None
         self.services_managers = None
 
-        self.logger.debug(
-            "Environment settings: %s in %s",
-            self.env_config_to_test,
-            self.templates_dir,
-        )
+        if self.logger.isEnabledFor(logging.DEBUG):
+            self.logger.debug(
+                "Environment settings: %s in %s",
+                masked_command_text(self.env_config_to_test, configuration=True),
+                self.templates_dir,
+            )
         self.jinja_env = Environment(
             loader=FileSystemLoader(self.templates_dir),
             autoescape=select_autoescape(["html", "xml", "yml", "yaml"]),
@@ -95,6 +126,7 @@ class INetworkEnvironment(IEnvironmentPlugin):
         )
         self.jinja_env.filters["realpath"] = lambda x: os.path.abspath(x)
         self.jinja_env.filters["is_dict"] = lambda x: isinstance(x, dict)
+        self.jinja_env.globals["tester_build_sources"] = tester_build_sources
 
         # Add regex_replace filter for Docker image name sanitization
         import re
@@ -107,41 +139,92 @@ class INetworkEnvironment(IEnvironmentPlugin):
 
         self.plugin_setup = False
 
-    def setup_execution_plugins(self, timestamp):
-        """Initialize and configure execution analysis environments for coordinated operation.
+    def setup_execution_plugins(
+        self,
+        timestamp: str,
+        services: Optional[List[IServiceManager]] = None,
+    ) -> None:
+        """Set up every declared execution environment on the given services.
 
-        This method orchestrates the setup of execution environments (strace, Valgrind, etc.)
-        that will wrap service execution to provide analysis capabilities. Each execution
-        environment is configured with the current test context and service managers.
-
-        The setup process ensures:
-        1. Each execution environment receives current configuration context
-        2. Execution environments can coordinate with service lifecycle
-        3. Failed execution environment setup is logged but doesn't halt network setup
-        4. Plugin setup state is tracked for coordination
+        This is a network environment's one execution-environment setup: each
+        execution environment (strace, Valgrind, gdb...) wraps the services'
+        commands with the current test context. A failed setup is not caught:
+        the execution environment's own exception propagates unchanged, so the
+        test fails with it. The experiment manager counts the test as failed
+        and consults the fast-fail handler only for its critical types
+        (DockerComposeException, PortConflictException,
+        IvyCompilationException, ResourceExhaustionException,
+        CertificateException).
 
         Args:
-            timestamp (str): Unique timestamp for this test execution session,
-                           used for output file naming and coordination
+            timestamp: Unique timestamp for this test execution session, used
+                for output file naming.
+            services: The service managers to set up; defaults to all of
+                ``services_managers`` (none when it is unset).
 
         Raises:
-            Exception: Individual execution environment setup failures are caught,
-                      logged with full traceback, and don't propagate to prevent
-                      network environment setup failure
+            Exception: Whatever an execution environment's
+                ``setup_environment`` raises, unchanged.
         """
-        # Debug logging for execution environment setup
+        targets = (self.services_managers or []) if services is None else services
+        target_names = [service.service_name for service in targets]
         for execution_env in self.execution_environment:
-            try:
-                self.logger.debug("Setting up execution environment: %s", execution_env)
-                execution_env.setup_environment(
-                    services_managers=self.services_managers,
-                    test_config=self.test_config,
-                    global_config=self.global_config,
-                    timestamp=timestamp,
-                    plugin_manager=self.plugin_manager,
-                )
-            except Exception as e:
-                self.logger.error("Failed to setup execution environment: %s", e)
+            # INFO, so the last line before a failed setup names the environment.
+            self.logger.info(
+                "Setting up execution environment %s for services %s",
+                execution_env,
+                target_names,
+            )
+            execution_env.setup_environment(
+                services_managers=targets,
+                test_config=self.test_config,
+                global_config=self.global_config,
+                timestamp=timestamp,
+                plugin_manager=self.plugin_manager,
+            )
+            self.logger.debug(
+                "Set up execution environment %s for services %s",
+                execution_env,
+                target_names,
+            )
+
+    def refuse_execution_environments(self) -> None:
+        """Refuse a test that declares execution environments.
+
+        A network environment whose run cannot apply an execution environment
+        calls this before it renders anything or builds its own image (the
+        test case's prepare_services has already built the service images),
+        so a declared one stops the test with a named error instead of being
+        ignored.
+
+        Raises:
+            ConfigurationException: The test case created at least one
+                execution environment; the message names each one. A declared
+                environment that failed to build was already dropped with an
+                ERROR or WARNING line and is not counted, so a test whose
+                declared environments all failed to build is not refused.
+        """
+        if not self.execution_environment:
+            return
+        declared = [
+            getattr(execution_env, "env_sub_type", None) or type(execution_env).__name__
+            for execution_env in self.execution_environment
+        ]
+        test_name = getattr(self.test_config, "name", None)
+        raise ConfigurationException(
+            message=(
+                f"Test {test_name!r} declares execution environments "
+                f"{', '.join(declared)}, which the {self.env_sub_type} network "
+                "environment cannot apply: remove them from the test's "
+                "execution_environment, or run it under docker_compose"
+            ),
+            config_file="",
+            field="execution_environment",
+            validation_error=(
+                f"{self.env_sub_type} applies no execution environment; "
+                f"declared: {', '.join(declared)}"
+            ),
+        )
 
     def update_environment(
         self,
@@ -239,7 +322,7 @@ class INetworkEnvironment(IEnvironmentPlugin):
 
         Template Generation Process:
         1. Load template from environment-specific templates directory
-        2. Resolve variables from multiple sources (test config, services, paths, etc.)
+        2. Resolve variables from multiple sources (test config, services, etc.)
         3. Apply security filters for shell and YAML quoting
         4. Render template with full variable context
         5. Write rendered output to both generated and final locations
@@ -247,8 +330,6 @@ class INetworkEnvironment(IEnvironmentPlugin):
         Variable Sources:
         - services: Service manager instances with configuration
         - test_config: Test case configuration and parameters
-        - paths: Environment-specific path mappings
-        - timestamp: Unique execution session identifier
         - additional_param: Custom parameters for specific templates
         - structured_commands: Command generation context for execution environments
 
@@ -260,8 +341,8 @@ class INetworkEnvironment(IEnvironmentPlugin):
 
         Args:
             template_name (str): Jinja2 template filename within templates directory
-            paths (Dict[str, str]): Path mappings for container/host resolution
-            timestamp (str): Unique timestamp for output file naming
+            paths (Dict[str, str]): Logged at DEBUG; not a template variable
+            timestamp (str): Logged at DEBUG; not a template variable
             rendered_out_file (str): Path for rendered template output (debugging)
             out_file (str): Path for final configuration file
             additional_param (Dict, optional): Custom template variables
@@ -287,23 +368,23 @@ class INetworkEnvironment(IEnvironmentPlugin):
         log_omega_config_summary(self.logger, "Deployment Info", self.test_config)
         self.logger.debug("Paths: %s", paths)
         self.logger.debug("Timestamp: %s", timestamp)
-        self.logger.debug("Additional Param: %s", additional_param)
+        if self.logger.isEnabledFor(logging.DEBUG):
+            self.logger.debug(
+                "Additional Param: %s", _shown_parameters(additional_param)
+            )
         self.logger.debug("Structured Commands:")
         if structured_commands is None:
             self.logger.debug("  None")
-        else:
+        elif self.logger.isEnabledFor(logging.DEBUG):
             for cmd_phase, commands in structured_commands.items():
-                self.logger.debug("  %s: %s", cmd_phase, commands)
+                self.logger.debug("  %s: %s", cmd_phase, masked_command_text(commands))
         rendered = template.render(
             services=self.services_managers,
             test_config=self.test_config,
-            paths=paths,
-            timestamp=timestamp,
             additional_param=additional_param,
             structured_commands=structured_commands,
             log_dir=self.log_dirs,
             output_dir=self.output_dir,
-            experiment_name=str(self.output_dir).split("/")[-1],
             **kwargs,  # Pass any additional parameters to the template
         )
         # Write the rendered content to <env>.generated.yml
@@ -312,7 +393,105 @@ class INetworkEnvironment(IEnvironmentPlugin):
         with open(rendered_out_file, "w") as f:
             f.write(rendered)
 
-    def resolve_environment_variables(self, env_vars: Dict[str, str]) -> Dict[str, str]:
+    def _resolve_placeholders_in_command(
+        self, command: str, context: NetworkResolutionContext
+    ) -> str:
+        """Resolve the network placeholders of one command.
+
+        Not abstract: an environment that resolves no placeholder need not
+        define it.
+
+        Args:
+            command: Command text with potential placeholders.
+            context: Network resolution context.
+
+        Returns:
+            The command with its placeholders resolved.
+
+        Raises:
+            NotImplementedError: The environment does not define it.
+        """
+        raise NotImplementedError()
+
+    def _resolve_placeholders_in_phases(
+        self, commands: Dict[str, Any], context: NetworkResolutionContext
+    ) -> Dict[str, Any]:
+        """Resolve the network placeholders of a service's commands, by phase.
+
+        The run command is a dict: its arguments, binary, working directory and
+        environment values are resolved, and its other fields are kept. Every
+        other phase is a list, whose text commands are resolved and whose other
+        commands are kept as they are.
+
+        Args:
+            commands: The service's commands by phase.
+            context: Network resolution context.
+
+        Returns:
+            A new dict of the same phases, with their placeholders resolved.
+        """
+        resolved_commands = {}
+        for phase, command_data in commands.items():
+            if phase == "run_cmd" and isinstance(command_data, dict):
+                # Special handling for run_cmd dict structure
+                resolved_commands[phase] = {}
+                for key, value in command_data.items():
+                    if key == "command_args" and isinstance(value, str):
+                        # Resolve placeholders in command args
+                        resolved_commands[phase][key] = (
+                            self._resolve_placeholders_in_command(value, context)
+                        )
+                    elif key == "command_binary" and isinstance(value, str):
+                        # Also resolve placeholders in command binary if present
+                        resolved_commands[phase][key] = (
+                            self._resolve_placeholders_in_command(value, context)
+                        )
+                    elif key == "working_dir" and isinstance(value, str):
+                        # Resolve placeholders in working directory
+                        resolved_commands[phase][key] = (
+                            self._resolve_placeholders_in_command(value, context)
+                        )
+                    elif key == "environment" and isinstance(value, dict):
+                        # Resolve placeholders in environment variables
+                        resolved_env = {}
+                        for env_key, env_value in value.items():
+                            if isinstance(env_value, str):
+                                resolved_env[env_key] = (
+                                    self._resolve_placeholders_in_command(
+                                        env_value, context
+                                    )
+                                )
+                            else:
+                                resolved_env[env_key] = env_value
+                        resolved_commands[phase][key] = resolved_env
+                    else:
+                        # Keep other fields as-is
+                        resolved_commands[phase][key] = value
+            else:
+                # Normal list processing for other phases
+                resolved_commands[phase] = []
+                if isinstance(command_data, list):
+                    for command in command_data:
+                        if isinstance(command, str):
+                            resolved_command = self._resolve_placeholders_in_command(
+                                command, context
+                            )
+                            resolved_commands[phase].append(resolved_command)
+                        else:
+                            # Non-string commands pass through unchanged
+                            resolved_commands[phase].append(command)
+                else:
+                    # If it's not a list, log warning and keep as-is
+                    self.logger.warning(
+                        f"Unexpected command data type for phase {phase}: {type(command_data)}"
+                    )
+                    resolved_commands[phase] = command_data
+
+        return resolved_commands
+
+    def resolve_environment_variables(
+        self, env_vars: Dict[str, str], known: Optional[Dict[str, str]] = None
+    ) -> Dict[str, str]:
         """Resolve environment variables with incremental substitution.
 
         Processes a dictionary of environment variables, replacing ``${VAR}``
@@ -323,29 +502,28 @@ class INetworkEnvironment(IEnvironmentPlugin):
             env_vars: Dictionary mapping variable names to values that may
                 contain ``${VAR}`` or ``$VAR`` references to other variables
                 in the same dictionary.
+            known: Variables set before these, already resolved, which the
+                values may name too. A variable set again sees its earlier
+                value there.
 
         Returns:
-            A new dictionary with all references resolved.
+            A new dictionary of the names in ``env_vars``. A reference to a
+            variable that is not set before it is left as written, and so is any
+            other dollar: a bare name is upper case and ends where a shell ends
+            it, and a dollar after a dollar or a backslash starts no name.
         """
         import re
 
-        resolved: Dict[str, str] = {}
+        resolved: Dict[str, str] = dict(known or {})
         for key, value in env_vars.items():
-            result = value
-            # Replace ${VAR} patterns
-            result = re.sub(
-                r"\$\{([^}]+)\}",
-                lambda m: resolved.get(m.group(1), m.group(0)),
-                result,
+            # Replace ${VAR} and $VAR patterns (bare variable names) in one pass:
+            # a dollar in the value put in is not read again
+            resolved[key] = re.sub(
+                r"(?<![$\\])\$(?:\{([^}]+)\}|([A-Z_][A-Z0-9_]*)(?![A-Za-z0-9_]))",
+                lambda m: resolved.get(m.group(1) or m.group(2), m.group(0)),
+                value,
             )
-            # Replace $VAR patterns (bare variable names)
-            result = re.sub(
-                r"\$([A-Z_][A-Z0-9_]*)",
-                lambda m: resolved.get(m.group(1), m.group(0)),
-                result,
-            )
-            resolved[key] = result
-        return resolved
+        return {key: resolved[key] for key in env_vars}
 
     def is_network_environment(self):
         """Network environment classification for framework orchestration.
@@ -390,6 +568,8 @@ class INetworkEnvironment(IEnvironmentPlugin):
         4. Pre-service infrastructure preparation
 
         Raises:
+            Exception: When the environment could not be prepared, which ends the
+                test at its set-up; an answer such as False is read by nobody.
             NotImplementedError: Must be implemented by concrete environment classes
         """
         raise NotImplementedError()
@@ -469,6 +649,25 @@ class INetworkEnvironment(IEnvironmentPlugin):
             NotImplementedError: Must be implemented by concrete environment classes
         """
         raise NotImplementedError()
+
+    def notify_environment_teardown(
+        self, success: bool, details: Optional[Dict[str, Any]] = None
+    ) -> None:
+        """Send the teardown's event, and keep a failed teardown's error.
+
+        ``teardown_environment`` reports its error here and does not raise it,
+        so ``teardown_error`` is where a caller finds it.
+
+        Args:
+            success: Whether the teardown reached its last step without an error.
+            details: Details of the teardown; ``error`` is a failed one's error.
+        """
+        self.teardown_error = (
+            None
+            if success
+            else (details or {}).get("error") or "Environment teardown failed"
+        )
+        super().notify_environment_teardown(success, details)
 
     @abstractmethod
     def teardown_environment(self):

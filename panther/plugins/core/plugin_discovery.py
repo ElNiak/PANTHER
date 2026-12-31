@@ -4,13 +4,56 @@ This module provides plugin discovery functionality for the PANTHER framework,
 using the decorator registry to identify available plugins.
 """
 
+import fnmatch
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 from panther.core.utils.logging_mixin import LoggerMixin
 from panther.plugins.core.structures.plugin_manifest import PluginManifest
 from panther.plugins.core.structures.plugin_metadata import PluginMetadata
+
+#: The plugin folder names discovery skips, as ``fnmatch`` patterns: a name
+#: that starts with ``_`` or ``.``, and the folders that hold shared code
+#: rather than a plugin. Discovery never looks inside such a folder, so a
+#: plugin written into one is never imported and never registered.
+SKIPPED_PLUGIN_FOLDERS = ("_*", ".*", "mixins", "utils", "tests", "base")
+
+
+def is_skipped_plugin_folder(name: str) -> bool:
+    """Return whether plugin discovery skips a folder of this name.
+
+    Args:
+        name: The folder's name.
+
+    Returns:
+        bool: True when the name matches one of ``SKIPPED_PLUGIN_FOLDERS``.
+    """
+    return any(fnmatch.fnmatchcase(name, pattern) for pattern in SKIPPED_PLUGIN_FOLDERS)
+
+
+def home_plugin_directories() -> List[str]:
+    """Return the per-user plugin folders that an installed PANTHER also scans.
+
+    Run from an installed package, ``panther create plugin`` writes a new
+    plugin under ``~/.panther/plugins/<type>s/``, so discovery reads those
+    folders too. A checkout keeps its plugins in the source tree.
+
+    Returns:
+        The ``protocols``, ``environments`` and ``services`` folders under
+        ``~/.panther/plugins/``, whether or not they exist: a scan passes over
+        a missing one, and a plugin in one made later is found. An empty list
+        in a checkout.
+    """
+    from panther.tools.plugins.plugin_creator import is_development_mode
+
+    if is_development_mode():
+        return []
+    home_plugins = Path.home() / ".panther" / "plugins"
+    return [
+        str(home_plugins / type_dir)
+        for type_dir in ("protocols", "environments", "services")
+    ]
 
 
 class PluginDiscovery(LoggerMixin):
@@ -60,7 +103,7 @@ class PluginDiscovery(LoggerMixin):
         from panther.plugins.core.plugin_decorators import get_decorated_plugins
 
         if force_refresh or not self.discovered_plugins:
-            self.discovered_plugins.clear()
+            self.clear_cache()
 
             # First, scan and import core plugin modules
             self.logger.debug("Starting core plugin discovery")
@@ -79,6 +122,9 @@ class PluginDiscovery(LoggerMixin):
                 f"Found {len(decorated_plugins)} plugins in decorator registry"
             )
 
+            # A list of its own, stored once it is whole: a clear_cache or
+            # another thread's discovery meanwhile takes nothing out of it
+            found: Dict[str, PluginMetadata] = {}
             for plugin_id, (plugin_class, manifest) in decorated_plugins.items():
                 self.logger.debug(f"Processing plugin {plugin_id}")
 
@@ -106,7 +152,7 @@ class PluginDiscovery(LoggerMixin):
                     # Fallback to manual conversion if auto-converter not available
                     metadata = self._convert_manifest_to_metadata(manifest)
                 if metadata:
-                    self.discovered_plugins[metadata.name] = metadata
+                    found[metadata.name] = metadata
                     self.logger.debug(
                         f"Discovered plugin: {metadata.name} " f"({metadata.type})"
                     )
@@ -128,10 +174,9 @@ class PluginDiscovery(LoggerMixin):
                         "Plugin '%s' has validation issues: %s", pname, errors
                     )
 
-            self.logger.info(
-                f"Discovered {len(self.discovered_plugins)} plugins "
-                f"from decorator registry"
-            )
+            self.logger.info(f"Discovered {len(found)} plugins from decorator registry")
+            self.discovered_plugins = found.copy()
+            return found
 
         return self.discovered_plugins.copy()
 
@@ -209,73 +254,81 @@ class PluginDiscovery(LoggerMixin):
 
         This method is much faster as it only checks expected locations rather
         than scanning hundreds of files.
+
+        A directory the system refuses to enter is named with the error in a
+        WARNING line, and the next one is scanned.
         """
         self.logger.debug(f"Scanning of plugin directories: {self.plugin_directories}")
         for directory in self.plugin_directories:
-            directory_path = Path(directory)
-            if not directory_path.exists():
-                self.logger.debug(f"Directory does not exist: {directory_path}")
-                continue
-            self.logger.debug(f"Scanning directory: {directory_path}")
+            try:
+                directory_path = Path(directory)
+                if not directory_path.exists():
+                    self.logger.debug(f"Directory does not exist: {directory_path}")
+                    continue
+                self.logger.debug(f"Scanning directory: {directory_path}")
 
-            # Check if this is already a specific plugin type directory
-            dir_name = directory_path.name
+                for plugin_file in self.list_plugin_main_files(
+                    directory, on_error=self.logger.debug
+                ):
+                    self._import_module_file(plugin_file)
 
-            # Handle different directory structures with optimized scanning
-            if dir_name in ["testers", "network_environment", "execution_environment"]:
-                # These are already plugin type directories, scan them directly
-                self.logger.debug(f"Scanning plugin type directory: {directory_path}")
-                self._scan_plugin_type_directory(directory_path)
-            elif dir_name == "iut":
-                # IUT directory contains protocol subdirectories
-                self.logger.debug(f"Scanning IUT directory: {directory_path}")
-                self._scan_nested_plugin_directory(directory_path)
-            elif dir_name == "protocols":
-                # This is the protocols directory itself
-                self._scan_nested_plugin_directory(directory_path)
-            elif dir_name == "services":
-                # This is the services directory itself
-                self.logger.debug(f"Processing services directory: {directory_path}")
-                # Import IUT plugins
-                iut_dir = directory_path / "iut"
-                if iut_dir.exists():
-                    self.logger.debug(f"Scanning IUT plugins from: {iut_dir}")
-                    self._scan_nested_plugin_directory(iut_dir)
+                if directory_path.name == "services":
+                    testers_dir = directory_path / "testers"
+                    if not testers_dir.exists():
+                        self.logger.warning(
+                            f"Testers directory not found: {testers_dir}"
+                        )
+            except OSError as e:
+                self.logger.warning(f"Error scanning plugin directory {directory}: {e}")
 
-                # Import tester plugins
-                testers_dir = directory_path / "testers"
-                if testers_dir.exists():
-                    self.logger.debug(f"Scanning tester plugins from: {testers_dir}")
-                    self._scan_plugin_type_directory(testers_dir)
-                else:
-                    self.logger.warning(f"Testers directory not found: {testers_dir}")
-            elif dir_name == "environments":
-                # This is the environments directory itself
-                self._scan_nested_plugin_directory(directory_path)
-            else:
-                # This is a base plugins directory, scan for subdirectories
-                # Import protocol plugins
-                protocols_dir = directory_path / "protocols"
-                if protocols_dir.exists():
-                    self._scan_plugin_type_directory(protocols_dir)
+    def list_plugin_main_files(
+        self, directory: str, on_error: Optional[Callable[[str], None]] = None
+    ) -> List[Path]:
+        """List the main file of each plugin a scan of ``directory`` imports.
 
-                # Import service plugins
-                services_dir = directory_path / "services"
-                if services_dir.exists():
-                    # Import IUT plugins
-                    iut_dir = services_dir / "iut"
-                    if iut_dir.exists():
-                        self._scan_nested_plugin_directory(iut_dir)
+        A plugin's main file is ``plugin_name/plugin_name.py``. Where the plugin
+        folders sit below ``directory`` depends on its name. The plugin manager
+        calls this on each lookup, so it logs nothing itself.
 
-                    # Import tester plugins
-                    testers_dir = services_dir / "testers"
-                    if testers_dir.exists():
-                        self._scan_plugin_type_directory(testers_dir)
+        Args:
+            directory: One of the plugin directories. One that does not exist
+                holds no plugin.
+            on_error: Called with a line that names the folder and the error for
+                each listing that ends early because a folder cannot be read.
 
-                # Import environment plugins
-                environments_dir = directory_path / "environments"
-                if environments_dir.exists():
-                    self._scan_nested_plugin_directory(environments_dir)
+        Returns:
+            The main files, in the order a scan imports them.
+
+        Raises:
+            OSError: If the system refuses to say whether a folder that holds
+                plugin folders exists.
+        """
+        root = Path(directory)
+        flat = self._list_type_directory
+        nested = self._list_nested_directory
+
+        if root.name in ("testers", "network_environment", "execution_environment"):
+            # These are already plugin type directories
+            folders = [(root, flat)]
+        elif root.name in ("iut", "protocols", "environments"):
+            # These hold one directory per protocol, or per plugin type
+            folders = [(root, nested)]
+        elif root.name == "services":
+            folders = [(root / "iut", nested), (root / "testers", flat)]
+        else:
+            # This is a base plugins directory
+            folders = [
+                (root / "protocols", flat),
+                (root / "services" / "iut", nested),
+                (root / "services" / "testers", flat),
+                (root / "environments", nested),
+            ]
+
+        main_files: List[Path] = []
+        for folder, list_folder in folders:
+            if folder.exists():
+                main_files.extend(list_folder(folder, on_error))
+        return main_files
 
     def scan_external_plugins(self, external_plugin_paths: List[str]) -> None:
         """Scan external plugin directories.
@@ -307,74 +360,75 @@ class PluginDiscovery(LoggerMixin):
                     self._import_module_file(plugin_file)
                 else:
                     # This is a directory containing plugins
-                    self._scan_plugin_type_directory(external_path_obj)
+                    for main_file in self._list_type_directory(
+                        external_path_obj, on_error=self.logger.debug
+                    ):
+                        self._import_module_file(main_file)
 
-    def _scan_plugin_type_directory(self, directory: Path):
-        """Optimized scan for plugins in a plugin type directory.
+    def _list_type_directory(
+        self, directory: Path, on_error: Optional[Callable[[str], None]] = None
+    ) -> List[Path]:
+        """List the main files of the plugins in a plugin type directory.
 
-        Directly checks for plugin_name/plugin_name.py pattern instead of
+        Directly checks for the plugin_name/plugin_name.py pattern instead of
         walking all files.
 
         Args:
-            directory: Plugin type directory to scan
+            directory: Plugin type directory to list
+            on_error: Called with a line that names the directory and the error
+                when a folder cannot be read
+
+        Returns:
+            The main files; those listed before a folder that cannot be read,
+            when there is one.
         """
-        self.logger.debug(f"Optimized scan of plugin type directory: {directory}")
+        main_files: List[Path] = []
         try:
             for plugin_dir in directory.iterdir():
-                if not plugin_dir.is_dir() or plugin_dir.name.startswith(("_", ".")):
-                    continue
-
-                # Skip known non-plugin directories
-                if plugin_dir.name in [
-                    "mixins",
-                    "utils",
-                    "__pycache__",
-                    "tests",
-                    "base",
-                ]:
+                if not plugin_dir.is_dir() or is_skipped_plugin_folder(plugin_dir.name):
                     continue
 
                 # Check for plugin_name.py file
                 plugin_file = plugin_dir / f"{plugin_dir.name}.py"
                 if plugin_file.exists():
-                    self.logger.debug(f"Found plugin: {plugin_file}")
-                    self._import_module_file(plugin_file)
-                else:
-                    self.logger.debug(f"No plugin file found at: {plugin_file}")
+                    main_files.append(plugin_file)
+        except OSError as e:
+            # The rest of this directory is left out; the others are still listed
+            if on_error:
+                on_error(f"Error scanning plugin type directory {directory}: {e}")
+        return main_files
 
-        except Exception as e:
-            self.logger.debug(f"Error scanning plugin type directory {directory}: {e}")
-
-    def _scan_nested_plugin_directory(self, directory: Path):
-        """Scan nested plugin directories (e.g., services/iut/quic/*).
+    def _list_nested_directory(
+        self, directory: Path, on_error: Optional[Callable[[str], None]] = None
+    ) -> List[Path]:
+        """List the main files in nested plugin directories (e.g., services/iut/quic/*).
 
         Args:
             directory: Directory containing nested plugin structures
+            on_error: Called with a line that names the directory and the error
+                when a folder cannot be read
+
+        Returns:
+            The main files; those listed before a folder that cannot be read,
+            when there is one.
         """
-        self.logger.debug(f"Scanning nested plugin directory: {directory}")
+        main_files: List[Path] = []
         try:
             for protocol_or_type_dir in directory.iterdir():
-                if (
-                    not protocol_or_type_dir.is_dir()
-                    or protocol_or_type_dir.name.startswith(("_", "."))
+                if not protocol_or_type_dir.is_dir() or is_skipped_plugin_folder(
+                    protocol_or_type_dir.name
                 ):
                     continue
 
-                # Skip known non-plugin directories
-                if protocol_or_type_dir.name in [
-                    "mixins",
-                    "utils",
-                    "__pycache__",
-                    "tests",
-                    "base",
-                ]:
-                    continue
-
                 # This could be a protocol directory (like 'quic') or direct plugin directory
-                self._scan_plugin_type_directory(protocol_or_type_dir)
-
-        except Exception as e:
-            self.logger.debug(f"Error scanning nested directory {directory}: {e}")
+                main_files.extend(
+                    self._list_type_directory(protocol_or_type_dir, on_error)
+                )
+        except OSError as e:
+            # The rest of this directory is left out; the others are still listed
+            if on_error:
+                on_error(f"Error scanning nested directory {directory}: {e}")
+        return main_files
 
     def _import_module_file(self, file_path: Path):
         """Import a single Python module file.

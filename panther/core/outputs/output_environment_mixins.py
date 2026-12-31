@@ -1,32 +1,116 @@
-"""
-Execution Environment Mixins
+"""Execution environment mixins.
 
 This module provides standardized mixins for execution environment plugins
 to ensure consistent behavior across all environments.
 """
 
-
 import contextlib
 import os
+import re
+import stat
+import struct
 import time
 from abc import ABC
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from types import MappingProxyType
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Set, Tuple
 
 from panther.core.outputs.output_collector import IOutputCollector
 from panther.core.outputs.phase_collection_standard import PhaseCollectionStandard
 
+# The most that is read of a capture's log: an error at the start is near its top
+_CAPTURE_LOG_BYTES = 65536
+# The kind of a pcapng file's first block, and those of a block with a packet
+_PCAPNG_SECTION = b"\x0a\x0d\x0d\x0a"
+_PCAPNG_PACKETS = (2, 3, 6)
+# The most blocks that are read: tshark writes few before the first packet
+_PCAPNG_BLOCKS = 5000
+# The older format: how a file starts, in both byte orders, and its header's size
+_PCAP_MAGIC = tuple(
+    bytes.fromhex(x) for x in ("a1b2c3d4", "d4c3b2a1", "a1b23c4d", "4d3cb2a1")
+)
+_PCAP_HEADER_BYTES = 24
+
+
+def _holds_no_packet(capture: Path) -> bool:
+    """Say whether a capture is empty or holds a header and no packet.
+
+    A file of another format than tshark's two is only looked at for its size.
+    One that is gone, that the user may not read or that starts with thousands of
+    blocks without a packet passes for one with packets.
+    """
+    try:
+        # A pipe has no size: it is not opened, which would wait for a writer
+        size = os.path.getsize(capture)
+        if size == 0:
+            return True
+        with open(capture, "rb") as file:
+            head = file.read(12)
+            if head[:4] in _PCAP_MAGIC:
+                return size <= _PCAP_HEADER_BYTES
+            if head[:4] != _PCAPNG_SECTION:
+                return False
+            # A row of blocks, which each start with their kind and their length
+            order = "<" if head[8:12] == b"\x4d\x3c\x2b\x1a" else ">"
+            file.seek(0)
+            for _ in range(_PCAPNG_BLOCKS):
+                block = file.read(8)
+                if len(block) < 8:
+                    return True
+                kind, length = struct.unpack(f"{order}2I", block)
+                if kind in _PCAPNG_PACKETS:
+                    return False
+                file.seek(length - 8, os.SEEK_CUR)
+    except OSError:
+        pass
+    return False
+
+
+def _tshark_error(log: Path) -> Optional[str]:
+    """Return the last error of tshark in a capture's log, None for none.
+
+    A container wrote the log: a link is not followed, a pipe neither waited for
+    nor read, and what cannot be printed is left out. tshark's line on cap_set_proc is no
+    reason: it also writes that one, as root with few rights, when it records.
+    """
+    flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        with open(os.open(log, os.O_RDONLY | flags), "rb") as file:
+            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                return None
+            text = file.read(_CAPTURE_LOG_BYTES).decode(errors="replace")
+    except OSError:
+        return None
+    # The shell's own line ends in "tshark: command not found"
+    errors = [
+        x
+        for x in text.splitlines()
+        if re.search(r"(^|\s)tshark: (?!cap_set_proc\(\) fail)", x)
+    ]
+    return "".join(filter(str.isprintable, errors[-1]))[:300] if errors else None
+
 
 class StandardOutputCollectorMixin(IOutputCollector, ABC):
-    """
-    Standardized output collection for execution environments.
+    """Standardized output collection for execution environments.
 
     This mixin provides a consistent way to register, collect, and manage
     outputs from execution environments. It handles container path mapping
     and provides metadata about collected outputs.
     """
 
+    # The file that the environment records each service's packets in, by the
+    # service's name and as the container names it
+    _captures: Mapping[str, str] = MappingProxyType({})
+    # The services whose empty packet capture a WARNING has named
+    _empty_captures: FrozenSet[str] = frozenset()
+
     def __init__(self, *args, **kwargs):
+        """Initialize the mixin with an empty registry of output files.
+
+        Args:
+            *args: Positional arguments passed on to the next class in the MRO.
+            **kwargs: Keyword arguments passed on to the next class in the MRO.
+        """
         super().__init__(*args, **kwargs)
         self.output_files = {}
         if hasattr(self, "logger"):
@@ -115,8 +199,7 @@ class StandardOutputCollectorMixin(IOutputCollector, ABC):
     def _get_default_patterns_for_service(
         self, service_manager
     ) -> List[Tuple[str, str]]:
-        """
-        Get default output patterns for a service when it doesn't provide its own.
+        """Get default output patterns for a service when it doesn't provide its own.
 
         This method now uses PhaseCollectionStandard for consistent pattern generation
         while maintaining backward compatibility.
@@ -181,21 +264,30 @@ class StandardOutputCollectorMixin(IOutputCollector, ABC):
             self.logger.error(f"Error registering pattern outputs for {pattern}: {e}")
 
     def register_output_file(
-        self, output_type: str, file_path: str, service_name: str = None
+        self,
+        output_type: str,
+        file_path: str,
+        service_name: str = None,
+        description: Optional[str] = None,
+        is_primary: bool = True,
     ) -> None:
-        """
-        Register an output file for collection.
+        """Register an output file for collection.
 
         Args:
             output_type: Type of output (e.g., 'trace', 'profile', 'memcheck')
             file_path: Path to the output file
             service_name: Optional service name for multi-service environments
+            description: Optional human-readable description of the file
+            is_primary: Whether the file is a primary output rather than one
+                derived from another output by post-processing
         """
         key = f"{output_type}_{service_name}" if service_name else output_type
         self.output_files[key] = {
             "path": file_path,
             "type": output_type,
             "service": service_name,
+            "description": description,
+            "is_primary": is_primary,
             "registered_at": time.time(),
         }
 
@@ -204,8 +296,7 @@ class StandardOutputCollectorMixin(IOutputCollector, ABC):
             self.logger.debug(f"Total output files now: {len(self.output_files)}")
 
     def collect_outputs(self) -> Dict[str, str]:
-        """
-        Collect all registered outputs with environment-aware path resolution and deferred discovery.
+        """Collect all registered outputs with environment-aware path resolution and deferred discovery.
 
         Returns:
             Dictionary mapping output type to file path
@@ -245,6 +336,7 @@ class StandardOutputCollectorMixin(IOutputCollector, ABC):
     def _collect_registered_outputs(self) -> Dict[str, str]:
         """Collect outputs from registered file patterns."""
         outputs = {}
+        without_a_packet = self._name_empty_captures()
 
         self.logger.info(
             f"Starting registered output collection with {len(self.output_files)} registered files"
@@ -265,6 +357,8 @@ class StandardOutputCollectorMixin(IOutputCollector, ABC):
 
             if os.path.exists(host_path):
                 outputs[key] = host_path
+                if Path(host_path) in without_a_packet:
+                    continue
                 self.logger.info(
                     f"✅ Collected registered {info['type']} output: {host_path}"
                 )
@@ -276,11 +370,39 @@ class StandardOutputCollectorMixin(IOutputCollector, ABC):
 
         return outputs
 
+    def _name_empty_captures(self) -> Set[Path]:
+        """Log one WARNING per service whose recorded packets are none.
+
+        The files are those that the environment records, whether or not an output
+        pattern of the service names them. One that is not there is passed over:
+        nothing was started that would write it.
+
+        Returns:
+            The captures that hold no packet.
+        """
+        empty = set()
+        for service_name, recorded in self._captures.items():
+            capture = Path(self._resolve_container_path_to_host(recorded, service_name))
+            # Path.exists raises for a folder that the user may not search
+            if not os.path.exists(capture) or not _holds_no_packet(capture):
+                continue
+            empty.add(capture)
+            if service_name in self._empty_captures:
+                continue
+            self._empty_captures |= {service_name}
+            log = Path(self.output_dir) / "logs" / service_name / "packet_capture.log"
+            self.logger.warning(
+                "No packets of %s were recorded: %s holds none (%s)",
+                service_name,
+                capture,
+                _tshark_error(log) or f"{log} names no error of tshark",
+            )
+        return empty
+
     def _resolve_container_path_to_host(
         self, container_path: str, service_name: str
     ) -> str:
-        """
-        Resolve container path to host path using environment-aware mapping.
+        """Resolve container path to host path using environment-aware mapping.
 
         Args:
             container_path: Path inside container (e.g., "/app/logs/stdout.log")
@@ -393,8 +515,7 @@ class StandardOutputCollectorMixin(IOutputCollector, ABC):
         return host_path
 
     def _perform_deferred_discovery(self) -> Dict[str, str]:
-        """
-        Perform deferred discovery to find output files that weren't registered.
+        """Perform deferred discovery to find output files that weren't registered.
 
         This scans actual directories for files matching expected patterns.
         """
@@ -555,11 +676,11 @@ class StandardOutputCollectorMixin(IOutputCollector, ABC):
                     )
 
     def get_output_metadata(self) -> Dict[str, Any]:
-        """
-        Get metadata about collected outputs.
+        """Get metadata about collected outputs.
 
         Returns:
-            Dictionary with metadata for each output file
+            Dictionary with metadata for each output file, including the
+            description and is_primary flag it was registered with
         """
         metadata = {}
 
@@ -596,6 +717,8 @@ class StandardOutputCollectorMixin(IOutputCollector, ABC):
                     "environment": getattr(self, "env_sub_type", "unknown"),
                     "type": info["type"],
                     "service": info["service"],
+                    "description": info["description"],
+                    "is_primary": info["is_primary"],
                 }
             else:
                 metadata[key] = {
@@ -603,13 +726,14 @@ class StandardOutputCollectorMixin(IOutputCollector, ABC):
                     "path": host_path,
                     "type": info["type"],
                     "service": info["service"],
+                    "description": info["description"],
+                    "is_primary": info["is_primary"],
                 }
 
         return metadata
 
     def _get_output_format(self, output_type: str) -> str:
-        """
-        Get the format for a given output type.
+        """Get the format for a given output type.
 
         Args:
             output_type: Type of output

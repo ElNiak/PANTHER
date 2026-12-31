@@ -3,10 +3,17 @@
 Configuration management and validation with enhanced user experience.
 """
 
+import contextlib
+import difflib
+import errno
+import logging
+import os
+import textwrap
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import click
+from pydantic import ValidationError
 from termcolor import colored
 
 from panther.cli.core.base import (
@@ -15,9 +22,11 @@ from panther.cli.core.base import (
     handle_errors,
     info_message,
     pass_context_and_setup_logging,
+    result_on_stdout,
     success_message,
 )
 from panther.config import ConfigurationManager
+from panther.core.metrics.data_loader import printable_path
 
 
 def _explain_validation_error(error: Exception) -> str:
@@ -32,9 +41,145 @@ def _explain_validation_error(error: Exception) -> str:
     return "\n".join(lines)
 
 
+@contextlib.contextmanager
+def _load_warnings_shown(settings: Optional[Dict[str, Any]]) -> Iterator[None]:
+    """Show the warnings logged in the block when the file's level hides them.
+
+    A level above WARNING is lowered to WARNING inside the block and set again
+    after it, also when the block raises. Any other level stays, and so does
+    the factory's own when the settings hold none. LoggerFactory keeps a level
+    that -v or --debug set on the console all along.
+
+    Args:
+        settings: The settings LoggerFactory was given from the file's logging
+            section, without a level when the schema refuses the file's, or
+            None when that section is missing or is no mapping.
+
+    Yields:
+        None.
+    """
+    from panther.core.utils.logger_factory import LoggerFactory, level_number
+
+    level = settings.get("level") if settings else None
+    if (
+        settings is None
+        or not isinstance(level, str)
+        or level_number(level, default=logging.NOTSET) <= logging.WARNING
+    ):
+        yield
+        return
+
+    # The file's other settings go along: LoggerFactory ignores a call that
+    # gives no enable_colors
+    LoggerFactory.initialize({**settings, "level": "WARNING"})
+    try:
+        yield
+    finally:
+        LoggerFactory.initialize(settings)
+
+
+def _top_level_fields() -> List[str]:
+    """Return the section names a configuration file may set at its top level."""
+    from panther.config.core.models import ExperimentConfig, GlobalConfig
+
+    return sorted(set(GlobalConfig.model_fields) | set(ExperimentConfig.model_fields))
+
+
+def _edit_distance(a: str, b: str) -> int:
+    """Return the edit distance of a and b; swapping two neighbours costs one."""
+    rows = [list(range(len(b) + 1))]
+    for i in range(1, len(a) + 1):
+        row = [i] + [0] * len(b)
+        for j in range(1, len(b) + 1):
+            row[j] = min(
+                rows[i - 1][j] + 1,
+                row[j - 1] + 1,
+                rows[i - 1][j - 1] + (a[i - 1] != b[j - 1]),
+            )
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                row[j] = min(row[j], rows[i - 2][j - 2] + 1)
+        rows.append(row)
+    return rows[-1][-1]
+
+
+def _closest_field(key: str, known: List[str]) -> Optional[str]:
+    """Return the known field name key most likely misspells, or None."""
+    close = difflib.get_close_matches(key, known, n=1)
+    if close:
+        return close[0]
+    limit = 2 if len(key) >= 4 else 1
+    distance, name = min((_edit_distance(key, name), name) for name in known)
+    return name if distance <= limit else None
+
+
+def _value_at(config_data: Any, loc: Tuple[Any, ...]) -> Tuple[bool, Any]:
+    """Return (True, value) when loc names a value inside config_data."""
+    node = config_data
+    for part in loc:
+        if isinstance(node, dict) and part in node:
+            node = node[part]
+        elif isinstance(node, list) and isinstance(part, int) and 0 <= part < len(node):
+            node = node[part]
+        else:
+            return False, None
+    return True, node
+
+
+def _schema_errors(error: BaseException) -> List[Dict[str, Any]]:
+    """Return the errors of the first pydantic ValidationError in error's chain."""
+    seen = set()
+    current: Optional[BaseException] = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, ValidationError):
+            return list(current.errors())
+        current = current.__cause__ or current.__context__
+    return []
+
+
 def _suggest_fixes(config_data: Any, error: Exception) -> List[str]:
-    """Return a list of suggested fixes for a validation error."""
+    """Return suggested fixes for a validation error, tailored to the loaded file.
+
+    Args:
+        config_data: The configuration file's parsed YAML.
+        error: The exception raised while loading and validating it.
+
+    Returns:
+        The suggestions: unknown top-level keys, a missing tests list, each schema
+        error with the value found at its location, and the error list an
+        exception carries in its context; generic hints when none of these apply.
+    """
     suggestions = []
+    if not isinstance(config_data, dict):
+        suggestions.append("The file is empty or is not a YAML mapping of sections")
+    else:
+        known = _top_level_fields()
+        for key in config_data:
+            if key in known:
+                continue
+            close = _closest_field(str(key), known)
+            hint = f"; did you mean '{close}'?" if close else ""
+            suggestions.append(f"Unknown top-level key '{key}'{hint}")
+        if not config_data.get("tests"):
+            suggestions.append("Add a top-level tests: list with at least one test")
+
+    for err in _schema_errors(error):
+        loc = tuple(err.get("loc", ()))
+        found, value = _value_at(config_data, loc) if loc else (False, None)
+        if not found and isinstance(err.get("input"), (str, int, float)):
+            found, value = True, err["input"]
+        quoted = f" (found {value!r})" if found else ""
+        where = " -> ".join(str(part) for part in loc) or "(top level)"
+        suggestions.append(f"Fix {where}: {err.get('msg', '')}{quoted}")
+
+    context = getattr(error, "context", None)
+    if isinstance(context, dict):
+        for item in context.get("errors") or []:
+            suggestions.append(f"Fix: {item}")
+
+    if suggestions:
+        return suggestions
+
     msg = str(error).lower()
     if "required" in msg:
         suggestions.append("Add missing required fields to the configuration")
@@ -101,7 +246,7 @@ def _render_schema_text(schema: Dict[str, Any], indent: int = 0) -> None:
 @featured_example("panther config validate --config config.yaml")
 @click.group()
 def config():
-    r"""Configuration management and validation.
+    """Configuration management and validation.
 
     Powerful tools for managing PANTHER configuration files including
     validation, template generation, schema inspection, and interactive design.
@@ -116,20 +261,25 @@ def config():
 
     \b
     Common Workflows:
-      # Validate existing configuration
-      panther config validate --config experiment.yaml
 
-      # Generate a basic template
-      panther config generate --template basic --output my-config.yaml
+    \b
+        # Validate existing configuration
+        panther config validate --config experiment.yaml
 
-      # Interactive configuration design
-      panther config design --output new-experiment.yaml
+    \b
+        # Generate a basic template
+        panther config generate --template basic --output my-config.yaml
 
-      # View configuration schema
-      panther config schema --format text
+    \b
+        # Interactive configuration design
+        panther config design --output new-experiment.yaml
+
+    \b
+        # View configuration schema
+        panther config schema --format text
 
     Use 'panther config COMMAND --help' for detailed information on each command.
-    """
+    """  # noqa: D301
     pass
 
 
@@ -209,6 +359,7 @@ def validate(ctx, config, strict, show_schema, explain, format):
     try:
         import yaml
 
+        from panther.config.core.models.global_config import LoggingLevel
         from panther.core.utils.logger_factory import LoggerFactory
 
         click.echo(colored("📋 Running validation checks:", "blue"))
@@ -229,21 +380,35 @@ def validate(ctx, config, strict, show_schema, explain, format):
                 click.echo(f"  ❌ YAML syntax error: {e}")
                 if explain:
                     click.echo(f"\n{_explain_validation_error(e)}")
+                if ctx.obj.get("debug", False):
+                    import traceback
+
+                    click.echo(traceback.format_exc(), err=True)
                 raise click.Abort()
 
-            # Initialize LoggerFactory with colors if specified in config
-            if config_data and "logging" in config_data:
-                logging_config = config_data["logging"]
-                LoggerFactory.initialize(
-                    {
-                        "level": logging_config.get("level", "INFO"),
-                        "format": logging_config.get(
-                            "format",
-                            "%(asctime)s [%(levelname)s] - %(module)s - %(message)s",
-                        ),
-                        "enable_colors": logging_config.get("enable_colors", True),
-                    }
-                )
+            # Initialize LoggerFactory with colors if specified in config. A
+            # section that is no mapping, and a level the schema does not know,
+            # are left to the load below, which refuses them by name unless
+            # PANTHER_LOG_LEVEL replaces them. PANTHER_LOG_COLORS replaces such
+            # a section too
+            file_logging = None
+            logging_config = (
+                config_data.get("logging") if isinstance(config_data, dict) else None
+            )
+            if isinstance(logging_config, dict):
+                file_logging = {
+                    "format": logging_config.get(
+                        "format",
+                        "%(asctime)s [%(levelname)s] - %(module)s - %(message)s",
+                    ),
+                    "enable_colors": logging_config.get("enable_colors", True),
+                }
+                level = logging_config.get("level", "INFO")
+                if isinstance(level, str) and level.upper() in {
+                    known.value for known in LoggingLevel
+                }:
+                    file_logging["level"] = level
+                LoggerFactory.initialize(file_logging)
             bar.update(1)
 
             try:
@@ -252,23 +417,36 @@ def validate(ctx, config, strict, show_schema, explain, format):
                     debug_override=ctx.obj.get("debug", False),
                 )
 
-                # Load and validate configuration (like legacy CLI)
-                experiment_config = config_loader.load_and_validate_experiment_config()
+                # Load and validate configuration
+                with _load_warnings_shown(file_logging):
+                    experiment_config = (
+                        config_loader.load_and_validate_experiment_config()
+                    )
+                    config_loader.load_global_config(str(config_path))
                 click.echo("  ✅ Configuration schema is valid")
                 bar.update(1)
 
-                # Show configuration summary (like legacy CLI)
+                # Show configuration summary
                 if experiment_config and hasattr(experiment_config, "tests"):
                     test_count = (
                         len(experiment_config.tests) if experiment_config.tests else 0
                     )
-                    click.echo(f"  ✅ Found {test_count} test(s) in configuration")
+                    found = f"Found {test_count} test(s) in configuration"
+                    runs = sum(test.iterations for test in experiment_config.tests)
+                    if runs > test_count:
+                        found += f", {runs} runs with replays"
+                    click.echo(f"  ✅ {found}")
 
                     if show_schema:
                         click.echo("\n📖 Configuration Summary:")
                         if experiment_config.tests:
                             for i, test in enumerate(experiment_config.tests, 1):
-                                click.echo(f"  Test {i}: {test.name}")
+                                replays = (
+                                    f" ({test.iterations} runs)"
+                                    if test.iterations > 1
+                                    else ""
+                                )
+                                click.echo(f"  Test {i}: {test.name}{replays}")
                                 if hasattr(test, "services") and test.services:
                                     service_count = len(test.services)
                                     click.echo(f"    Services: {service_count}")
@@ -298,6 +476,10 @@ def validate(ctx, config, strict, show_schema, explain, format):
 
         success_message("Configuration validation completed successfully")
 
+    except (click.Abort, click.ClickException):
+        # Each abort above was already told and has no text of its own;
+        # handle_errors tells a click error
+        raise
     except Exception as e:
         error_message(f"Validation error: {e}")
         if ctx.obj.get("debug", False):
@@ -315,14 +497,14 @@ def validate(ctx, config, strict, show_schema, explain, format):
     help="Output format for schema (default: text)",
 )
 @click.option(
-    "--section", help="Show specific schema section (e.g., tests, services, docker)"
+    "--section", help="Show specific schema section (e.g., tests, logging, docker)"
 )
 @click.option(
     "--examples", is_flag=True, help="Include configuration examples in output"
 )
 @handle_errors
 def schema(format, section, examples):
-    r"""Display configuration schema and documentation.
+    """Display configuration schema and documentation.
 
     Shows the complete PANTHER configuration schema with detailed
     documentation for all sections and configuration options.
@@ -330,110 +512,137 @@ def schema(format, section, examples):
     \b
     Schema Sections:
     📝 Global configuration (logging, observers, paths)
-    🧪 Test configuration (name, description, iterations)
+    🧪 Test configuration (name, description, number of runs)
     🌐 Network environment configuration
     🔧 Service configuration (implementations, protocols)
     🐋 Docker configuration (images, user mapping)
 
     \b
     Examples:
-      # Show complete schema
-      panther config schema
 
-      # JSON schema format
-      panther config schema --format json
+    \b
+        # Show complete schema
+        panther config schema
 
-      # Specific section only
-      panther config schema --section services
+    \b
+        # JSON schema format
+        panther config schema --format json
 
-      # Include examples
-      panther config schema --examples
-    """
+    \b
+        # Specific section only
+        panther config schema --section tests
+
+    \b
+        # Include examples
+        panther config schema --examples
+    """  # noqa: D301
     import json
 
     import yaml as pyyaml
 
     from panther.config.core.models import ExperimentConfig, GlobalConfig
 
-    click.echo(colored("📖 PANTHER Configuration Schema", "blue", attrs=["bold"]))
-    click.echo("=" * 50)
-    click.echo()
-
-    # Build the full schema from Pydantic models
-    experiment_schema = ExperimentConfig.model_json_schema()
-    global_schema = GlobalConfig.model_json_schema()
-
-    # Combine into a single top-level schema
-    full_schema = {
-        "title": "PANTHER Configuration",
-        "type": "object",
-        "properties": {},
-        "$defs": {},
-    }
-    # Add global config properties (logging, docker, paths, etc.)
-    for key, prop in global_schema.get("properties", {}).items():
-        full_schema["properties"][key] = prop
-    # Add experiment config properties (tests, metadata)
-    for key, prop in experiment_schema.get("properties", {}).items():
-        full_schema["properties"][key] = prop
-    # Merge $defs from both schemas
-    for defs_key in ("$defs", "definitions"):
-        full_schema.setdefault("$defs", {}).update(global_schema.get(defs_key, {}))
-        full_schema["$defs"].update(experiment_schema.get(defs_key, {}))
-
-    # Filter to section if requested
-    schema_to_show = full_schema
-    if section:
-        if section in full_schema["properties"]:
-            schema_to_show = {
-                "title": f"PANTHER Configuration - {section}",
-                "type": "object",
-                "properties": {section: full_schema["properties"][section]},
-                "$defs": full_schema.get("$defs", {}),
-            }
-        else:
-            available = ", ".join(sorted(full_schema["properties"].keys()))
-            error_message(f"Unknown section '{section}'. Available: {available}")
-            raise click.Abort()
-
-    if format == "json":
-        click.echo(json.dumps(schema_to_show, indent=2))
-    elif format == "yaml":
-        click.echo("# PANTHER Configuration Schema (YAML)")
+    machine = format in ("json", "yaml")
+    with result_on_stdout(machine):
+        # Under json and yaml the banner and the examples go to stderr
         click.echo(
-            pyyaml.dump(schema_to_show, default_flow_style=False, sort_keys=False)
+            colored("📖 PANTHER Configuration Schema", "blue", attrs=["bold"]),
+            err=machine,
         )
-    else:  # text
-        _render_schema_text(schema_to_show)
+        click.echo("=" * 50, err=machine)
+        click.echo(err=machine)
 
-    if examples:
-        click.echo(
-            colored("\n💡 Example Configuration (from model defaults):", "yellow")
-        )
-        try:
-            from panther.config.core.models import TestConfig
+        # Build the full schema from Pydantic models
+        experiment_schema = ExperimentConfig.model_json_schema()
+        global_schema = GlobalConfig.model_json_schema()
 
-            example_config = {
-                "logging": {"level": "INFO", "enable_colors": True},
-                "tests": [
-                    {
-                        "name": "Example Test",
-                        "description": "Generated from model defaults",
-                        "network_environment": {"type": "docker_compose"},
-                        "services": {
-                            "server": {
-                                "implementation": {"name": "picoquic", "type": "iut"},
-                                "protocol": {"name": "quic", "role": "server"},
-                            }
-                        },
-                    }
-                ],
-            }
+        # Combine into a single top-level schema
+        full_schema = {
+            "title": "PANTHER Configuration",
+            "type": "object",
+            "properties": {},
+            "$defs": {},
+        }
+        # Add global config properties (logging, docker, paths, etc.)
+        for key, prop in global_schema.get("properties", {}).items():
+            full_schema["properties"][key] = prop
+        # Add experiment config properties (tests, metadata)
+        for key, prop in experiment_schema.get("properties", {}).items():
+            full_schema["properties"][key] = prop
+        # Merge $defs from both schemas
+        for defs_key in ("$defs", "definitions"):
+            full_schema.setdefault("$defs", {}).update(global_schema.get(defs_key, {}))
+            full_schema["$defs"].update(experiment_schema.get(defs_key, {}))
+
+        # Filter to section if requested
+        schema_to_show = full_schema
+        if section:
+            if section in full_schema["properties"]:
+                schema_to_show = {
+                    "title": f"PANTHER Configuration - {section}",
+                    "type": "object",
+                    "properties": {section: full_schema["properties"][section]},
+                    "$defs": full_schema.get("$defs", {}),
+                }
+            else:
+                available = ", ".join(sorted(full_schema["properties"].keys()))
+                error_message(f"Unknown section '{section}'. Available: {available}")
+                raise click.Abort()
+
+        if format == "json":
+            click.echo(json.dumps(schema_to_show, indent=2))
+        elif format == "yaml":
+            click.echo("# PANTHER Configuration Schema (YAML)")
             click.echo(
-                pyyaml.dump(example_config, default_flow_style=False, sort_keys=False)
+                pyyaml.dump(schema_to_show, default_flow_style=False, sort_keys=False)
             )
-        except Exception as e:
-            click.echo(f"  (Could not generate example: {e})")
+        else:  # text
+            _render_schema_text(schema_to_show)
+
+        if examples:
+            click.echo(
+                colored("\n💡 Example Configuration (from model defaults):", "yellow"),
+                err=machine,
+            )
+            try:
+                example_config = {
+                    "logging": {"level": "INFO", "enable_colors": True},
+                    "tests": [
+                        {
+                            "name": "Example Test",
+                            "description": "Generated from model defaults",
+                            "network_environment": {"type": "docker_compose"},
+                            "services": {
+                                "server": {
+                                    "implementation": {
+                                        "name": "picoquic",
+                                        "type": "iut",
+                                    },
+                                    "protocol": {"name": "quic", "role": "server"},
+                                },
+                                "client": {
+                                    "implementation": {
+                                        "name": "picoquic",
+                                        "type": "iut",
+                                    },
+                                    "protocol": {
+                                        "name": "quic",
+                                        "role": "client",
+                                        "target": "server",
+                                    },
+                                },
+                            },
+                        }
+                    ],
+                }
+                click.echo(
+                    pyyaml.dump(
+                        example_config, default_flow_style=False, sort_keys=False
+                    ),
+                    err=machine,
+                )
+            except Exception as e:
+                click.echo(f"  (Could not generate example: {e})", err=machine)
 
 
 @config.command("list")
@@ -452,22 +661,26 @@ def schema(format, section, examples):
 )
 @handle_errors
 def list_cmd(directory, output_format):
-    r"""List available experiment configurations.
+    """List available experiment configurations.
 
     Recursively scans experiment-config/ (or a custom directory) and displays
     all YAML configuration files with metadata and summaries.
 
     \b
     Examples:
-      # List all configs
-      panther config list
 
-      # List configs in a specific directory
-      panther config list -d experiment-config/advanced
+    \b
+        # List all configs
+        panther config list
 
-      # JSON output for scripting
-      panther config list --format json
-    """
+    \b
+        # List configs in a specific directory
+        panther config list -d experiment-config/advanced
+
+    \b
+        # JSON output for scripting
+        panther config list --format json
+    """  # noqa: D301
     import json as json_mod
 
     from panther.core.utils.file_utils import ConfigurationLoader, FileUtils
@@ -477,47 +690,51 @@ def list_cmd(directory, output_format):
     else:
         root = Path(directory)
 
-    configs = ConfigurationLoader.list_configs_recursive(root)
+    with result_on_stdout(output_format == "json"):
+        configs = ConfigurationLoader.list_configs_recursive(root)
 
-    if not configs:
-        info_message(f"No configuration files found under {root}")
-        return
+        if not configs:
+            info_message(f"No configuration files found under {root}")
+            if output_format == "json":
+                # An empty JSON result still parses
+                click.echo("[]")
+            return
 
-    if output_format == "json":
-        # Convert datetime objects for JSON serialization
-        for c in configs:
-            if hasattr(c.get("modified"), "isoformat"):
-                c["modified"] = c["modified"].isoformat()
-        click.echo(json_mod.dumps(configs, indent=2))
-        return
+        if output_format == "json":
+            # Convert datetime objects for JSON serialization
+            for c in configs:
+                if hasattr(c.get("modified"), "isoformat"):
+                    c["modified"] = c["modified"].isoformat()
+            click.echo(json_mod.dumps(configs, indent=2))
+            return
 
-    click.echo(
-        colored(
-            f"Found {len(configs)} configuration(s) under {root}",
-            "blue",
-            attrs=["bold"],
+        click.echo(
+            colored(
+                f"Found {len(configs)} configuration(s) under {root}",
+                "blue",
+                attrs=["bold"],
+            )
         )
-    )
-    click.echo()
-
-    for c in configs:
-        category = c.get("category", "")
-        prefix = f"[{category}] " if category else ""
-        click.echo(f"  {prefix}{colored(c['name'], 'cyan')}")
-
-        summary = c.get("summary", {})
-        if summary.get("test_count"):
-            tests_str = ", ".join(summary.get("test_names", []))
-            click.echo(f"    Tests: {summary['test_count']} ({tests_str})")
-        if summary.get("protocols"):
-            click.echo(f"    Protocols: {', '.join(summary['protocols'])}")
-        if summary.get("services"):
-            click.echo(f"    Services: {', '.join(summary['services'])}")
-        if summary.get("environment"):
-            click.echo(f"    Environment: {summary['environment']}")
         click.echo()
 
-    success_message(f"Listed {len(configs)} configuration(s)")
+        for c in configs:
+            category = c.get("category", "")
+            prefix = f"[{category}] " if category else ""
+            click.echo(f"  {prefix}{colored(c['name'], 'cyan')}")
+
+            summary = c.get("summary", {})
+            if summary.get("test_count"):
+                tests_str = ", ".join(summary.get("test_names", []))
+                click.echo(f"    Tests: {summary['test_count']} ({tests_str})")
+            if summary.get("protocols"):
+                click.echo(f"    Protocols: {', '.join(summary['protocols'])}")
+            if summary.get("services"):
+                click.echo(f"    Services: {', '.join(summary['services'])}")
+            if summary.get("environment"):
+                click.echo(f"    Environment: {summary['environment']}")
+            click.echo()
+
+        success_message(f"Listed {len(configs)} configuration(s)")
 
 
 @config.command()
@@ -538,45 +755,52 @@ def list_cmd(directory, output_format):
 )
 @handle_errors
 def generate(template, output, overwrite):
-    r"""Generate configuration templates for common scenarios.
+    """Generate configuration templates for common scenarios.
 
     Creates ready-to-use configuration templates for different testing
-    scenarios, saving time and ensuring best practices.
+    scenarios, saving time.
 
     \b
     Available Templates:
     📝 minimal: Bare minimum configuration for quick testing
     🎯 basic: Standard configuration with common options
-    ⚡ advanced: Full-featured configuration with all options
-    📊 performance: Optimized for performance testing with profiling
-    🔒 security: Security-focused configuration with formal verification
+    ⚡ advanced: More settings than basic: log format, observers, timeouts
+    📊 performance: Metrics of this machine and a CPU profile of the client
+    🔒 security: Detailed logs, and notes on what PANTHER does not secure
 
     \b
     Examples:
-      # Generate basic template to stdout
-      panther config generate --template basic
 
-      # Save minimal template to file
-      panther config generate --template minimal --output test.yaml
+    \b
+        # Generate basic template to stdout
+        panther config generate --template basic
 
-      # Generate performance template
-      panther config generate --template performance --output perf-test.yaml
+    \b
+        # Save minimal template to file
+        panther config generate --template minimal --output test.yaml
 
-      # Overwrite existing file
-      panther config generate --template advanced -o config.yaml --overwrite
+    \b
+        # Generate performance template
+        panther config generate --template performance --output perf-test.yaml
+
+    \b
+        # Overwrite existing file
+        panther config generate --template advanced -o config.yaml --overwrite
 
     \b
     Template Features:
     • Minimal: Essential configuration for basic testing
-    • Basic: Standard setup with metrics and logging
-    • Advanced: Comprehensive configuration with all features
+    • Basic: Logging, output folder and wait
+    • Advanced: Log format, observers, image builds, timeouts and wait
     • Performance: Profiling and resource monitoring enabled
-    • Security: Formal verification and security testing setup
-    """
+    • Security: Debug logs; no scan, attack or formal verification
+    """  # noqa: D301
+    # Without --output, stdout carries only the template
     click.echo(
         colored(
             f"📄 Generating {template} configuration template", "blue", attrs=["bold"]
-        )
+        ),
+        err=not output,
     )
 
     # Check for file conflicts
@@ -587,7 +811,7 @@ def generate(template, output, overwrite):
                 info_message("Generation cancelled")
                 return
 
-    template_content = _generate_template_content(template, output)
+    template_content = _generate_template_content(template)
 
     if output:
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -596,11 +820,12 @@ def generate(template, output, overwrite):
         success_message(f"Template generated: {output}")
         info_message(f"Validate with: panther config validate --config {output}")
     else:
-        click.echo(template_content)
-        success_message("Template generated successfully")
+        with result_on_stdout(not output):
+            click.echo(template_content)
+            success_message("Template generated successfully")
 
 
-def _generate_template_content(template: str, output: Path) -> str:
+def _generate_template_content(template: str) -> str:
     """Generate template content based on template type."""
     base_config = {
         "minimal": """# Minimal PANTHER Configuration Template
@@ -619,6 +844,14 @@ tests:
         protocol:
           name: quic
           role: server
+      client:
+        implementation:
+          name: picoquic
+          type: iut
+        protocol:
+          name: quic
+          role: client
+          target: server
 """,
         "basic": """# Basic PANTHER Configuration Template
 logging:
@@ -671,26 +904,21 @@ observers:
     collect_system_metrics: true
   storage:
     enabled: true
-    storage_path: "outputs/storage"
 
 paths:
   output_dir: "outputs"
-  log_dir: "outputs/logs"
-  plugin_dir: "panther/plugins"
 
 docker:
   force_build_docker_image: false
-  user_mapping:
-    enabled: true
 
 tests:
   - name: "Advanced Test"
-    description: "Full-featured configuration with all options"
-    iterations: 3
+    description: "More settings than the basic configuration template"
+    # How often the whole test runs. 10 would run it ten times, one run after
+    # the other, each with new services and a result of its own.
+    iterations: 1
     network_environment:
       type: docker_compose
-      settings:
-        compose_file: "docker-compose.yml"
     services:
       server:
         implementation:
@@ -701,9 +929,8 @@ tests:
           version: rfc9000
           role: server
         timeout: 120
-        parameters:
-          cert_file: "/certs/server.crt"
-          key_file: "/certs/server.key"
+        # PANTHER generates the certificate pair. To use your own cert.pem and
+        # key.pem, mount their folder: volumes: ["./certs:/opt/certs"]
       client:
         implementation:
           name: picoquic
@@ -714,12 +941,10 @@ tests:
           role: client
           target: server
         timeout: 120
-        parameters:
-          verify_certificate: false
+        # PANTHER has no setting of its own for picoquic's certificate check. For
+        # aioquic it has client_insecure, which is true (no check) by default.
     steps:
       wait: 60
-      post_processing:
-        enabled: true
 """,
         "performance": """# Performance Testing PANTHER Configuration Template
 logging:
@@ -732,21 +957,36 @@ observers:
   metrics:
     enabled: true
     collect_system_metrics: true
-    metrics_interval: 1
-  profiler:
-    enabled: true
-    profile_type: "cpu"
+    # Seconds between two samples of the machine and of PANTHER's own process.
+    # metrics.json keeps their last values and each test's statistics.
+    metric_collection_interval: 1
+    # Seconds between two samples of the machine. metrics.json keeps them all.
+    resource_collection_interval: 1
+
+# Writes metrics/metrics.json in the experiment's folder. Its figures are of the
+# machine PANTHER runs on and of PANTHER's own process, not of each container.
+metrics:
+  enabled: true
 
 paths:
   output_dir: "outputs/performance"
-  log_dir: "outputs/performance/logs"
 
 tests:
   - name: "Performance Test"
-    description: "Optimized for performance testing with profiling"
-    iterations: 10
+    description: "Resource metrics of this machine and a CPU profile of the client"
+    # How often the whole test runs. 10 would run it ten times, one run after
+    # the other, each with new services and a result of its own.
+    iterations: 1
     network_environment:
       type: docker_compose
+    # A CPU profile is written when the program ends by itself, as the client
+    # does. On ARM, add profiler_library: /usr/local/lib/libprofiler.so to the
+    # entry: without it the client runs, but no profile is written.
+    execution_environment:
+      - type: gperf_cpu
+        services: ["client"]
+    # PANTHER sets no CPU or memory limit on a service. Each timeout is longer
+    # than the wait below: a service stopped at its timeout ends the wait.
     services:
       server:
         implementation:
@@ -755,10 +995,8 @@ tests:
         protocol:
           name: quic
           role: server
-        timeout: 60
-        resources:
-          cpu_limit: "2"
-          memory_limit: "1G"
+        timeout: 360
+      # PANTHER has no load generator: this client opens one connection.
       client:
         implementation:
           name: picoquic
@@ -767,16 +1005,18 @@ tests:
           name: quic
           role: client
           target: server
-        timeout: 60
-        load_testing:
-          concurrent_connections: 100
-          requests_per_connection: 1000
+        timeout: 360
     steps:
-      warmup: 10
-      test_duration: 300
-      cooldown: 10
+      # Five minutes at most: the wait ends sooner when a service's program
+      # ends, as the client's does. There is no warm-up or cool-down.
+      wait: 300
 """,
         "security": """# Security Testing PANTHER Configuration Template
+# PANTHER has no setting for security monitoring, a vulnerability scan or a
+# generic penetration-test tool: run such a tool yourself. Formal verification
+# needs a tester service: implementation name panther_ivy, type testers and
+# test, the name of an Ivy test. Set steps.wait above that service's timeout
+# plus the time its compile takes.
 logging:
   level: DEBUG
   enable_colors: true
@@ -784,30 +1024,28 @@ logging:
 observers:
   logger:
     enabled: true
-  security_monitor:
-    enabled: true
-    log_security_events: true
-  verification:
-    enabled: true
-    formal_verification: true
 
 paths:
   output_dir: "outputs/security"
-  log_dir: "outputs/security/logs"
-
-security:
-  tls_verification: true
-  certificate_validation: strict
-  vulnerability_scanning: true
 
 tests:
   - name: "Security Test"
-    description: "Security-focused configuration with formal verification"
+    description: "Two QUIC endpoints with detailed logs"
+    # The containers are neither isolated nor hardened: they reach other
+    # networks, the server's port (UDP 4443) is open on every network interface
+    # of this machine, and they run with added capabilities and no seccomp
+    # filter. PANTHER has no setting for it: test only software you trust, on a
+    # spare machine.
     network_environment:
       type: docker_compose
-      security_policies:
-        network_isolation: true
-        container_hardening: true
+    # Nor has it one of its own for picoquic's TLS version, cipher suites or
+    # certificate check: picoquic's defaults hold. Any options picoquic has for
+    # them go in version.client.protocol.additional_parameters on the client
+    # (version.server on the server), which replaces PANTHER's own extra
+    # options, or in command_override, which replaces the whole command line.
+    # PANTHER runs some other clients (aioquic, quiche, quinn) with the
+    # certificate check off; for aioquic, client_insecure: false on the client
+    # turns it on.
     services:
       server:
         implementation:
@@ -816,10 +1054,6 @@ tests:
         protocol:
           name: quic
           role: server
-        security:
-          tls_version: "1.3"
-          cipher_suites: ["TLS_AES_256_GCM_SHA384"]
-          certificate_verification: true
       client:
         implementation:
           name: picoquic
@@ -828,21 +1062,162 @@ tests:
           name: quic
           role: client
           target: server
-        security:
-          verify_server_certificate: true
-          security_probes: true
-    verification:
-      formal_verification:
-        enabled: true
-        properties: ["authentication", "confidentiality", "integrity"]
     steps:
-      security_scan: 30
-      penetration_test: 60
-      verification: 120
+      wait: 60
 """,
     }
 
     return base_config.get(template, base_config["basic"])
+
+
+def _read_design_base(from_file):
+    """Read a --from-file configuration that design adds its test to.
+
+    Args:
+        from_file: Path of the existing configuration.
+
+    Returns:
+        The loaded configuration (None for an empty file).
+
+    Raises:
+        click.Abort: The file cannot be read as YAML (the error is logged).
+        click.ClickException: The file is not a mapping whose tests section,
+            if present, is a list.
+    """
+    import yaml
+
+    info_message(f"Starting from existing configuration: {from_file}")
+    try:
+        with open(from_file, "r") as f:
+            base_config = yaml.safe_load(f)
+    except Exception as e:
+        error_message(f"Error loading base configuration: {e}")
+        raise click.Abort()
+    # The new test is appended to the file's tests list, so refuse a
+    # file that has no such list before asking any question
+    if base_config is not None and not (
+        isinstance(base_config, dict) and isinstance(base_config.get("tests", []), list)
+    ):
+        # Raised, not logged, so design's handler reports it once
+        raise click.ClickException(
+            f"Error loading base configuration: {from_file} must be a "
+            "mapping whose tests section, if present, is a list"
+        )
+    return base_config
+
+
+def _add_design_tests(base_config, content):
+    """Return base_config as YAML with content's tests after its own.
+
+    Args:
+        base_config: The --from-file configuration, a non-empty mapping.
+        content: The YAML text design generated.
+
+    Returns:
+        The merged configuration as YAML text.
+    """
+    import yaml
+
+    new_config = yaml.safe_load(content)
+    base_config.setdefault("tests", []).extend(new_config["tests"])
+    return yaml.dump(base_config, default_flow_style=False)
+
+
+def _check_design_output(output: Path) -> bool:
+    """Refuse a place where design could not write its file.
+
+    A file that is there is written over in place, so only the file itself has
+    to be writable. For a new file it is the folder, or the closest one above
+    it that exists: design makes the folders that are missing.
+
+    Args:
+        output: The --output path.
+
+    Returns:
+        True when a file is there, which writing would replace.
+
+    Raises:
+        click.ClickException: The file could not be written. The message names
+            the path and the reason.
+    """
+
+    def refuse(reason: str) -> click.ClickException:
+        return click.ClickException(f"Cannot write {printable_path(output)}: {reason}")
+
+    try:
+        os.stat(output)
+    except OSError as e:
+        if e.errno not in (errno.ENOENT, errno.ENOTDIR):
+            raise refuse(e.strerror) from e
+    else:
+        if output.is_dir():
+            raise refuse("it is a folder")
+        if not os.access(output, os.W_OK):
+            raise refuse("you may not write to this file")
+        return True
+
+    if output.is_symlink():
+        # Writing makes the file the link names, but not that file's folder
+        folder = Path(os.path.realpath(output)).parent
+    else:
+        folder = output.parent
+        while not os.path.lexists(folder) and folder != folder.parent:
+            folder = folder.parent
+    if not folder.is_dir():
+        raise refuse(f"{printable_path(folder)} is not a folder")
+    if not os.access(folder, os.W_OK | os.X_OK):
+        raise refuse(f"you may not write to the folder {printable_path(folder)}")
+    return False
+
+
+def _registered_protocols() -> Dict[str, Dict[str, Any]]:
+    """Return the metadata of each protocol a plugin registers, by its name."""
+    import panther.plugins.protocols as protocols_package
+    from panther.plugins.core.plugin_decorators import get_protocol_plugins
+    from panther.plugins.core.plugin_discovery import PluginDiscovery
+
+    PluginDiscovery(
+        plugin_directories=[str(Path(protocols_package.__file__).parent)]
+    ).scan_and_import_plugins()
+    return {meta["name"]: meta for _cls, meta in get_protocol_plugins().values()}
+
+
+def _default_implementation(protocol: str, env_type: str) -> Optional[str]:
+    """Return the implementation design proposes for a protocol.
+
+    Under shadow_ns one that registers the capability ``shadow`` comes first,
+    and elsewhere one that does not. Then picoquic comes before the others,
+    which follow by name.
+
+    Args:
+        protocol: The name of the test's protocol.
+        env_type: The name of the test's network environment.
+
+    Returns:
+        The name of a registered implementation that supports the protocol, or
+        None when there is none.
+    """
+    import panther.plugins.services.iut as iut_package
+    from panther.plugins.core.plugin_decorators import list_all_decorated_plugins
+    from panther.plugins.core.plugin_discovery import PluginDiscovery
+
+    PluginDiscovery(
+        plugin_directories=[str(Path(iut_package.__file__).parent)]
+    ).scan_and_import_plugins()
+    fitting = [
+        manifest
+        for manifest in list_all_decorated_plugins()
+        if manifest.type.value == "iut" and protocol in manifest.supported_protocols
+    ]
+    under_shadow = env_type == "shadow_ns"
+    fitting.sort(
+        key=lambda manifest: (
+            ("shadow" in manifest.capabilities) != under_shadow,
+            manifest.name != "picoquic",
+            manifest.name,
+        )
+    )
+    return fitting[0].name if fitting else None
 
 
 @config.command()
@@ -864,49 +1239,65 @@ tests:
     help="Quick mode - use defaults and skip optional configurations",
 )
 @click.option(
-    "--non-interactive", is_flag=True, help="Non-interactive mode for automated usage"
+    "--non-interactive",
+    is_flag=True,
+    help="Non-interactive mode for automated usage; needs --overwrite when the "
+    "output file exists",
+)
+@click.option(
+    "--overwrite", is_flag=True, help="Overwrite existing file without confirmation"
 )
 @handle_errors
 @pass_context_and_setup_logging
-def design(ctx, output, from_file, quick, non_interactive):
-    r"""Interactive configuration designer.
+def design(ctx, output, from_file, quick, non_interactive, overwrite):
+    """Interactive configuration designer.
 
-    Create experiment configurations interactively with guided prompts,
-    validation, and real-time feedback. Perfect for users new to PANTHER
-    or complex experiment setups.
+    Create an experiment configuration by answering guided prompts. The
+    designer does not validate what it writes: check the file with
+    'panther config validate' before running it.
 
     \b
     Design Features:
     🎨 Interactive step-by-step configuration
-    🔍 Real-time validation and feedback
-    💡 Smart suggestions and recommendations
-    📋 Template-based starting points
-    ✅ Built-in validation and testing
+    💡 A default answer for every prompt, if an implementation fits the protocol
+    📋 Start from an existing configuration with --from-file
 
     \b
     Examples:
-      # Start fresh interactive design
-      panther config design --output my-experiment.yaml
 
-      # Quick mode with defaults
-      panther config design --output test.yaml --quick
+    \b
+        # Start fresh interactive design
+        panther config design --output my-experiment.yaml
 
-      # Start from existing configuration
-      panther config design --output modified.yaml --from-file existing.yaml
+    \b
+        # Quick mode with defaults
+        panther config design --output test.yaml --quick
 
-      # Non-interactive for automation
-      panther config design --output auto.yaml --non-interactive
+    \b
+        # Start from existing configuration
+        panther config design --output modified.yaml --from-file existing.yaml
+
+    \b
+        # Non-interactive for automation (writes a fixed test, after any
+        # --from-file tests)
+        panther config design --output auto.yaml --non-interactive
+
+    \b
+        # Replace the output file if it exists, without being asked
+        panther config design --output auto.yaml --non-interactive --overwrite
 
     \b
     Design Process:
-    1. Choose base template or start from existing config
-    2. Configure test parameters (name, description, iterations)
-    3. Set up network environment (docker-compose, localhost, etc.)
-    4. Define services and implementations
-    5. Configure protocols and parameters
-    6. Review and validate configuration
-    7. Save to output file
-    """
+    1. Load the --from-file configuration, if one is given
+    2. Configure test parameters (name, description; number of runs
+       and timeout unless --quick)
+    3. Set up network environment (docker_compose,
+       localhost_single_container or shadow_ns)
+    4. Choose the protocol and its version (unless --quick)
+    5. Choose the server and client implementations (unless --quick)
+    6. Preview the configuration and confirm it (unless --quick)
+    7. Save to output file, the new test after any --from-file tests
+    """  # noqa: D301
     click.echo(
         colored("🎨 PANTHER Interactive Configuration Designer", "blue", attrs=["bold"])
     )
@@ -915,8 +1306,13 @@ def design(ctx, output, from_file, quick, non_interactive):
 
     output = Path(output)  # click.Path() returns str, convert to Path
 
-    # Check for file conflicts
-    if output.exists():
+    # Check for file conflicts before any question is asked
+    if _check_design_output(output) and not overwrite:
+        if non_interactive:
+            raise click.ClickException(
+                f"File {printable_path(output)} already exists. "
+                "Use --overwrite to replace it"
+            )
         if not click.confirm(f"File {output} already exists. Overwrite?"):
             info_message("Design session cancelled")
             return
@@ -965,6 +1361,12 @@ tests:
       wait: 30
 """
 
+        # Add the fixed test to a --from-file configuration, as the
+        # interactive designer adds its test
+        base_config = _read_design_base(from_file) if from_file else None
+        if base_config:
+            template_content = _add_design_tests(base_config, template_content)
+
         output.parent.mkdir(parents=True, exist_ok=True)
         with open(output, "w") as f:
             f.write(template_content)
@@ -974,18 +1376,10 @@ tests:
         return
 
     try:
-        # Load base configuration if starting from an existing file
-        base_config = None
-        if from_file:
-            import yaml
+        import yaml
 
-            info_message(f"Starting from existing configuration: {from_file}")
-            try:
-                with open(from_file, "r") as f:
-                    base_config = yaml.safe_load(f)
-            except Exception as e:
-                error_message(f"Error loading base configuration: {e}")
-                raise click.Abort()
+        # Load base configuration if starting from an existing file
+        base_config = _read_design_base(from_file) if from_file else None
 
         info_message("Starting interactive configuration designer...")
 
@@ -996,7 +1390,7 @@ tests:
         )
 
         # Environment selection
-        env_choices = ["docker_compose", "localhost", "shadow_ns"]
+        env_choices = ["docker_compose", "localhost_single_container", "shadow_ns"]
         env_type = click.prompt(
             "Network environment type",
             type=click.Choice(env_choices),
@@ -1004,26 +1398,87 @@ tests:
         )
 
         if not quick:
-            iterations = click.prompt("Number of iterations", type=int, default=1)
+            iterations = click.prompt(
+                "How many times the whole test runs (1 = once)", type=int, default=1
+            )
             timeout = click.prompt("Service timeout (seconds)", type=int, default=60)
 
-            # Server implementation selection
-            server_impl = click.prompt("Server implementation", default="picoquic")
-            client_impl = click.prompt("Client implementation", default="picoquic")
-
-            # Protocol selection
-            protocol_choices = ["quic", "http", "tcp"]
+            # Protocol selection: the protocols a plugin registers
+            protocols = _registered_protocols()
+            protocol_choices = sorted(protocols)
+            if not protocol_choices:
+                raise click.ClickException(
+                    "No protocol plugin is registered under panther/plugins/protocols"
+                )
             protocol = click.prompt(
-                "Protocol", type=click.Choice(protocol_choices), default="quic"
+                "Protocol",
+                type=click.Choice(protocol_choices),
+                default="quic" if "quic" in protocol_choices else protocol_choices[0],
             )
+            version = None
+            versions = protocols[protocol].get("versions")
+            if versions:
+                version = click.prompt(
+                    "Protocol version",
+                    type=click.Choice(versions),
+                    default=protocols[protocol].get("default_version"),
+                )
+
+            # Implementation selection: any name is taken, and the default is
+            # one that is registered for the protocol
+            proposed = _default_implementation(protocol, env_type)
+            server_impl = click.prompt("Server implementation", default=proposed)
+            client_impl = click.prompt("Client implementation", default=proposed)
         else:
             iterations = 1
             timeout = 60
-            server_impl = "picoquic"
-            client_impl = "picoquic"
             protocol = "quic"
+            version = None
+            server_impl = _default_implementation(protocol, env_type) or "picoquic"
+            client_impl = server_impl
 
-        # Generate configuration based on prompts
+        # Without a version in the file, a run takes the protocol's default
+        protocol_entry = {"name": protocol}
+        if version is not None:
+            protocol_entry["version"] = version
+
+        # Generate configuration based on prompts. YAML's own writer quotes
+        # an answer that would not be read back as it was typed
+        designed_test = {
+            "name": name,
+            "description": description,
+            "network_environment": {"type": env_type},
+            "iterations": iterations,
+            "services": {
+                "server": {
+                    "implementation": {"name": server_impl, "type": "iut"},
+                    "protocol": {**protocol_entry, "role": "server"},
+                    "timeout": timeout,
+                },
+                "client": {
+                    "implementation": {"name": client_impl, "type": "iut"},
+                    "protocol": {
+                        **protocol_entry,
+                        "role": "client",
+                        "target": "server",
+                    },
+                    "timeout": timeout,
+                },
+            },
+            "steps": {"wait": timeout // 2},
+        }
+        # Letters stay readable, unless an answer holds U+0085: written as it
+        # is, that one is read back as a line break
+        answers = (name, description, server_impl, client_impl)
+        test_content = textwrap.indent(
+            yaml.safe_dump(
+                [designed_test],
+                allow_unicode=not any("\x85" in answer for answer in answers),
+                sort_keys=False,
+                width=float("inf"),
+            ),
+            "  ",
+        )
         config_content = f"""# Interactive PANTHER Configuration
 # Created with panther config design
 
@@ -1040,55 +1495,27 @@ paths:
   output_dir: "outputs"
 
 tests:
-  - name: "{name}"
-    description: "{description}"
-    network_environment:
-      type: {env_type}
-    iterations: {iterations}
-    services:
-      server:
-        implementation:
-          name: {server_impl}
-          type: iut
-        protocol:
-          name: {protocol}
-          role: server
-        timeout: {timeout}
-      client:
-        implementation:
-          name: {client_impl}
-          type: iut
-        protocol:
-          name: {protocol}
-          role: client
-          target: server
-        timeout: {timeout}
-    steps:
-      wait: {timeout // 2}
-"""
+{test_content}"""
 
         # Merge with base configuration if provided
         if base_config:
-            import yaml
-
-            new_config = yaml.safe_load(config_content)
-            # Merge configurations - new config takes precedence
-            if "tests" in base_config:
-                base_config["tests"].extend(new_config["tests"])
-            else:
-                base_config["tests"] = new_config["tests"]
-
-            config_content = yaml.dump(base_config, default_flow_style=False)
+            config_content = _add_design_tests(base_config, config_content)
 
         # Preview configuration
         if not quick:
             click.echo(colored("\n📋 Preview of generated configuration:", "yellow"))
-            preview = (
-                config_content[:400] + "..."
-                if len(config_content) > 400
-                else config_content
-            )
-            click.echo(preview)
+            if base_config:
+                # The merged file starts with what the user already has
+                click.echo(
+                    f"{test_content}This test is added after any tests in {from_file}"
+                )
+            else:
+                preview = (
+                    config_content[:400] + "..."
+                    if len(config_content) > 400
+                    else config_content
+                )
+                click.echo(preview)
 
             if not click.confirm("\nSave this configuration?"):
                 info_message("Configuration design cancelled")
@@ -1105,6 +1532,10 @@ tests:
     except KeyboardInterrupt:
         info_message("\nDesign session cancelled by user")
         raise click.Abort()
+    except click.exceptions.Abort:
+        # Ctrl-C or the end of the input at a prompt, which handle_errors
+        # tells, or a --from-file that was already said to be unreadable
+        raise
     except Exception as e:
         error_message(f"Design session failed: {e}")
         if ctx.obj.get("debug", False):

@@ -1,0 +1,169 @@
+{%- set tester = kind == "tester" -%}
+{%- macro unwritten(method) %}
+        raise NotImplementedError(
+            "{{ class_name }}.{{ method }} is not implemented yet: "
+            "write it in {{ plugin_name }}.py"
+        )
+{%- endmacro -%}
+#!/usr/bin/env python3
+"""
+PANTHER service plugin {{ plugin_name }}.
+
+Created from PANTHER's service plugin template. Plugin discovery imports this
+file and registers {{ class_name }} as a plugin of kind {{ kind }}.
+A test that names the plugin builds this class: keep the class's name, which
+PANTHER derives from the plugin's. Each method that raises NotImplementedError
+is yours to write.
+"""
+
+from typing import Any, Dict, Optional
+
+from panther.config.core.models import ProtocolConfig, ServiceConfig
+from panther.core.docker_builder.plugin_mixin.service_manager_docker_mixin import (
+    ServiceManagerDockerMixin,
+)
+from panther.core.observer.management.event_manager import EventManager
+from panther.plugins.core.plugin_decorators import register_plugin
+from panther.plugins.core.structures.plugin_type import PluginType
+{%- if tester %}
+from panther.plugins.services.testers.tester_event_mixin import TesterManagerEventMixin
+from panther.plugins.services.testers.tester_interface import ITesterManager
+from panther.plugins.services.testers.tester_service_manager_mixin import (
+    TesterServiceManagerMixin,
+)
+{%- else %}
+from panther.plugins.services.iut.implementation_interface import IImplementationManager
+from panther.plugins.services.iut.iut_event_mixin import IUTManagerEventMixin
+from panther.plugins.services.iut.iut_service_manager_mixin import (
+    IUTServiceManagerMixin,
+)
+{%- endif %}
+
+
+# The event mixin comes before the interface: it implements the handle_event
+# method that the interface leaves abstract.
+@register_plugin(
+    PluginType.{{ registry_type }},
+    name="{{ plugin_name }}",
+    description="{{ plugin_name }} service plugin",
+    supported_protocols=[{{ protocol_literal }}],
+)
+class {{ class_name }}(
+{%- if tester %}
+    TesterManagerEventMixin,
+    TesterServiceManagerMixin,
+    ServiceManagerDockerMixin,
+    ITesterManager,
+{%- else %}
+    IUTManagerEventMixin,
+    IUTServiceManagerMixin,
+    ServiceManagerDockerMixin,
+    IImplementationManager,
+{%- endif %}
+):
+    """
+    The {{ plugin_name }} service plugin for PANTHER.
+
+    PANTHER builds the service's Docker image from the Dockerfile beside this
+    file, and runs the command of generate_run_command in its container.
+{% if tester %}
+    A test calls generate_run_command, set_collected_outputs and
+    analyze_outputs, which decides whether it passed. PANTHER's interface asks
+    for get_test_results and _do_run_tests too, but no test calls them.
+{%- else %}
+    A test calls generate_run_command, the one method left to write.
+{%- endif %}
+    """
+
+    def __init__(
+        self,
+        service_config_to_test: ServiceConfig,
+        service_type: str,
+        protocol: ProtocolConfig,
+        implementation_name: str,
+        event_manager: Optional[EventManager] = None,
+        test_case: Optional[Any] = None,
+        **kwargs: Any,
+    ):
+        """
+        Initialize the service plugin.
+
+        Args:
+            service_config_to_test: Configuration of the service in the test
+            service_type: Type of the service ("{{ "testers" if tester else "iut" }}")
+            protocol: Protocol configuration the service runs
+            implementation_name: Name of the implementation
+            event_manager: Event manager the service's events go to
+            test_case: Test case the service belongs to
+            **kwargs: Other service manager arguments, passed on to PANTHER's
+                service interface (global_config, emitter_registry)
+        """
+        super().__init__(
+            service_config_to_test=service_config_to_test,
+            service_type=service_type,
+            protocol=protocol,
+            implementation_name=implementation_name,
+            event_manager=event_manager,
+            test_case=test_case,
+            **kwargs,
+        )
+        self.name = "{{ plugin_name }}"
+        self.description = "{{ plugin_name }} service plugin"
+{%- if tester %}
+        # Take the role from the service's configuration. The version the
+        # experiment names is self.service_protocol.version, None when it names
+        # none; a tester's self.protocol_version is always "default".
+{%- else %}
+        # Take the role and the version from the service's configuration
+{%- endif %}
+        self.setup_{{ kind }}_specific_attributes(protocol, service_config_to_test)
+
+    def generate_run_command(self) -> Dict[str, Any]:
+        """
+        Return the command that runs the service in its container.
+
+        Returns:
+            Dict[str, Any]: working_dir, command_binary, command_args (a
+                string), timeout (in seconds) and environment (a dictionary)
+        """
+        {{- unwritten("generate_run_command") }}
+{%- if tester %}
+
+    def set_collected_outputs(self, outputs: Dict[str, Dict[str, str]]) -> None:
+        """
+        Keep the outputs collected from the environments for analyze_outputs.
+
+        Args:
+            outputs: Output paths by output type, then by environment
+        """
+        self.collected_outputs = outputs
+
+    def analyze_outputs(self) -> Dict[str, Any]:
+        """
+        Analyze the outputs that set_collected_outputs kept.
+
+        Returns:
+            Dict[str, Any]: Analysis results (passed, failed_checks, warnings,
+                detailed_results, analysis_summary)
+        """
+        {{- unwritten("analyze_outputs") }}
+
+    def get_test_results(self) -> Dict[str, Any]:
+        """
+        Return the results of the test run and of the output analysis.
+
+        Returns:
+            Dict[str, Any]: Test results (passed, execution_results,
+                analysis_results, summary)
+        """
+        {{- unwritten("get_test_results") }}
+
+    def _do_run_tests(self) -> Dict[str, Any]:
+        """
+        Run the tests for the tester interface's run_tests.
+
+        Returns:
+            Dict[str, Any]: Test results, with at least a boolean "success" key
+        """
+        {{- unwritten("_do_run_tests") }}
+{%- endif %}

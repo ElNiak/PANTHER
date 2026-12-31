@@ -12,7 +12,7 @@ Architecture::
         |
         +--> notify(event)
                 |
-                +--> Duplicate Detection (content-based + time-based)
+                +--> Duplicate Detection (exact copies only)
                 +--> Observer Matching (specific + hierarchical + global)
                 +--> Priority-based Notification (highest first)
                 +--> Error Isolation (failures don't cascade)
@@ -20,8 +20,6 @@ Architecture::
     ObserverFactory
         |
         +--> create_observer(type, **config)
-        +--> register_observer_type(name, cls)
-        +--> batch_register_with_event_manager(observers)
 
 Key design principles:
     - **Interest-based filtering**: Observers implement ``is_interested()`` to
@@ -95,8 +93,6 @@ from .base.typed_observer_interface import ITypedObserver
 # Factory system
 from .factory import (  # Builder methods
     ObserverFactory,
-    create_default_observer_set,
-    create_default_observers,
     create_experiment_observer,
     create_logger,
     create_metrics,
@@ -135,10 +131,8 @@ __all__ = [
     "ObserverFactory",
     "get_observer_factory",
     "create_observer",
-    "create_default_observers",
     "create_logger",
     "create_metrics",
     "create_storage",
     "create_experiment_observer",
-    "create_default_observer_set",
 ]

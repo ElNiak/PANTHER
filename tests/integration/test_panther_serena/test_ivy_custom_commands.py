@@ -36,7 +36,6 @@ def _call_and_parse(mcp_server, tool_name: str, arguments: dict | None = None) -
     return json.loads(text)
 
 
-@pytest.mark.integration
 class TestIvyVerifyCommand:
     """Tests for IvyCheckTool using ivy/verify."""
 
@@ -71,7 +70,6 @@ class TestIvyVerifyCommand:
         assert "success" in data
 
 
-@pytest.mark.integration
 class TestIvyCompileCommand:
     """Tests for IvyCompileTool using ivy/compile."""
 
@@ -93,7 +91,6 @@ class TestIvyCompileCommand:
         assert "success" in data or "stdout" in data
 
 
-@pytest.mark.integration
 class TestIvyShowModelCommand:
     """Tests for IvyModelInfoTool using ivy/showModel."""
 
@@ -115,7 +112,6 @@ class TestIvyShowModelCommand:
         assert "success" in data or "stdout" in data
 
 
-@pytest.mark.integration
 class TestIvyIncludeGraphCommand:
     """Tests for IvyIncludeGraphTool using ivy/includeGraph."""
 

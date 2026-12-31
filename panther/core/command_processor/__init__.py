@@ -51,7 +51,13 @@ from panther.core.command_processor.mixins import (
 )
 from panther.core.command_processor.models import ShellCommand
 from panther.core.command_processor.utils import CommandUtils
-from panther.core.command_processor.utils.summarizer import CommandSummarizer
+from panther.core.command_processor.utils.summarizer import (
+    CommandSummarizer,
+    masked_command_text,
+    masked_commands,
+    masked_output,
+    shown_command,
+)
 
 __all__ = [
     "IEnvironmentCommandAdapter",
@@ -62,4 +68,8 @@ __all__ = [
     "ShellCommand",
     "ServiceCommandBuilder",
     "CommandSummarizer",
+    "masked_command_text",
+    "masked_commands",
+    "masked_output",
+    "shown_command",
 ]

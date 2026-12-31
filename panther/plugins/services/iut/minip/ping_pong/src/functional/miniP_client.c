@@ -16,7 +16,7 @@
 int main(int argc, char* argv[])
 {
     char *ip_dst = NULL;
-    char opt;
+    int opt;
     int port_dst = 0;
     while ((opt = getopt(argc, argv, "i:p:")) != -1) {
         switch (opt) {

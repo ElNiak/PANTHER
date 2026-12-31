@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 
-"""
-Integration test for non-critical command handling in Docker Compose environment.
+"""Integration test for non-critical command handling in Docker Compose environment.
+
 This test creates a simple environment with an Ivy service and a client service
 that has a non-critical command to wait for Ivy to be ready.
 """
@@ -164,7 +164,6 @@ def run_non_critical_test():
             "status": "completed",
         }
 
-        # Generate the test report summary
         docker_env.generate_test_report_summary()
 
         # Check if the summary file was generated

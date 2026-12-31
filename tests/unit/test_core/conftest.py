@@ -5,9 +5,83 @@ Provides real PANTHER class instances with only IO-boundary mocking
 real code paths, not shadow classes.
 """
 
+import logging
+import os
+import sys
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+
+#: The build variables a DockerBuilder sets in os.environ when it is built. It
+#: can also set DOCKER_HOST, which no fixture here puts back.
+BUILD_VARIABLES = ("DOCKER_BUILDKIT", "COMPOSE_DOCKER_CLI_BUILD", "DOCKER_PY_VERBOSE")
+
+# ---------------------------------------------------------------------------
+# Logging handler fixtures
+# ---------------------------------------------------------------------------
+
+
+def _handlers_under(root: Path) -> list:
+    """Return (logger, handler) for each handler that writes a file under root."""
+    loggers = [logging.getLogger()] + [
+        logger
+        for logger in logging.root.manager.loggerDict.values()
+        if isinstance(logger, logging.Logger)
+    ]
+    found = []
+    for logger in loggers:
+        for handler in logger.handlers:
+            path = getattr(handler, "filepath", None) or getattr(
+                handler, "baseFilename", None
+            )
+            if path is not None and Path(path).resolve().is_relative_to(root.resolve()):
+                found.append((logger, handler))
+    return found
+
+
+@pytest.fixture
+def no_handler_left(tmp_path):
+    """Leave no handler writing a file under tmp_path.
+
+    Observers add file handlers to loggers that outlive the test; this removes
+    and closes each one whose file is under the test's tmp_path. A test opts in
+    by requesting it (or through ``pytest.mark.usefixtures``).
+    """
+    yield
+    for logger, handler in _handlers_under(tmp_path):
+        logger.removeHandler(handler)
+        handler.close()
+
+
+# ---------------------------------------------------------------------------
+# Open experiment managers
+# ---------------------------------------------------------------------------
+
+
+def _forget_open_managers() -> None:
+    """Forget the open experiment managers, if their module is imported.
+
+    A manager a test leaves without a cleanup stays open until it is garbage
+    collected, and the next manager built in the process warns about it.
+    """
+    if "panther.core.experiment_manager" in sys.modules:
+        from panther.core.experiment_manager import ExperimentManager
+
+        ExperimentManager._open_managers.clear()
+
+
+@pytest.fixture(autouse=True)
+def no_experiment_open():
+    """Start and leave each test with no open experiment manager.
+
+    They are forgotten before the test too, since a test of another folder, which
+    has no such fixture, may have left a manager open in the same worker.
+    """
+    _forget_open_managers()
+    yield
+    _forget_open_managers()
+
 
 # ---------------------------------------------------------------------------
 # DockerBuilder fixtures
@@ -28,43 +102,48 @@ def _reset_all_singletons():
     - PluginManager singleton
     - StorageObserver per-path instance registry
     - ObserverFactory module-level global
+    - the process-wide statistics display_manager (displays stopped and cleared)
+
+    A reset runs only when its module is already imported. A module that
+    was never imported holds no state to reset, and importing one here
+    would install LoggerFactory's ``logging.getLogger`` patch, which turns
+    off propagation (and so ``caplog``) for loggers made later in the
+    process.
     """
     yield
+    loaded = sys.modules
     # DockerBuilder
-    try:
+    if "panther.core.docker_builder.docker_builder" in loaded:
         from panther.core.docker_builder.docker_builder import DockerBuilder
 
         DockerBuilder.reset_singleton()
-    except Exception:
-        pass
     # EventManager
-    try:
+    if "panther.core.observer.management.event_manager" in loaded:
         from panther.core.observer.management.event_manager import EventManager
 
         EventManager.reset_instance()
-    except Exception:
-        pass
     # PluginManager
-    try:
+    if "panther.plugins.plugin_manager" in loaded:
         from panther.plugins.plugin_manager import PluginManager
 
         PluginManager.reset_singleton()
-    except Exception:
-        pass
     # StorageObserver
-    try:
+    if "panther.core.observer.impl.storage_observer" in loaded:
         from panther.core.observer.impl.storage_observer import StorageObserver
 
         StorageObserver.clear_instances()
-    except Exception:
-        pass
     # ObserverFactory global
-    try:
+    if "panther.core.observer.factory" in loaded:
         import panther.core.observer.factory as _of_mod
 
         _of_mod._observer_factory = None
-    except Exception:
-        pass
+    # Statistics display manager
+    if "panther.core.utils.log_statistics_display" in loaded:
+        from panther.core.utils.log_statistics_display import display_manager
+
+        display_manager.stop_all_displays()
+        display_manager.displays.clear()
+        display_manager.default_display = None
 
 
 @pytest.fixture
@@ -98,13 +177,61 @@ def mock_docker_client():
     return client
 
 
+@pytest.fixture(autouse=True)
+def home(tmp_path_factory):
+    """A temporary HOME for every test here, so no build lands in ~/.panther.
+
+    A DockerBuilder makes its image cache's ``~/.panther`` folder whenever it
+    is built, and a PluginManager or an ExperimentManager builds one. Being
+    autouse, this covers a test that builds one without asking for ``home``;
+    a test or fixture that asks for it gets the same folder. A fixture with a
+    wider scope than a function is set up before it, under the developer's
+    HOME. A test that drops HOME (``monkeypatch.delenv("HOME")``, or
+    ``patch.dict(os.environ, clear=True)``) falls back to the home folder the
+    password database names, the developer's, until HOME is set again.
+
+    HOME is set through a MonkeyPatch of its own, not the ``monkeypatch``
+    fixture: requesting that fixture here would set it up before a test's
+    other fixtures, so its patches would be undone only after their
+    teardowns, and a test's ``monkeypatch.undo()`` would put HOME back.
+    """
+    path = tmp_path_factory.mktemp("home")
+    with pytest.MonkeyPatch.context() as patcher:
+        patcher.setenv("HOME", str(path))
+        yield path
+
+
+@pytest.fixture(autouse=True)
+def build_variables_restored():
+    """Put back the build variables a DockerBuilder sets in os.environ.
+
+    A builder sets them straight in os.environ when it is built, so they would
+    otherwise stay set for the later tests of the same worker. After each test,
+    every one of them gets back the value it had before the test, or is unset
+    again. A builder can also set DOCKER_HOST, which this does not put back.
+
+    The values are read when this fixture is set up, after any fixture with a
+    wider scope than a function: what a class-, module- or session-scoped
+    fixture sets, a builder it builds included, is read as it is and stays set
+    after the test.
+    """
+    before = {name: os.environ.get(name) for name in BUILD_VARIABLES}
+    yield
+    for name, value in before.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+
+
 @pytest.fixture
-def real_docker_builder(mock_docker_client):
+def real_docker_builder(mock_docker_client, home):
     """Create a real DockerBuilder with only docker.from_env() mocked.
 
     The returned builder is a genuine DockerBuilder instance connected
     to a mock Docker daemon. All internal logic (tag generation,
-    sanitization, caching, platform detection) is real.
+    sanitization, caching, platform detection) is real. Its image cache
+    and registry live under the temporary ``home``.
 
     Usage::
 
@@ -125,7 +252,6 @@ def real_docker_builder(mock_docker_client):
 
         builder = DockerBuilder(
             build_log_file=False,
-            enable_cache=True,
         )
 
     # Verify we got a real instance
@@ -134,12 +260,12 @@ def real_docker_builder(mock_docker_client):
 
 
 @pytest.fixture
-def real_docker_builder_with_config(mock_docker_client, minimal_global_config):
+def real_docker_builder_with_config(mock_docker_client, minimal_global_config, home):
     """Create a real DockerBuilder with a real GlobalConfig.
 
-    Same as real_docker_builder but also sets global_config, which
-    enables testing of config-dependent methods like
-    _should_use_buildx(), get_target_platform(), etc.
+    Same as real_docker_builder (under the temporary ``home`` too) but
+    also sets global_config, which enables testing of config-dependent
+    methods like _should_use_buildx(), get_target_platform(), etc.
     """
     from panther.core.docker_builder.docker_builder import DockerBuilder
 
@@ -151,7 +277,6 @@ def real_docker_builder_with_config(mock_docker_client, minimal_global_config):
 
         builder = DockerBuilder(
             build_log_file=False,
-            enable_cache=True,
             global_config=minimal_global_config,
         )
 
@@ -308,6 +433,34 @@ def real_state_observer(real_workflow_tracker):
 # ---------------------------------------------------------------------------
 # Observer implementation fixtures
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def no_metrics_observer_left_monitoring():
+    """Fail a test that leaves a metrics observer monitoring.
+
+    An observer left monitoring keeps collecting, and starting a timer thread
+    for each collection, for the rest of the worker. The observers a test
+    leaves are closed before the test fails. A test opts in through
+    ``pytest.mark.usefixtures``, which sets this up before the fixtures the
+    test asks for by name, so one that closes observers in its teardown does it
+    before this looks.
+    """
+    from panther.core.observer.impl.metrics_observer import MetricsObserver
+
+    started = []
+    start_monitoring = MetricsObserver.start_monitoring
+
+    def recording_start(observer):
+        started.append(observer)
+        start_monitoring(observer)
+
+    with patch.object(MetricsObserver, "start_monitoring", recording_start):
+        yield
+    left = [observer for observer in started if observer.monitoring_active]
+    for observer in left:
+        observer.close()
+    assert left == []
 
 
 @pytest.fixture

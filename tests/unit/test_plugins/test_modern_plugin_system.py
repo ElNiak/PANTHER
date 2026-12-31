@@ -1,11 +1,11 @@
 """Tests for the modernized plugin system."""
 
 from pathlib import Path
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock, patch
 
 import pytest
 
-pytestmark = [pytest.mark.unit, pytest.mark.plugin_test]
+pytestmark = [pytest.mark.plugin_test]
 
 
 class TestModernPluginSystem:
@@ -90,18 +90,24 @@ class TestImplServiceManager:
         mock_service_manager = Mock(spec=IServiceManager)
 
         # Test required methods exist (IServiceManager has these methods)
-        assert hasattr(mock_service_manager, "generate_deployment_commands")
         assert hasattr(mock_service_manager, "generate_run_command")
 
         # Test method calls
-        mock_service_manager.generate_deployment_commands()
         mock_service_manager.generate_run_command()
 
-        mock_service_manager.generate_deployment_commands.assert_called_once()
         mock_service_manager.generate_run_command.assert_called_once()
 
+    def test_service_manager_abstract_set_is_handle_event_only(self):
+        """IServiceManager leaves only handle_event abstract.
 
-@pytest.mark.integration
+        A concrete service manager then needs no copy of any other interface
+        method to be instantiable.
+        """
+        from panther.plugins.services.services_interface import IServiceManager
+
+        assert IServiceManager.__abstractmethods__ == frozenset({"handle_event"})
+
+
 class TestPluginEnvironmentIntegration:
     """Test integration between plugins and environment systems."""
 
@@ -137,7 +143,6 @@ class TestPluginEnvironmentIntegration:
         self, sample_test_config, mock_event_manager
     ):
         """Test integration with execution environment plugins."""
-        # Mock execution environment
         mock_exec_env = Mock()
         mock_exec_env.setup_environment = Mock()
         mock_exec_env.teardown_environment = Mock()

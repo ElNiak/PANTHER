@@ -8,12 +8,16 @@ Tests verify exit codes and direct click.echo output rather than logged messages
 """
 
 import json
+import os
+import runpy
+import sys
 from unittest.mock import patch
 
 import pytest
 from click.testing import CliRunner
 
 from panther.cli.core.main import cli
+from panther.tools.plugins import plugin_creator
 
 
 @pytest.fixture
@@ -50,11 +54,9 @@ class TestTutorialRun:
         # The ImportError is caught internally, so no unhandled exception
         assert result.exception is None or isinstance(result.exception, SystemExit)
 
-    @pytest.mark.parametrize(
-        "tutorial_type", ["service", "environment", "protocol", "configuration"]
-    )
+    @pytest.mark.parametrize("tutorial_type", ["service", "environment", "protocol"])
     def test_run_all_valid_types(self, runner, tutorial_type):
-        """All four tutorial types are accepted by the CLI."""
+        """The three plugin tutorial types are accepted by the CLI."""
         with patch("panther.tools.plugins.plugin_creator.run_tutorial", return_value=0):
             result = runner.invoke(cli, ["tutorial", "run", tutorial_type])
         assert result.exit_code == 0
@@ -75,18 +77,241 @@ class TestTutorialRun:
             assert result.exception is None or isinstance(result.exception, SystemExit)
 
     def test_run_correct_signature(self, runner):
-        """B1: run_tutorial is called with only plugin_type, no extra kwargs."""
+        """B1: run_tutorial is called with plugin_type and output_dir only."""
         with patch(
             "panther.tools.plugins.plugin_creator.run_tutorial", return_value=0
         ) as mock_fn:
             runner.invoke(cli, ["tutorial", "run", "service"])
-            mock_fn.assert_called_once_with("service")
+            mock_fn.assert_called_once_with("service", None)
 
     def test_run_zero_is_success(self, runner):
         """B2: Return value 0 is treated as success (exit code 0), not falsy."""
         with patch("panther.tools.plugins.plugin_creator.run_tutorial", return_value=0):
             result = runner.invoke(cli, ["tutorial", "run", "service"])
         assert result.exit_code == 0
+
+
+# ---------------------------------------------------------------------------
+# TestTutorialOutputDir
+# ---------------------------------------------------------------------------
+@pytest.fixture
+def tutorial_script(tmp_path, monkeypatch):
+    """Run the tutorial script the command starts in this process.
+
+    The plugin root is moved under ``tmp_path``, so that a script that is not
+    told of the folder writes nothing into the checkout.
+
+    Returns:
+        A function that takes the replies to the script's prompts.
+    """
+    monkeypatch.setattr(
+        plugin_creator,
+        "get_plugin_root",
+        lambda in_development_mode=None: tmp_path / "plugin root",
+    )
+
+    def call(command):
+        monkeypatch.setattr(sys, "argv", command[1:])
+        try:
+            runpy.run_path(command[1], run_name="__main__")
+        except SystemExit as error:
+            return error.code
+        return 0
+
+    monkeypatch.setattr(plugin_creator.subprocess, "call", call)
+
+    def answer(*replies):
+        left = iter(replies)
+        monkeypatch.setattr("builtins.input", lambda _prompt="": next(left))
+
+    return answer
+
+
+class TestTutorialOutputDir:
+    """Tests for `panther tutorial run <type> --output-dir <folder>`."""
+
+    SERVICE = ("service", ("1", "probe", "quic"), "probe/probe.py")
+    ENVIRONMENT = ("environment", ("1", "probe", "", "5"), "probe/probe.py")
+    EXAMPLES = (
+        "environment",
+        ("3", "5"),
+        "integration_example/communication_example.py",
+    )
+
+    @pytest.mark.parametrize(
+        ("tutorial_type", "replies", "written"),
+        [SERVICE, ENVIRONMENT, EXAMPLES],
+        ids=["service", "environment", "examples"],
+    )
+    @pytest.mark.parametrize("exists", [False, True], ids=["new", "existing"])
+    def test_the_files_go_into_the_folder(
+        self,
+        runner,
+        tutorial_script,
+        tmp_path,
+        monkeypatch,
+        tutorial_type,
+        replies,
+        written,
+        exists,
+    ):
+        """A relative folder, its name with a space, receives every file."""
+        monkeypatch.chdir(tmp_path)
+        folder = tmp_path / "my work" / "out"
+        if exists:
+            folder.mkdir(parents=True)
+        tutorial_script(*replies)
+
+        result = runner.invoke(
+            cli, ["tutorial", "run", tutorial_type, "--output-dir", "my work/out"]
+        )
+
+        assert result.exit_code == 0, result.output
+        assert (folder / written).is_file()
+        assert [path.name for path in tmp_path.iterdir()] == ["my work"]
+        for readme in folder.rglob("README.md"):
+            assert str(readme.parent) in readme.read_text()
+
+    @pytest.mark.parametrize(
+        ("tutorial_type", "replies", "written"),
+        [
+            (*SERVICE[:2], f"services/iut/quic/{SERVICE[2]}"),
+            (*ENVIRONMENT[:2], f"environments/network_environment/{ENVIRONMENT[2]}"),
+            (*EXAMPLES[:2], f"environments/{EXAMPLES[2]}"),
+        ],
+        ids=["service", "environment", "examples"],
+    )
+    def test_without_the_option_the_files_go_into_the_plugin_root(
+        self, runner, tutorial_script, tmp_path, tutorial_type, replies, written
+    ):
+        """The default place is the one ``panther create plugin`` writes to."""
+        tutorial_script(*replies)
+
+        result = runner.invoke(cli, ["tutorial", "run", tutorial_type])
+
+        assert result.exit_code == 0, result.output
+        assert (tmp_path / "plugin root" / written).is_file()
+
+    def test_the_protocol_tutorial_says_it_writes_no_file(
+        self, runner, tutorial_script, tmp_path
+    ):
+        """The protocol tutorial names the unused folder, which is not made."""
+        folder = tmp_path / "out"
+
+        result = runner.invoke(
+            cli, ["tutorial", "run", "protocol", "--output-dir", str(folder)]
+        )
+
+        assert result.exit_code == 0, result.output
+        assert (
+            "This tutorial writes no file, so it leaves this folder unused:\n"
+            f"  {folder}\n"
+        ) in result.output
+        assert list(tmp_path.iterdir()) == []
+
+    def test_the_protocol_tutorial_names_no_folder_without_the_option(
+        self, runner, tutorial_script
+    ):
+        """Without the option there is no unused folder to speak of."""
+        result = runner.invoke(cli, ["tutorial", "run", "protocol"])
+
+        assert result.exit_code == 0, result.output
+        assert "writes no file" not in result.output
+
+    def test_a_second_run_into_the_folder_changes_no_plugin(
+        self, runner, tutorial_script, tmp_path
+    ):
+        """The same plugin name in the same folder is refused, with exit code 1."""
+        command = ["tutorial", "run", "service", "--output-dir", str(tmp_path / "out")]
+        replies = self.SERVICE[1]
+        tutorial_script(*replies)
+        assert runner.invoke(cli, command).exit_code == 0
+        plugin_file = tmp_path / "out" / "probe" / "probe.py"
+        plugin_file.write_text("mine\n")
+
+        tutorial_script(*replies)
+        result = runner.invoke(cli, command)
+
+        assert result.exit_code == 1
+        assert "Plugin already exists" in result.output
+        assert plugin_file.read_text() == "mine\n"
+
+    @pytest.mark.parametrize("tutorial_type", ["service", "environment"])
+    def test_a_file_is_refused_before_the_tutorial_starts(
+        self, runner, tmp_path, tutorial_type
+    ):
+        """A file given as the folder is a usage error, and stays as it is."""
+        in_the_way = tmp_path / "out"
+        in_the_way.write_text("mine\n")
+
+        with patch("panther.tools.plugins.plugin_creator.run_tutorial") as mock_fn:
+            result = runner.invoke(
+                cli,
+                ["tutorial", "run", tutorial_type, "--output-dir", str(in_the_way)],
+            )
+
+        assert result.exit_code == 2
+        assert "Invalid value for '--output-dir': Directory" in result.output
+        assert "is a file" in result.output
+        mock_fn.assert_not_called()
+        assert in_the_way.read_text() == "mine\n"
+
+    @pytest.mark.parametrize("tutorial_type", ["service", "environment"])
+    def test_a_read_only_folder_is_refused_before_the_tutorial_starts(
+        self, runner, tmp_path, tutorial_type
+    ):
+        """A folder that cannot be written is a usage error."""
+        closed = tmp_path / "closed"
+        closed.mkdir()
+        closed.chmod(0o500)
+        if os.access(closed, os.W_OK):
+            pytest.skip("this user writes into a read-only folder")
+
+        with patch("panther.tools.plugins.plugin_creator.run_tutorial") as mock_fn:
+            result = runner.invoke(
+                cli, ["tutorial", "run", tutorial_type, "--output-dir", str(closed)]
+            )
+
+        assert result.exit_code == 2
+        assert "is not writable" in result.output
+        mock_fn.assert_not_called()
+
+    @pytest.mark.parametrize("name", ["file", "closed"])
+    def test_the_protocol_tutorial_refuses_no_folder(
+        self, runner, tutorial_script, tmp_path, name
+    ):
+        """It writes nothing there, so a file or a read-only folder is no obstacle."""
+        (tmp_path / "file").write_text("mine\n")
+        (tmp_path / "closed").mkdir(mode=0o500)
+
+        result = runner.invoke(
+            cli, ["tutorial", "run", "protocol", "--output-dir", str(tmp_path / name)]
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "This tutorial writes no file" in result.output
+        assert (tmp_path / "file").read_text() == "mine\n"
+        assert list((tmp_path / "closed").iterdir()) == []
+
+    def test_a_folder_that_cannot_be_made_ends_in_an_error_before_the_tutorial_starts(
+        self, runner, tmp_path
+    ):
+        """A new folder in a read-only one ends in an error that says so."""
+        closed = tmp_path / "closed"
+        closed.mkdir()
+        closed.chmod(0o500)
+        if os.access(closed, os.W_OK):
+            pytest.skip("this user writes into a read-only folder")
+
+        with patch("panther.tools.plugins.plugin_creator.run_tutorial") as mock_fn:
+            result = runner.invoke(
+                cli,
+                ["tutorial", "run", "service", "--output-dir", str(closed / "new")],
+            )
+
+        assert result.exit_code == 1
+        assert "Permission denied" in result.output
+        mock_fn.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

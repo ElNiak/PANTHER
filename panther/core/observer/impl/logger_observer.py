@@ -4,20 +4,29 @@ This module provides an enhanced logger observer that uses event types and conte
 for intelligent logging with color coding, filtering, and adaptive formatting.
 """
 
+import itertools
 import logging
+import logging.handlers
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Union
 
 try:
-    import click
+    import click  # noqa: F401 - the import is the check
 
     CLICK_AVAILABLE = True
 except ImportError:
     CLICK_AVAILABLE = False
 
+from panther.config.core.models.observer import parse_file_size
 from panther.core.events.base.event_base import BaseEvent
-from panther.core.events.environment.events import EnvironmentErrorEvent
+from panther.core.events.environment.events import (
+    EnvironmentErrorEvent,
+    EnvironmentEvent,
+)
+from panther.core.events.event_summarizer import EventImportance, EventSummarizer
 from panther.core.events.experiment.events import (
+    ExperimentEvent,
     ExperimentFailedEvent,
     ExperimentFinishedEarlyEvent,
 )
@@ -27,12 +36,10 @@ from panther.core.events.service.events import (
     DockerBuildStartedEvent,
     ServiceErrorEvent,
 )
-from panther.core.events.test.events import TestFailedEvent
+from panther.core.events.test.events import TestEvent, TestFailedEvent
 from panther.core.observer.base.typed_observer_interface import ITypedObserver
-from panther.core.observer.impl.event_colors import (
-    get_severity_indicator,
-    is_terminal_capable,
-)
+from panther.core.observer.impl.event_colors import get_severity_indicator
+from panther.core.utils.logger_factory import is_terminal_capable, level_number
 
 # Map event types to colorlog colors for consistent coloring
 EVENT_LOG_COLORS = {
@@ -50,6 +57,57 @@ EVENT_LOG_COLORS = {
     "performance": "yellow",
     "default": "white",
 }
+
+#: Numbers each LoggerObserver's Python logger, so no two observers share one.
+_LOGGER_NUMBERS = itertools.count(1)
+
+#: The event classes whose typed handler supplies the summary and the level of
+#: their one log line (the summarizer still writes it, in the configured format).
+_HANDLER_SUMMARY_EVENTS = frozenset(
+    {
+        ExperimentFailedEvent,
+        TestFailedEvent,
+        ServiceErrorEvent,
+        EnvironmentErrorEvent,
+        DockerBuildStartedEvent,
+        DockerBuildCompletedEvent,
+        DockerBuildFailedEvent,
+    }
+)
+
+
+class _EventLogFileHandler(logging.handlers.RotatingFileHandler):
+    """The event log file: created with its folder on the first line written.
+
+    It rotates when ``max_bytes`` and ``backup_count`` are both above zero, and
+    is a plain appending file otherwise.
+    """
+
+    def __init__(self, filename: str, max_bytes: int, backup_count: int):
+        """Open nothing until the first line.
+
+        Args:
+            filename: Path of the event log file.
+            max_bytes: Size at which the file rotates; 0 never rotates.
+            backup_count: Number of rotated files kept; 0 never rotates.
+        """
+        rotate = max_bytes > 0 and backup_count > 0
+        super().__init__(
+            filename,
+            mode="a",
+            maxBytes=max_bytes if rotate else 0,
+            backupCount=backup_count if rotate else 0,
+            delay=True,
+        )
+
+    def _open(self):
+        """Create the file's folder, then open the file."""
+        Path(self.baseFilename).parent.mkdir(parents=True, exist_ok=True)
+        if self.formatter is None:
+            from panther.core.utils.logger_factory import LoggerFactory
+
+            self.setFormatter(LoggerFactory._create_file_formatter())
+        return super()._open()
 
 
 class LoggerObserver(ITypedObserver):
@@ -69,22 +127,88 @@ class LoggerObserver(ITypedObserver):
         include_data: bool = True,
         excluded_event_types: Optional[List[str]] = None,
         include_event_id: bool = True,
-        include_timestamp: bool = True,
+        include_timestamp: bool = False,
         enable_colors: Optional[bool] = None,
         output_file: Optional[str] = None,
         max_data_length: int = 500,
         event_filters: Optional[Dict[str, Callable]] = None,
         correlation_tracking: bool = True,
         structured_output: bool = False,
-        priority_boost: Optional[Dict[str, int]] = None,
         global_config: Any = None,
         debug_mode: bool = False,
         track_event_history: bool = False,
         max_history_size: int = 1000,
+        log_to_file: bool = True,
+        log_to_console: bool = True,
+        file_rotation: bool = True,
+        max_file_size: Union[int, str] = "10MB",
+        backup_count: int = 5,
+        importance_threshold: Union[str, EventImportance] = "medium",
     ):
-        """Initialize the event-aware logger observer with optional debug capabilities."""
+        """Initialize the event-aware logger observer with optional debug capabilities.
+
+        Args:
+            log_level: Lowest level of the event lines logged.
+            include_data: Add each event's details (`` | key=value``) and its
+                TRACE data dump to its lines.
+            excluded_event_types: Event type prefixes that are not logged.
+            include_event_id: Add the event's id to its line.
+            include_timestamp: Start each event line with the event's own time.
+            enable_colors: Use colours; detected from the terminal when None.
+            output_file: Path of the event log file.
+            max_data_length: Longest details text and data dump of a plain-text
+                line, in characters, at least 1; a longer one is cut to this
+                length, the "..." that marks the cut included.
+            event_filters: Per event type, a callable that returns False to drop
+                the event.
+            correlation_tracking: Group events by their ``correlation_id``.
+            structured_output: Log each event as one JSON object.
+            global_config: The global configuration; its
+                ``progress.enable_progress_bar`` picks the Docker build lines'
+                friendly text, and its ``progress.show_docker_events`` false
+                drops a successful build's line and a build start's line.
+            debug_mode: Log at DEBUG and keep the event history.
+            track_event_history: Keep the event history.
+            max_history_size: Number of events the history keeps.
+            log_to_file: Write the event lines to ``output_file``.
+            log_to_console: Print the event lines on the console.
+            file_rotation: Rotate ``output_file`` at ``max_file_size``.
+            max_file_size: Size at which ``output_file`` rotates: a number of
+                bytes, or a number followed by B, KB, MB or GB. Read only when
+                ``file_rotation`` is true.
+            backup_count: Number of rotated files kept.
+            importance_threshold: Lowest event importance that writes a line:
+                low, medium, high or critical (in any case), or an
+                EventImportance. Every event type the summarizer does not
+                classify counts as medium. A line an event's handler logs at
+                ERROR or above is written at any threshold.
+
+        Raises:
+            ValueError: If ``max_data_length`` is below 1; if
+                ``importance_threshold`` names no importance; or if
+                ``file_rotation`` is true and ``max_file_size`` is not a size, or
+                is a non-zero size under one byte. With ``file_rotation`` false,
+                ``max_file_size`` is not read.
+        """
+        if max_data_length < 1:
+            raise ValueError(
+                f"max_data_length must be at least 1, got {max_data_length}"
+            )
+        if isinstance(importance_threshold, EventImportance):
+            threshold = importance_threshold
+        else:
+            # A config's threshold is an enum member or its text
+            name = str(getattr(importance_threshold, "value", importance_threshold))
+            try:
+                threshold = EventImportance[name.upper()]
+            except KeyError as error:
+                raise ValueError(
+                    "importance_threshold must be low, medium, high or critical, "
+                    f"got {importance_threshold!r}"
+                ) from error
         super().__init__()
-        self.log_level = getattr(logging, log_level.upper(), logging.INFO)
+        self.importance_threshold = threshold
+        self.log_level = level_number(log_level, default=logging.INFO)
         self.include_data = include_data
         self.excluded_event_types = set(excluded_event_types or [])
         self.include_event_id = include_event_id
@@ -93,7 +217,6 @@ class LoggerObserver(ITypedObserver):
         self.event_filters = event_filters or {}
         self.correlation_tracking = correlation_tracking
         self.structured_output = structured_output
-        self.priority_boost = priority_boost or {}
         self.debug_mode = debug_mode
         self.track_event_history = track_event_history or debug_mode
         self.max_history_size = max_history_size
@@ -111,13 +234,26 @@ class LoggerObserver(ITypedObserver):
         if self.debug_mode and self.log_level > logging.DEBUG:
             self.log_level = logging.DEBUG
 
+        max_bytes = parse_file_size(max_file_size) if file_rotation else 0
+
+        # Each observer has its own logger, so its handlers serve it alone
         self.logger = self._setup_logging(
-            logger_name="DebugObserver",
+            logger_name=f"DebugObserver-{next(_LOGGER_NUMBERS)}",
             log_level=self.log_level,
             enable_colors=self.enable_colors,
-            output_file=output_file,
             structured_output=self.structured_output,
         )
+        if not log_to_console:
+            # A console handler is a stream handler that is not a file handler
+            for handler in list(self.logger.handlers):
+                if isinstance(handler, logging.StreamHandler) and not isinstance(
+                    handler, logging.FileHandler
+                ):
+                    self.logger.removeHandler(handler)
+        if output_file and log_to_file:
+            self.logger.addHandler(
+                _EventLogFileHandler(output_file, max_bytes, backup_count)
+            )
 
         # Event correlation tracking
         self.event_correlations: Dict[str, List[str]] = {}
@@ -132,12 +268,27 @@ class LoggerObserver(ITypedObserver):
         self._recursion_depth = 0
         self._max_recursion_depth = 5
 
+        # Set by close(): a closed observer ignores every later event
+        self._closed = False
+
         # Debug mode event history tracking
         if self.track_event_history:
             self.event_history: List[Dict[str, Any]] = []
 
     def on_event(self, event: BaseEvent) -> bool:
-        """Handle an event with enhanced logging capabilities."""
+        """Count, track and log one event; a closed observer ignores it.
+
+        Args:
+            event: The event.
+
+        Returns:
+            False when the observer is closed, or for an experiment finished
+            early event's check, which this observer does not confirm; else what
+            the event's processing returns.
+        """
+        if self._closed:
+            return False
+
         # Recursion protection
         if self._recursion_depth >= self._max_recursion_depth:
             # Silently drop the event to prevent infinite recursion
@@ -150,14 +301,25 @@ class LoggerObserver(ITypedObserver):
             self._recursion_depth -= 1
 
     def _process_event(self, event: BaseEvent) -> bool:
-        """Process the event with recursion protection."""
+        """Count, track and log one event, writing one line for it.
+
+        The classes in ``_HANDLER_SUMMARY_EVENTS`` go through the typed table to
+        their handler, which supplies the summary and level of the event's line;
+        every other event gets the summarizer's own line.
+
+        Args:
+            event: The event.
+
+        Returns:
+            True when the event was handled; False for an experiment finished
+            early event's check, or when its typed handler failed.
+        """
         event_type = self._get_event_type_safely(event)
 
         # Skip excluded event types
         if self._should_exclude_event(event_type):
             return True
 
-        # Apply custom filters
         if not self._apply_custom_filters(event_type, event):
             return True
 
@@ -171,7 +333,6 @@ class LoggerObserver(ITypedObserver):
             self._log_event(event)
             return False
 
-        # Update statistics
         self._update_statistics(event_type, event)
 
         # Handle correlation tracking
@@ -182,10 +343,12 @@ class LoggerObserver(ITypedObserver):
         if self.track_event_history:
             self._track_event_in_history(event, event_type)
 
+        if type(event) in _HANDLER_SUMMARY_EVENTS:
+            # The typed table routes it to its handler, which logs its line
+            return super().on_event(event)
+
         # Format and log the event
         self._log_event(event)
-
-        # Call parent's on_event to handle typed event routing
         return True
 
     def _should_exclude_event(self, event_type: str) -> bool:
@@ -236,75 +399,107 @@ class LoggerObserver(ITypedObserver):
             self.event_correlations[corr_id].append(event_id)
 
     def _is_progress_active(self) -> bool:
-        """Check if a Click progress bar is currently active."""
+        """Check whether the global config turns progress bars on.
+
+        Returns:
+            ``progress.enable_progress_bar`` of the global configuration; False
+            without a configuration or without Click.
+        """
         if not CLICK_AVAILABLE:
             return False
-
-        try:
-            # For Click progress bars, we check if progress configuration is enabled
-            # This is a simpler check since Click progress bars don't maintain global state like tqdm
-            # We can check if the global config indicates progress bars are enabled
-            if hasattr(self, "config") and self.config:
-                return getattr(self.config, "progress", {}).get(
-                    "enable_progress_bar", False
-                )
-
-            # Default to False if we can't determine progress state
-            return False
-        except (AttributeError, TypeError, ImportError):
-            return False
+        progress = getattr(getattr(self, "config", None), "progress", None)
+        return bool(getattr(progress, "enable_progress_bar", False))
 
     def _should_use_progress_coordination(self, event: BaseEvent) -> bool:
-        """Determine if we should use progress coordination for this event."""
-        if not self._is_progress_active():
-            return False
+        """Check whether a Docker build event's line takes its friendly text.
 
-        # Use coordinated logging for all events when progress bars are active to prevent interleaving
-        # This ensures coordinated output between progress bars and log messages
-        return True
+        Args:
+            event: The Docker build event.
 
-    def _log_event(self, event: BaseEvent):
-        """Format and log the event with enhanced formatting using EventSummarizer."""
-        from panther.core.events.event_summarizer import (
-            EventImportance,
-            EventSummarizer,
-        )
+        Returns:
+            True while progress bars are on.
+        """
+        return self._is_progress_active()
 
+    def _log_event(
+        self,
+        event: BaseEvent,
+        summary: Optional[str] = None,
+        level: Optional[int] = None,
+    ):
+        """Format and log the event's one line, using the EventSummarizer.
+
+        Args:
+            event: The event.
+            summary: The summary that replaces the summarizer's own, when given.
+            level: A typed handler's level for the line, in plain and structured
+                output alike; without it the level comes from the event's
+                importance (INFO for a structured line). Either way an event
+                below the importance threshold (medium by default) is not
+                logged, unless this level is ERROR or above.
+        """
         event_type = self._get_event_type_safely(event)
         event_id = str(getattr(event, "id", "")) if self.include_event_id else None
-        timestamp = getattr(event, "timestamp", datetime.now()).strftime("%H:%M:%S.%f")[
-            :-3
-        ]
 
-        # Get event data
         event_data = getattr(event, "data", {}) if hasattr(event, "data") else {}
 
-        # Use EventSummarizer to process the event
-        event_summary = EventSummarizer.summarize_event(event_type, event_data)
+        # The summarizer reads the experiment's id, the environment's name and
+        # the test's name or id from the data, but those events keep them
+        # outside it (some test events hold a test_name, which comes first):
+        # hand it a copy that holds them. A test's blank id is left out, so the
+        # line says 'unknown'
+        summary_data = dict(event_data or {})
+        if isinstance(event, ExperimentEvent) and event.entity_id:
+            summary_data.setdefault("experiment_id", event.entity_id)
+        elif isinstance(event, EnvironmentEvent) and event.environment_name:
+            summary_data.setdefault("environment_name", event.environment_name)
+        elif isinstance(event, TestEvent) and str(event.entity_id or "").strip():
+            summary_data.setdefault("test_id", event.entity_id)
 
-        # Check importance threshold (configurable)
-        importance_threshold = getattr(
-            self, "importance_threshold", EventImportance.MEDIUM
-        )
-        if not EventSummarizer.should_log_event(event_type, importance_threshold):
+        # Use EventSummarizer to process the event
+        event_summary = EventSummarizer.summarize_event(event_type, summary_data)
+        if summary is not None:
+            event_summary.summary = summary
+
+        # A typed handler's line obeys the importance threshold too, so at the
+        # default (medium) threshold a LOW event (a build start) writes no line;
+        # only a line it logs at ERROR or above, a failure, passes any threshold
+        failure_line = level is not None and level >= logging.ERROR
+        if not failure_line and not EventSummarizer.should_log_event(
+            event_type, self.importance_threshold
+        ):
             return
 
         # Determine log level based on event importance
-        log_level = self._get_log_level_from_importance(event_summary.importance)
+        log_level = (
+            level
+            if level is not None
+            else self._get_log_level_from_importance(event_summary.importance)
+        )
 
         if self.structured_output:
-            self._log_structured_event(event, event_type, event_summary)
+            self._log_structured_event(
+                event,
+                event_type,
+                event_summary,
+                level if level is not None else logging.INFO,
+            )
         else:
             # Build a clean, standardized log message
             severity = get_severity_indicator(event_type)
             msg = f"{severity} [{event_type}] {event_summary.summary}"
+
+            if self.include_timestamp:
+                event_time = getattr(event, "timestamp", datetime.now())
+                msg = f"[{event_time.strftime('%H:%M:%S.%f')[:-3]}] {msg}"
 
             if event_id:
                 msg += f" ({event_id})"
 
             # Add details for important events
             if (
-                event_summary.importance.value >= EventImportance.HIGH.value
+                self.include_data
+                and event_summary.importance.value >= EventImportance.HIGH.value
                 and event_summary.details
             ):
                 details_str = ", ".join(
@@ -313,21 +508,35 @@ class LoggerObserver(ITypedObserver):
                     if v is not None
                 )
                 if details_str:
-                    msg += f" | {details_str}"
+                    msg += f" | {self._cut_to_max_length(details_str)}"
 
             # Log at appropriate level
             self.logger.log(log_level, msg)
 
             # Log full event data at TRACE level
-            if hasattr(self.logger, "trace") and self.logger.isEnabledFor(
-                5
+            if (
+                self.include_data
+                and hasattr(self.logger, "trace")
+                and self.logger.isEnabledFor(5)
             ):  # TRACE = 5
-                self.logger.trace(f"Full event data for {event_type}: {event_data}")
+                self.logger.trace(
+                    f"Full event data for {event_type}: "
+                    f"{self._cut_to_max_length(str(event_data))}"
+                )
+
+    def _cut_to_max_length(self, text: str) -> str:
+        """Cut text to max_data_length characters, an ending "..." included.
+
+        A limit of 3 or less leaves no room for the "...", so the text is only cut.
+        """
+        if len(text) <= self.max_data_length:
+            return text
+        if self.max_data_length <= 3:
+            return text[: self.max_data_length]
+        return text[: self.max_data_length - 3] + "..."
 
     def _get_log_level_from_importance(self, importance):
         """Convert EventImportance to logging level."""
-        from panther.core.events.event_summarizer import EventImportance
-
         mapping = {
             EventImportance.LOW: logging.DEBUG,
             EventImportance.MEDIUM: logging.INFO,
@@ -336,112 +545,89 @@ class LoggerObserver(ITypedObserver):
         }
         return mapping.get(importance, logging.INFO)
 
-    def _get_event_priority(self, event_type: str, event: BaseEvent) -> str:
-        """Determine the priority of an event."""
-        # Check for explicit priority in event data
-        event_data = getattr(event, "data", {})
-        if "priority" in event_data:
-            return event_data["priority"]
+    def _log_structured_event(
+        self, event: BaseEvent, event_type: str, event_summary, level: int
+    ):
+        """Log event in structured JSON format with smart summarization.
 
-        # Check priority boost configuration
-        for boost_type, boost_level in self.priority_boost.items():
-            if event_type.startswith(boost_type):
-                return ["debug", "info", "low", "medium", "high", "critical"][
-                    min(boost_level, 5)
-                ]
-
-        # Default priority based on event type
-        if "error" in event_type.lower() or "fail" in event_type.lower():
-            return "high"
-        elif "warning" in event_type.lower():
-            return "medium"
-        elif "critical" in event_type.lower():
-            return "critical"
-        elif "security" in event_type.lower():
-            return "high"
-        else:
-            return "info"
-
-    def _get_log_level_for_event(self, event_type: str, priority: str) -> int:
-        """Map event priority to logging level."""
-        priority_to_level = {
-            "critical": logging.CRITICAL,
-            "high": logging.ERROR,
-            "medium": logging.WARNING,
-            "low": logging.INFO,
-            "info": logging.INFO,
-            "debug": logging.DEBUG,
-        }
-        return priority_to_level.get(priority, logging.INFO)
-
-    def _log_structured_event(self, event: BaseEvent, event_type: str, event_summary):
-        """Log event in structured JSON format with smart summarization."""
+        Args:
+            event: The event.
+            event_type: The event's type string.
+            event_summary: The event's summary, its details and importance.
+            level: The level the JSON line is logged at.
+        """
         import json
 
         structured_data = {
             "event_type": event_type,
             "importance": event_summary.importance.name,
             "summary": event_summary.summary,
-            "timestamp": getattr(event, "timestamp", datetime.now()).isoformat(),
-            "event_id": str(getattr(event, "id", "")),
-            "details": event_summary.details,
         }
+        if self.include_timestamp:
+            structured_data["timestamp"] = getattr(
+                event, "timestamp", datetime.now()
+            ).isoformat()
+        structured_data["event_id"] = str(getattr(event, "id", ""))
+        if self.include_data:
+            structured_data["details"] = event_summary.details
 
-        self.logger.info(json.dumps(structured_data, default=str))
+        self.logger.log(level, json.dumps(structured_data, default=str))
 
-    def _log_docker_build_event_with_click(
-        self, event: BaseEvent, msg: str, log_level: int
-    ):
-        """Log Docker build events using coordinated logging to avoid progress bar interference."""
-        if not CLICK_AVAILABLE:
-            # Fallback to regular logging if click is not available
-            self.logger.log(log_level, msg)
+    def _log_docker_build_event(self, event: BaseEvent):
+        """Log a Docker build event's line, friendly while progress bars are on.
+
+        The friendly text ("Docker build completed", "Docker build failed")
+        replaces the summarizer's summary while progress bars are on; otherwise
+        the summarizer's own summary stays. Either way the line is written in
+        the configured format, a failed build at ERROR and a completed one at
+        INFO. With the global configuration's ``progress.show_docker_events``
+        false, neither a successful build nor a build start writes a line; a
+        failed build is logged at ERROR at any importance threshold. A build
+        start keeps the summarizer's summary: it is LOW importance, so at the
+        default (medium) importance threshold it writes no line; at a low
+        threshold it is logged at INFO.
+
+        Args:
+            event: A DockerBuildStartedEvent, DockerBuildCompletedEvent or
+                DockerBuildFailedEvent.
+        """
+        event_data = getattr(event, "data", {})
+        failed = isinstance(event, DockerBuildFailedEvent) or (
+            isinstance(event, DockerBuildCompletedEvent)
+            and not event_data.get("success", False)
+        )
+        progress = getattr(getattr(self, "config", None), "progress", None)
+        if (
+            isinstance(event, (DockerBuildStartedEvent, DockerBuildCompletedEvent))
+            and not failed
+            and not getattr(progress, "show_docker_events", True)
+        ):
+            return
+        level = logging.ERROR if failed else logging.INFO
+        friendly = self._should_use_progress_coordination(event)
+        if not friendly or isinstance(event, DockerBuildStartedEvent):
+            self._log_event(event, level=level)
             return
 
-        # Create user-friendly messages for Docker build events
-        event_data = getattr(event, "data", {})
-
-        if isinstance(event, DockerBuildStartedEvent):
-            service_name = event_data.get("service_name", "Unknown")
-            image_name = event_data.get("image_name", "Unknown")
-            dockerfile_path = event_data.get("dockerfile_path", "Unknown")
-
-            # Show a concise, informative message
-            tqdm_msg = f"🐳 Building Docker image: {service_name} ({image_name})"
-            if self.debug_mode:
-                tqdm_msg += f" from {dockerfile_path}"
-
-            self.logger.info(tqdm_msg)
-
-        elif isinstance(event, DockerBuildCompletedEvent):
-            service_name = event_data.get("service_name", "Unknown")
-            image_name = event_data.get("image_name", "Unknown")
-            success = event_data.get("success", False)
-            build_duration = event_data.get("build_duration", 0)
-
-            if success:
-                tqdm_msg = f"✅ Docker build completed: {service_name} ({image_name})"
-                if build_duration and build_duration > 0:
-                    tqdm_msg += f" in {build_duration:.1f}s"
-            else:
-                error_message = event_data.get("error_message", "Unknown error")
-                tqdm_msg = f"❌ Docker build failed: {service_name} ({image_name}) - {error_message}"
-
-            self.logger.info(tqdm_msg)
-
-        elif isinstance(event, DockerBuildFailedEvent):
-            service_name = event_data.get("service_name", "Unknown")
-            error_message = event_data.get("error_message", "Unknown error")
-            build_duration = event_data.get("build_duration", 0)
-
-            tqdm_msg = f"❌ Docker build failed: {service_name} - {error_message}"
+        service_name = event_data.get("service_name", "Unknown")
+        image_name = event_data.get("image_name", "Unknown")
+        build_duration = event_data.get("build_duration", 0)
+        if isinstance(event, DockerBuildCompletedEvent) and not failed:
+            text = f"✅ Docker build completed: {service_name} ({image_name})"
             if build_duration and build_duration > 0:
-                tqdm_msg += f" after {build_duration:.1f}s"
-
-            self.logger.info(tqdm_msg)
-
-        # Still log to the regular logger for file output and detailed analysis
-        self.logger.log(log_level, msg)
+                text += f" in {build_duration:.1f}s"
+        elif isinstance(event, DockerBuildCompletedEvent):
+            error_message = event_data.get("error_message", "Unknown error")
+            text = (
+                f"❌ Docker build failed: {service_name} ({image_name}) "
+                f"- {error_message}"
+            )
+        else:
+            error_message = event_data.get("error_message", "Unknown error")
+            text = f"❌ Docker build failed: {service_name} - {error_message}"
+            if build_duration and build_duration > 0:
+                text += f" after {build_duration:.1f}s"
+        self._log_event(event, summary=text, level=level)
 
     def _get_event_type_safely(self, event: BaseEvent) -> str:
         """Safely get the event type from an event object."""
@@ -475,75 +661,150 @@ class LoggerObserver(ITypedObserver):
         self.event_correlations.clear()
         self.event_context.clear()
 
-    def add_event_filter(
-        self, event_type: str, filter_func: Callable[[BaseEvent], bool]
-    ):
-        """Add a custom filter for a specific event type."""
-        self.event_filters[event_type] = filter_func
+    def close(self) -> None:
+        """Close the observer's log handlers and leave its logger silent.
 
-    def remove_event_filter(self, event_type: str):
-        """Remove a custom filter for a specific event type."""
-        self.event_filters.pop(event_type, None)
+        Every handler on the observer's own logger is removed and closed: the
+        event log file's and those ``LoggerFactory.get_logger`` gave it (its
+        console handler, and its file handler on the factory's log file). The
+        factory's statistics handler, which every logger shares, is removed but
+        left open. The logger then holds a ``logging.NullHandler`` and is
+        disabled, so a record that still reaches it is neither written nor
+        printed by Python's last-resort handler. Every later event is ignored:
+        it is neither counted nor tracked. Calling it again does no harm.
+        """
+        for handler in list(self.logger.handlers):
+            self.logger.removeHandler(handler)
+            if not getattr(handler, "_panther_shared", False):
+                handler.close()
+        self.logger.addHandler(logging.NullHandler())
+        self.logger.disabled = True
+        self._closed = True
 
-    def set_priority_boost(self, event_type_prefix: str, boost_level: int):
-        """Set priority boost for events matching a type prefix."""
-        self.priority_boost[event_type_prefix] = boost_level
-
-    # Override specific typed event handlers for important events
+    # Typed handlers of the emphasised events: each supplies its line's summary
+    # and level, and the summarizer path writes the line in the configured format
 
     def on_experiment_failed(self, event: ExperimentFailedEvent) -> bool:
-        """Handle experiment failed event with special attention."""
-        self.logger.error(
-            "🔴 EXPERIMENT FAILED: %s - %s",
-            event.entity_id,
-            getattr(event, "data", {}).get("failure_reason", "Unknown reason"),
+        """Log an experiment failure at ERROR, with its error message.
+
+        Args:
+            event: The experiment failed event.
+
+        Returns:
+            True.
+        """
+        data = getattr(event, "data", {})
+        reason = data.get("error_message") or data.get(
+            "failure_reason", "Unknown reason"
+        )
+        self._log_event(
+            event,
+            summary=f"🔴 EXPERIMENT FAILED: {event.entity_id or 'unknown'} - {reason}",
+            level=logging.ERROR,
         )
         return True
 
     def on_test_failed(self, event: TestFailedEvent) -> bool:
-        """Handle test failed event with details."""
-        self.logger.error(
-            "❌ TEST FAILED: %s - %s",
-            getattr(event, "test_id", getattr(event, "entity_id", "unknown")),
+        """Log a test failure at ERROR, with its reason.
+
+        Args:
+            event: The test failed event.
+
+        Returns:
+            True.
+        """
+        test_id = (
+            getattr(event, "test_id", None)
+            or getattr(event, "entity_id", None)
+            or "unknown"
+        )
+        reason = (
             getattr(event, "failure_reason", None)
-            or getattr(event, "data", {}).get("error_message", "Unknown reason"),
+            or getattr(event, "data", {}).get("error_message")
+            or "Unknown reason"
+        )
+        self._log_event(
+            event, summary=f"❌ TEST FAILED: {test_id} - {reason}", level=logging.ERROR
         )
         return True
 
     def on_service_error(self, event: ServiceErrorEvent) -> bool:
-        """Handle service error event with emphasis."""
-        self.logger.error(
-            "⚠️  SERVICE ERROR: %s - %s",
-            event.entity_id,
-            getattr(event, "data", {}).get("error_message", "Unknown error"),
+        """Log a service error at ERROR, with its error message.
+
+        Args:
+            event: The service error event.
+
+        Returns:
+            True.
+        """
+        reason = getattr(event, "data", {}).get("error_message") or "Unknown error"
+        self._log_event(
+            event,
+            summary=f"⚠️  SERVICE ERROR: {event.entity_id or 'unknown'} - {reason}",
+            level=logging.ERROR,
         )
         return True
 
     def on_environment_error(self, event: EnvironmentErrorEvent) -> bool:
-        """Handle environment error event."""
-        self.logger.error(
-            "🔥 ENVIRONMENT ERROR: %s - %s",
-            event.entity_id,
-            getattr(event, "data", {}).get("error_message", "Unknown error"),
+        """Log an environment error at ERROR, with its error message.
+
+        Args:
+            event: The environment error event.
+
+        Returns:
+            True.
+        """
+        reason = getattr(event, "data", {}).get("error_message") or "Unknown error"
+        self._log_event(
+            event,
+            summary=f"🔥 ENVIRONMENT ERROR: {event.entity_id or 'unknown'} - {reason}",
+            level=logging.ERROR,
         )
         return True
 
     def on_docker_build_started(self, event: DockerBuildStartedEvent) -> bool:
-        """Handle Docker build started event with special tqdm support."""
-        # Process the event normally - tqdm.write will be used automatically if tqdm is active
-        self._log_event(event)
+        """Hand a Docker build start to the build-event line.
+
+        A build start is LOW importance, so at the default (medium) importance
+        threshold it writes no line; at a low threshold it writes the
+        summarizer's summary at INFO, unless the global configuration's
+        ``progress.show_docker_events`` is false.
+
+        Args:
+            event: The Docker build started event.
+
+        Returns:
+            True.
+        """
+        self._log_docker_build_event(event)
         return True
 
     def on_docker_build_completed(self, event: DockerBuildCompletedEvent) -> bool:
-        """Handle Docker build completed event with special tqdm support."""
-        # Process the event normally - tqdm.write will be used automatically if tqdm is active
-        self._log_event(event)
+        """Log a Docker build's end at INFO, or at ERROR when it did not succeed.
+
+        With the global configuration's ``progress.show_docker_events`` false,
+        a successful build writes no line; a build that did not succeed is
+        still logged at ERROR.
+
+        Args:
+            event: The Docker build completed event.
+
+        Returns:
+            True.
+        """
+        self._log_docker_build_event(event)
         return True
 
     def on_docker_build_failed(self, event: DockerBuildFailedEvent) -> bool:
-        """Handle Docker build failed event with special tqdm support."""
-        # Process the event normally - tqdm.write will be used automatically if tqdm is active
-        self._log_event(event)
+        """Log a failed Docker build at ERROR.
+
+        Args:
+            event: The Docker build failed event.
+
+        Returns:
+            True.
+        """
+        self._log_docker_build_event(event)
         return True
 
     def _track_event_in_history(self, event: BaseEvent, event_type: str):

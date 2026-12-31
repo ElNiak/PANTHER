@@ -1,11 +1,10 @@
-"""
-Shadow NS network resolver for network-aware command resolution.
+"""Shadow NS network resolver for network-aware command resolution.
 
 This module provides Shadow NS-specific implementation of network
 placeholder resolution using static IP assignment following Shadow networking patterns.
 """
 
-from typing import Dict, List
+from typing import TYPE_CHECKING, Dict
 
 from panther.config.core.models.network_resolution import (
     NetworkAttribute,
@@ -20,6 +19,9 @@ from panther.core.exceptions.network_resolution_exceptions import (
 )
 
 from ..base_network_resolver import BaseNetworkResolver
+
+if TYPE_CHECKING:
+    from panther.plugins.services.services_interface import IServiceManager
 
 
 class ShadowNetworkResolver(BaseNetworkResolver):
@@ -37,8 +39,7 @@ class ShadowNetworkResolver(BaseNetworkResolver):
         self.service_roles: Dict[str, str] = {}  # service_name -> role
 
     def _get_service_ip_by_role(self, service_name: str) -> str:
-        """
-        Get IP address for service based on its role following Shadow patterns.
+        """Get IP address for service based on its role following Shadow patterns.
 
         Args:
             service_name: Name of the service
@@ -56,8 +57,7 @@ class ShadowNetworkResolver(BaseNetworkResolver):
     def _generate_resolved_value(
         self, placeholder: PlaceholderInfo, service_info: NetworkServiceInfo
     ) -> str:
-        """
-        Generate resolved value for Shadow NS environment.
+        """Generate resolved value for Shadow NS environment.
 
         Shadow NS strategy:
         - IP: Use static assignment (11.0.0.1 for servers, 11.0.0.2 for clients)
@@ -98,8 +98,7 @@ class ShadowNetworkResolver(BaseNetworkResolver):
             )
 
     def _format_ip_address(self, ip_address: str, format_type: NetworkFormat) -> str:
-        """
-        Format Shadow NS IP address in requested format.
+        """Format Shadow NS IP address in requested format.
 
         Args:
             ip_address: IP address to format (e.g., "11.0.0.1")
@@ -145,8 +144,7 @@ class ShadowNetworkResolver(BaseNetworkResolver):
     def get_service_ip(
         self, service_name: str, context: NetworkResolutionContext
     ) -> str:
-        """
-        Get IP address for a service in Shadow NS environment.
+        """Get IP address for a service in Shadow NS environment.
 
         Args:
             service_name: Name of the service
@@ -160,8 +158,7 @@ class ShadowNetworkResolver(BaseNetworkResolver):
     def get_service_info(
         self, service_name: str, context: NetworkResolutionContext
     ) -> NetworkServiceInfo:
-        """
-        Get service information for Shadow NS service.
+        """Get service information for Shadow NS service.
 
         Args:
             service_name: Name of the service
@@ -194,8 +191,7 @@ class ShadowNetworkResolver(BaseNetworkResolver):
         return service_info
 
     def populate_service_network_info(self, context: NetworkResolutionContext) -> None:
-        """
-        Populate network information for Shadow NS services.
+        """Populate network information for Shadow NS services.
 
         For Shadow NS, this method ensures all services have proper
         IP assignments based on their roles (client vs server).
@@ -241,8 +237,7 @@ class ShadowNetworkResolver(BaseNetworkResolver):
             )
 
     def register_service_roles(self, service_roles: Dict[str, str]) -> None:
-        """
-        Register service roles for IP assignment.
+        """Register service roles for IP assignment.
 
         Args:
             service_roles: Dictionary mapping service name to role (client/server)
@@ -251,10 +246,6 @@ class ShadowNetworkResolver(BaseNetworkResolver):
         self.logger.debug(
             f"Registered roles for {len(service_roles)} Shadow NS services"
         )
-
-    def get_service_roles(self) -> Dict[str, str]:
-        """Get copy of current service roles."""
-        return self.service_roles.copy()
 
     def supports_runtime_resolution(self) -> bool:
         """Check if this resolver supports runtime resolution."""
@@ -273,8 +264,7 @@ class ShadowNetworkResolver(BaseNetworkResolver):
     def _create_default_service_info(
         self, placeholder: PlaceholderInfo
     ) -> NetworkServiceInfo:
-        """
-        Create Shadow NS specific default service info.
+        """Create Shadow NS specific default service info.
 
         For Shadow NS, creates service info with static IP assignment based on service role.
 
@@ -307,18 +297,20 @@ class ShadowNetworkResolver(BaseNetworkResolver):
             "hostname_resolution": True,
             "port_resolution": True,
             "service_name_resolution": True,
+            "secondary_endpoint_resolution": False,
             "decimal_ip_format": True,
             "dotted_ip_format": True,
             "string_ip_format": True,
             "integer_ip_format": True,
+            "hostname_ip_format": True,
+            "hex_ip_format": False,
             "role_based_assignment": True,
         }
 
     def create_resolution_context(
         self, environment_type: str, service_managers: Dict[str, "IServiceManager"]
     ) -> NetworkResolutionContext:
-        """
-        Create network resolution context for Shadow NS environment.
+        """Create network resolution context for Shadow NS environment.
 
         Args:
             environment_type: Type of environment (should be "shadow_ns")
@@ -327,16 +319,21 @@ class ShadowNetworkResolver(BaseNetworkResolver):
         Returns:
             Network resolution context
         """
-        from panther.plugins.services.services_interface import IServiceManager
-
         context = NetworkResolutionContext(environment_type=environment_type)
 
         # Add all services to context with Shadow NS-specific network info
         for service_name, service_manager in service_managers.items():
-            # Try to determine role from service manager
+            # Try to determine role from service manager: an enum role reads as
+            # its name, a str role as itself, lowercased. A None role reads as
+            # client, as the role property does; a manager without a role, or
+            # with another falsy one, reads as server.
             role = "server"  # Default
-            if hasattr(service_manager, "role") and service_manager.role:
-                role = getattr(service_manager.role, "name", "server").lower()
+            if hasattr(service_manager, "role"):
+                manager_role = service_manager.role
+                if manager_role is None:
+                    role = "client"
+                elif manager_role:
+                    role = getattr(manager_role, "name", str(manager_role)).lower()
 
             # Register the role
             self.service_roles[service_name] = role

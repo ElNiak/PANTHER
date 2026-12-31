@@ -1,13 +1,12 @@
 # PANTHER CLI Test Suite
 
-Comprehensive test suite for the PANTHER CLI implementation. This test suite provides 100% coverage of CLI functionality including all commands, options, error handling, and workflows.
+Test suite for the PANTHER CLI implementation: commands, options, error handling, and workflows.
 
 ## 🏗️ Test Structure
 
 ```text
 tests/cli/
 ├── conftest.py                 # Shared fixtures and test configuration
-├── pytest.ini                 # Pytest configuration
 ├── run_tests.py               # Test runner script
 ├── README.md                  # This file
 ├── __init__.py               # Test suite initialization
@@ -19,18 +18,18 @@ tests/cli/
 │   │   ├── test_config.py    # Config command tests
 │   │   ├── test_run.py       # Run command tests
 │   │   ├── test_plugins.py   # Plugins command tests
+│   │   ├── test_config_path_type.py # Path of the --config option
+│   │   ├── test_tutorial.py  # Tutorial command tests
 │   │   └── test_all_commands.py # Remaining commands tests
-│   └── utils/                # Utility function tests
-├── integration/              # Integration tests
-│   └── test_cli_workflows.py # End-to-end workflow tests
-└── fixtures/                 # Test data and fixtures
+└── integration/              # Integration tests
+    └── test_cli_workflows.py # End-to-end workflow tests
 ```
 
 ## ✨ Key Features
 
 ### 🔧 Comprehensive Coverage
-- **All Commands**: Tests for every CLI command and subcommand
-- **All Options**: Tests for every command-line option and argument
+- **Commands**: Tests for the CLI commands and subcommands
+- **Options**: Tests for command-line options and arguments
 - **Error Handling**: Comprehensive error scenario testing
 - **Edge Cases**: Boundary conditions and unusual inputs
 - **Workflows**: End-to-end integration testing
@@ -78,9 +77,8 @@ python tests/cli/run_tests.py --integration
 
 ### Advanced Usage
 ```bash
-# Run specific command tests
-python tests/cli/run_tests.py --config
-python tests/cli/run_tests.py --plugins
+# Run the command tests
+python tests/cli/run_tests.py --commands
 
 # Run with parallel execution
 python tests/cli/run_tests.py --parallel 4
@@ -89,10 +87,7 @@ python tests/cli/run_tests.py --parallel 4
 python tests/cli/run_tests.py --test-file tests/cli/unit/commands/test_config.py
 
 # Run tests matching pattern
-python tests/cli/run_tests.py --test-pattern "test_config_validate"
-
-# Skip slow tests
-python tests/cli/run_tests.py --fast
+python tests/cli/run_tests.py --test-pattern "validate_valid_config"
 
 # Debug mode
 python tests/cli/run_tests.py --debug --verbose
@@ -109,33 +104,26 @@ pytest tests/cli/ --cov=panther.cli --cov-report=html
 # Specific tests
 pytest tests/cli/unit/commands/test_config.py::TestConfigValidateCommand::test_validate_valid_config
 
-# With markers
-pytest tests/cli/ -m "config and not slow"
+# Tests matching a name
+pytest tests/cli/ -k "config"
 ```
 
 ## 🧪 Test Configuration
 
 ### Pytest Configuration
-The test suite includes comprehensive pytest configuration in `pytest.ini`:
+The test suite uses `pytest.ini` at the repository root, the only pytest configuration:
 - Test discovery patterns
 - Output formatting
 - Marker definitions
 - Warning filters
-- Timeout settings
 
 ### Environment Variables
-- `PANTHER_TEST_MODE=1`: Enables test mode
-- `PANTHER_DEBUG=0`: Controls debug output in tests
+The `env_vars` fixture sets `PANTHER_TEST_MODE=1` and `PANTHER_DEBUG=0` for the tests that use it. PANTHER
+itself reads neither.
 
 ### Test Markers
-- `unit`: Unit tests
-- `integration`: Integration tests
-- `slow`: Time-consuming tests
-- `config`: Configuration-related tests
-- `plugins`: Plugin-related tests
-- `docker`: Docker-related tests
-- `requires_docker`: Tests requiring Docker
-- `requires_network`: Tests requiring network access
+The markers are defined in `pytest.ini` at the repository root. The tests here carry no marker of
+their own: select them by path or with `-k`.
 
 ## 📋 Fixtures
 
@@ -241,12 +229,12 @@ pytest tests/cli/ --tb=long
 ```yaml
 - name: Run CLI Tests
   run: |
-    python tests/cli/run_tests.py --coverage --junit-xml=test-results.xml
+    pytest tests/cli/ --cov=panther.cli --cov-report=xml
 
 - name: Upload Coverage
   uses: codecov/codecov-action@v1
   with:
-    file: ./coverage.xml
+    file: ./tests/coverage.xml
 ```
 
 ### Pre-commit Hooks
@@ -256,7 +244,7 @@ repos:
     hooks:
       - id: cli-tests
         name: CLI Tests
-        entry: python tests/cli/run_tests.py --fast
+        entry: python tests/cli/run_tests.py
         language: system
         pass_filenames: false
 ```
@@ -275,7 +263,7 @@ repos:
 python tests/cli/run_tests.py -k "performance"
 
 # Monitor test timing
-python tests/cli/run_tests.py --durations=10
+pytest tests/cli/ --durations=10
 ```
 
 ## 🔄 Maintenance
@@ -283,9 +271,8 @@ python tests/cli/run_tests.py --durations=10
 ### Adding New Tests
 1. Follow existing patterns
 2. Use appropriate fixtures
-3. Add proper markers
-4. Include error cases
-5. Update documentation
+3. Include error cases
+4. Update documentation
 
 ### Test Review Checklist
 - [ ] Tests follow naming conventions
@@ -298,9 +285,9 @@ python tests/cli/run_tests.py --durations=10
 
 - [Click Testing Documentation](https://click.palletsprojects.com/en/8.1.x/testing/)
 - [Pytest Documentation](https://docs.pytest.org/)
-- [PANTHER CLI Documentation](../../docs/cli/)
+- [PANTHER CLI Reference](../../docs_src/reference/cli.md)
 - [Coverage.py Documentation](https://coverage.readthedocs.io/)
 
 ---
 
-**Note**: This test suite is designed to provide comprehensive validation of the PANTHER Click CLI implementation while maintaining fast execution times and clear error reporting.
+**Note**: This test suite is designed to validate the PANTHER Click CLI implementation while maintaining fast execution times and clear error reporting.

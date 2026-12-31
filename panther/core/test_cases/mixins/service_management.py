@@ -1,12 +1,13 @@
 """Service management functionality for test cases."""
 
-import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict
 
 from panther.config.core.models.service import ImplementationType
-from panther.core.docker_builder.plugin_mixin.service_manager_docker_mixin import (
-    ServiceManagerDockerMixin,
+from panther.core.exceptions.experiment_exceptions import PluginValidationError
+from panther.plugins.core.plugin_catalog import (
+    explain_service_plugin_mismatch,
+    service_types_named,
 )
 from panther.plugins.services.services_interface import IServiceManager
 
@@ -15,7 +16,17 @@ class ServiceManagementMixin:
     """Mixin providing service management capabilities for test cases."""
 
     def setup_services(self) -> None:
-        """Set up services based on test configuration."""
+        """Set up the test's tester and IUT services in its execution order.
+
+        The order is ``TestConfig.get_execution_order()``: each client is set
+        up after the service it targets. A service of another implementation
+        type is skipped.
+
+        Raises:
+            PluginValidationError: When a service's manager cannot be created;
+                the message names the service, so the test fails here, before
+                any image is built.
+        """
         self.logger.info("Setting up services")
 
         try:
@@ -35,11 +46,8 @@ class ServiceManagementMixin:
                 service_metadata=service_metadata,
             )
 
-            # Setup testers first (they act as servers)
-            self.setup_testers()
-
-            # Then setup implementations (they act as clients)
-            self.setup_implementations()
+            for service_name in self.test_config.get_execution_order():
+                self._set_up_service(service_name, self.services[service_name])
 
             # Service setup completed
 
@@ -101,72 +109,65 @@ class ServiceManagementMixin:
             service_metadata.append(metadata)
         return service_metadata
 
-    def setup_testers(self) -> None:
-        """Set up tester services from test configuration."""
-        self.logger.info("Setting up testers")
+    def _set_up_service(self, service_name: str, service_details: Any) -> None:
+        """Create one tester or IUT service's manager and keep it.
 
-        for service_name, service_details in self.services.items():
-            implementation = service_details.implementation
-            impl_type = implementation.type
+        A service of another implementation type is skipped.
 
-            if (
-                impl_type == ImplementationType.TESTERS
-                or impl_type == "TESTERS"
-                or impl_type == "testers"
-            ):
-                self.logger.info(f"Setting up tester: {service_name}")
+        Args:
+            service_name: The service's name in the test configuration
+            service_details: The service's configuration
 
-                try:
-                    # Create service manager
-                    service_manager = self._create_service_manager(
-                        service_name, service_details
-                    )
+        Raises:
+            PluginValidationError: When the service's manager cannot be
+                created, after it is logged.
+            Exception: Whatever else creating the service manager raises,
+                after it is logged.
+        """
+        impl_type = service_details.implementation.type
 
-                    if service_manager:
-                        self.service_managers.append(service_manager)
-                        self.logger.info(
-                            f"Tester {service_name} set up successfully ({service_manager})"
-                        )
+        if (
+            impl_type == ImplementationType.TESTERS
+            or impl_type == "TESTERS"
+            or impl_type == "testers"
+        ):
+            kind = "tester"
+        elif (
+            impl_type == ImplementationType.IUT
+            or impl_type == "IUT"
+            or impl_type == "iut"
+        ):
+            kind = "implementation"
+        else:
+            return
 
-                except Exception as e:
-                    self.logger.error(f"Failed to setup tester {service_name}: {e}")
-                    raise
+        self.logger.info(f"Setting up {kind}: {service_name}")
 
-    def setup_implementations(self) -> None:
-        """Set up implementation (IUT) services from test configuration."""
-        self.logger.info("Setting up implementations")
+        try:
+            service_manager = self._create_service_manager(
+                service_name, service_details
+            )
 
-        for service_name, service_details in self.services.items():
-            implementation = service_details.implementation
-            impl_type = implementation.type
+            self.service_managers.append(service_manager)
+            self.logger.info(
+                f"{kind.capitalize()} {service_name} set up successfully "
+                f"({service_manager})"
+            )
 
-            if (
-                impl_type == ImplementationType.IUT
-                or impl_type == "IUT"
-                or impl_type == "iut"
-            ):
-                self.logger.info(f"Setting up implementation: {service_name}")
-
-                try:
-                    # Create service manager
-                    service_manager = self._create_service_manager(
-                        service_name, service_details
-                    )
-
-                    if service_manager:
-                        self.service_managers.append(service_manager)
-                        self.logger.info(
-                            f"Implementation {service_name} set up successfully ({service_manager})"
-                        )
-
-                except Exception as e:
-                    self.logger.error(
-                        f"Failed to setup implementation {service_name}: {e}"
-                    )
-                    raise
+        except Exception as e:
+            self.logger.error(f"Failed to setup {kind} {service_name}: {e}")
+            raise
 
     def prepare_services(self) -> None:
-        """Prepare services (e.g., build Docker images)."""
+        """Prepare services (e.g., build Docker images).
+
+        Each service manager's ``prepare()`` builds its service's image.
+
+        Raises:
+            PluginValidationError: When a service's manager has no callable
+                ``prepare()``; the message names the service and the
+                manager's class.
+        """
         self.logger.info("Preparing services (building Docker images if required)")
 
         if not hasattr(self, "service_managers") or not self.service_managers:
@@ -182,15 +183,6 @@ class ServiceManagementMixin:
             else:
                 self.logger.debug("No services configured for this test")
             return
-
-        # Reset base image flag for this test run to ensure base image is built once per experiment
-        try:
-            ServiceManagerDockerMixin.reset_base_image_flag()
-            self.logger.debug("Reset base Docker image flag for new test run")
-        except ImportError:
-            self.logger.debug(
-                "ServiceManagerDockerMixin not available, skipping base image reset"
-            )
 
         try:
             # Get service emitter if available
@@ -225,9 +217,14 @@ class ServiceManagementMixin:
                         )
                         raise
                 else:
-                    self.logger.debug(
-                        "Service manager %s has no prepare method, skipping",
-                        service_name,
+                    # Without prepare() no image is built for the service, and
+                    # the environment would fail much later on the missing image.
+                    raise PluginValidationError(
+                        f"Service '{service_name}' cannot be prepared: its manager "
+                        f"{type(service_manager).__name__} has no prepare() method, "
+                        "so no Docker image would be built for it",
+                        plugin_name=type(service_manager).__name__,
+                        plugin_type="service",
                     )
 
         except Exception as e:
@@ -236,63 +233,35 @@ class ServiceManagementMixin:
             raise
 
     def teardown_services(self) -> None:
-        """Stop all services managed by service managers."""
+        """Stop every service manager, then report each stopped one destroyed.
+
+        Each manager's ``stop()`` reports its own stop: one ``ServiceStoppedEvent``,
+        and when it fails also a ``ServiceErrorEvent`` before it re-raises. A
+        failing ``stop()`` is logged and skips that manager's destroyed event;
+        the other managers still stop. The destroyed event carries the
+        manager's own service id, the one its stopped event carries.
+        """
         self.logger.info("Tearing down services")
 
         try:
-            # Get service emitter if available
-            service_emitter = None
-            if self.emitter_registry:
-                service_emitter = self.emitter_registry.service_emitter
-
-            # Emit service teardown started for each service
-            for service_manager in self.service_managers:
-                service_name = getattr(service_manager, "service_name", "unknown")
-                if service_emitter:
-                    service_emitter.emit_service_teardown_started(
-                        service_id=f"{self.test_name}_{service_name}",
-                        service_name=service_name,
-                    )
-
-            # Teardown each service
             for service_manager in self.service_managers:
                 service_name = getattr(service_manager, "service_name", "unknown")
                 try:
                     self.logger.info(f"Stopping service: {service_name}")
                     service_manager.stop()
 
-                    # Emit service stopped and destroyed events
-                    if service_emitter:
-                        service_emitter.emit_service_stopped(
-                            service_id=f"{self.test_name}_{service_name}",
-                            service_name=service_name,
-                        )
-                        service_emitter.emit_service_destroyed(
-                            service_id=f"{self.test_name}_{service_name}",
-                            service_name=service_name,
-                            cleanup_details={"test_case": self.test_name},
-                        )
-
-                    # Clean up service state to prevent memory leaks
-                    if self.emitter_registry:
-                        self.emitter_registry.cleanup_service_state(
-                            f"{self.test_name}_{service_name}"
+                    notify_service_event = getattr(
+                        service_manager, "notify_service_event", None
+                    )
+                    if callable(notify_service_event):
+                        notify_service_event(
+                            "service_destroyed",
+                            details={"test_case": self.test_name},
                         )
 
                 except Exception as e:
                     self.logger.error(f"Failed to stop service {service_name}: {e}")
-                    # Emit service error event
-                    if service_emitter:
-                        service_emitter.emit_service_error(
-                            service_id=f"{self.test_name}_{service_name}",
-                            service_name=service_name,
-                            error_message=str(e),
-                            error_type=type(e).__name__,
-                        )
                     # Continue with other services
-
-            # Clear service managers
-            self.service_managers.clear()
 
             self.logger.info("All services torn down")
 
@@ -302,8 +271,28 @@ class ServiceManagementMixin:
 
     def _create_service_manager(
         self, service_name: str, service_details: Dict[str, Any]
-    ) -> Optional[IServiceManager]:
-        """Create a service manager for the given service configuration."""
+    ) -> IServiceManager:
+        """Create a service manager for the given service configuration.
+
+        The plugin is looked up in the plugin catalog under
+        ``"<type>:<name>"``, ``tester`` for a tester and ``iut`` for an IUT.
+
+        Args:
+            service_name: The service's name in the test configuration.
+            service_details: The service's configuration.
+
+        Returns:
+            The service's manager, carrying its name, timeout, ports and
+            protocol details.
+
+        Raises:
+            PluginValidationError: When the plugin is not in the catalog, has
+                no implementation directory, or the plugin manager returns no
+                manager; the message names the service and the plugin id. When
+                the plugin's name is in the catalog under other types only, it
+                also says what to write, in the start check's words
+                (:func:`explain_service_plugin_mismatch`).
+        """
         implementation = service_details.implementation
         impl_name = implementation.name
         impl_type = implementation.type
@@ -330,19 +319,34 @@ class ServiceManagementMixin:
                 type_str = "iut"  # Keep as is
 
             plugin_id = f"{type_str}:{impl_name}"
-            plugin_manifest = self.plugin_manager.plugin_catalog.catalog.get(plugin_id)
+            catalog = self.plugin_manager.plugin_catalog.catalog
+            plugin_manifest = catalog.get(plugin_id)
 
             if not plugin_manifest:
-                self.logger.error(f"Plugin not found in catalog: {plugin_id}")
-                return None
+                refusal = (
+                    f"Service '{service_name}' cannot be set up: no plugin "
+                    f"{plugin_id} is in the plugin catalog"
+                )
+                reason = explain_service_plugin_mismatch(
+                    impl_name, type_str, service_types_named(catalog, impl_name)
+                )
+                raise PluginValidationError(
+                    f"{refusal}; it {reason}" if reason else refusal,
+                    plugin_name=impl_name,
+                    plugin_type=type_str,
+                )
 
             implementation_dir = (
                 Path(plugin_manifest.file_path) if plugin_manifest.file_path else None
             )
 
             if not implementation_dir:
-                self.logger.error(f"No implementation directory found for {plugin_id}")
-                return None
+                raise PluginValidationError(
+                    f"Service '{service_name}' cannot be set up: plugin "
+                    f"'{plugin_id}' has no implementation directory",
+                    plugin_name=impl_name,
+                    plugin_type=type_str,
+                )
 
             self.logger.debug(f"Plugin manifest file_path: {plugin_manifest.file_path}")
             self.logger.debug(f"Implementation dir: {implementation_dir}")
@@ -380,10 +384,12 @@ class ServiceManagementMixin:
 
                 return service_manager
             else:
-                self.logger.error(
-                    f"Failed to create service manager for {service_name}"
+                raise PluginValidationError(
+                    f"Service '{service_name}' cannot be set up: the plugin "
+                    f"manager returned no manager for plugin '{plugin_id}'",
+                    plugin_name=impl_name,
+                    plugin_type=type_str,
                 )
-                return None
 
         except Exception as e:
             self.logger.error(f"Error creating service manager for {service_name}: {e}")

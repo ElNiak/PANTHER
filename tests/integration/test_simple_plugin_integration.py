@@ -1,13 +1,10 @@
-"""
-Simplified integration tests for PANTHER plugin system.
+"""Simplified integration tests for PANTHER plugin system.
 
 These tests verify basic plugin system integration without requiring
 complex plugin files or Docker infrastructure.
 """
 
-import tempfile
-from pathlib import Path
-from unittest.mock import MagicMock, Mock, patch
+import threading
 
 import pytest
 
@@ -24,15 +21,27 @@ except ImportError:
             self.plugin_directories = kwargs.get("plugin_directories", [])
             self.event_manager = kwargs.get("event_manager")
 
-        def list_available_plugins(self):
+        def discover_plugins(self):
             return {"mock": "plugins"}
+
+        @classmethod
+        def reset_singleton(cls):
+            pass
 
     class EventManager:
         def __init__(self):
             self.events = []
 
 
-pytestmark = [pytest.mark.integration, pytest.mark.plugin_test]
+pytestmark = [pytest.mark.plugin_test]
+
+
+@pytest.fixture(autouse=True)
+def fresh_plugin_manager():
+    """Give each test its own PluginManager, which is one object per process."""
+    PluginManager.reset_singleton()
+    yield
+    PluginManager.reset_singleton()
 
 
 class TestSimplePluginIntegration:
@@ -43,7 +52,7 @@ class TestSimplePluginIntegration:
         manager = PluginManager()
 
         assert manager is not None
-        assert hasattr(manager, "list_available_plugins")
+        assert hasattr(manager, "discover_plugins")
 
     def test_plugin_manager_with_event_system(self):
         """Test PluginManager with EventManager integration."""
@@ -56,7 +65,7 @@ class TestSimplePluginIntegration:
     def test_plugin_discovery_basic(self):
         """Test basic plugin discovery."""
         manager = PluginManager()
-        plugins = manager.list_available_plugins()
+        plugins = manager.discover_plugins()
 
         assert isinstance(plugins, dict)
         # Should return something, either real plugins or mock data
@@ -76,7 +85,7 @@ class TestSimplePluginIntegration:
     def test_real_plugin_discovery(self):
         """Test plugin discovery with real PANTHER system."""
         manager = PluginManager()
-        plugins = manager.list_available_plugins()
+        plugins = manager.discover_plugins()
 
         # Should discover real plugins
         assert isinstance(plugins, dict)
@@ -91,11 +100,12 @@ class TestSimplePluginIntegration:
         assert manager is not None
 
         # Should handle discovery gracefully
-        plugins = manager.list_available_plugins()
+        plugins = manager.discover_plugins()
         assert isinstance(plugins, dict)
 
     def test_multiple_plugin_managers(self):
         """Test creating multiple plugin managers."""
+        # PluginManager is one object per process: this list holds it three times
         managers = []
 
         for i in range(3):
@@ -106,14 +116,16 @@ class TestSimplePluginIntegration:
         assert len(managers) == 3
         assert all(m is not None for m in managers)
 
-    def test_plugin_manager_state_isolation(self, tmp_path):
-        """Test plugin managers maintain separate state."""
+    def test_a_manager_built_after_a_reset_leaves_the_earlier_one_alone(self, tmp_path):
+        """A manager built after a reset leaves the earlier one's state alone."""
         dir1 = tmp_path / "plugins1"
         dir2 = tmp_path / "plugins2"
         dir1.mkdir()
         dir2.mkdir()
 
         manager1 = PluginManager(plugin_directories=[str(dir1)])
+        # Without the reset the second call returns the first manager, updated
+        PluginManager.reset_singleton()
         manager2 = PluginManager(plugin_directories=[str(dir2)])
 
         # Should have different configurations
@@ -139,6 +151,7 @@ class TestEventSystemIntegration:
         """Test multiple plugin managers with same event system."""
         event_manager = EventManager()
 
+        # PluginManager is one object per process: both names are the same manager
         manager1 = PluginManager(event_manager=event_manager)
         manager2 = PluginManager(event_manager=event_manager)
 
@@ -149,20 +162,33 @@ class TestEventSystemIntegration:
 
     @pytest.mark.skipif(not REAL_PANTHER_AVAILABLE, reason="Real PANTHER not available")
     def test_event_emission_during_plugin_operations(self):
-        """Test events are emitted during plugin operations."""
+        """Building a manager discovers the plugins, and the discovery says so."""
+        from panther.core.events.plugin.events import PluginLoadingStartedEvent
+
+        class LoadingStarts:
+            """Keep the plugin id of every loading-started event."""
+
+            def __init__(self):
+                self.plugin_ids = []
+
+            def on_event(self, event):
+                if isinstance(event, PluginLoadingStartedEvent):
+                    self.plugin_ids.append(event.entity_id)
+
         event_manager = EventManager()
+        # The event manager is one object per process, and it drops an event that
+        # repeats one an earlier test's discovery sent
+        event_manager.clear_signature_cache()
+        starts = LoadingStarts()
+        # Before the manager is built: its constructor runs the discovery, and a
+        # later plain one is served from the cache and sends nothing
+        event_manager.register_observer(starts)
+        try:
+            PluginManager(event_manager=event_manager)
+        finally:
+            event_manager.unregister_observer(starts)
 
-        # Track observers instead of events directly
-        initial_observer_count = len(getattr(event_manager, "observers", []))
-
-        manager = PluginManager(event_manager=event_manager)
-
-        # Perform plugin discovery
-        plugins = manager.list_available_plugins()
-
-        # Should have some activity (may vary by implementation)
-        assert isinstance(plugins, dict)
-        # Note: Event emission is implementation-dependent, verify the system works
+        assert starts.plugin_ids == ["discovery"]
 
 
 class TestPluginSystemConfiguration:
@@ -179,7 +205,6 @@ class TestPluginSystemConfiguration:
         manager2 = PluginManager(event_manager=event_manager)
         assert manager2.event_manager == event_manager
 
-        # Test with plugin directories
         manager3 = PluginManager(plugin_directories=["/test/path"])
         assert "/test/path" in manager3.plugin_directories
 
@@ -201,7 +226,7 @@ class TestPluginSystemConfiguration:
         manager = PluginManager(plugin_directories=[str(plugin_dir)])
 
         # Perform operations
-        plugins = manager.list_available_plugins()
+        plugins = manager.discover_plugins()
 
         # Configuration should persist
         assert str(plugin_dir) in manager.plugin_directories
@@ -237,7 +262,7 @@ class TestPluginSystemPerformance:
         manager = PluginManager()
 
         start_time = time.time()
-        plugins = manager.list_available_plugins()
+        plugins = manager.discover_plugins()
         end_time = time.time()
 
         discovery_time = end_time - start_time
@@ -256,7 +281,7 @@ class TestPluginSystemPerformance:
 
         # Perform repeated plugin discovery
         for i in range(3):
-            plugins = manager.list_available_plugins()
+            plugins = manager.discover_plugins()
             assert isinstance(plugins, dict)
 
         end_time = time.time()
@@ -294,19 +319,41 @@ class TestPluginSystemReliability:
         # Should not cause memory issues
         assert True  # Test completion indicates success
 
-    def test_plugin_system_concurrent_access(self):
-        """Test plugin system with concurrent access patterns."""
+    @pytest.mark.skipif(not REAL_PANTHER_AVAILABLE, reason="Real PANTHER not available")
+    def test_plugin_system_concurrent_access(self, monkeypatch):
+        """Three threads that ask for the plugins at once get the cached listing."""
         manager = PluginManager()
+        expected = manager.discover_plugins()
+        is_cache_valid = manager._is_cache_valid
+        all_inside = threading.Barrier(3)
+        listings = []
+        errors = []
 
-        # Simulate concurrent operations
-        results = []
-        for i in range(3):
-            plugins = manager.list_available_plugins()
-            results.append(plugins)
+        def check_once_all_are_inside():
+            all_inside.wait(timeout=10)
+            return is_cache_valid()
 
-        # All operations should succeed
-        assert len(results) == 3
-        assert all(isinstance(r, dict) for r in results)
+        # Discovery's first step: no thread goes on until all three are in it
+        monkeypatch.setattr(manager, "_is_cache_valid", check_once_all_are_inside)
+
+        def ask():
+            try:
+                listings.append(manager.discover_plugins())
+            except Exception as error:
+                errors.append(error)
+
+        # Daemons: a thread that hangs keeps neither this test nor pytest waiting
+        threads = [threading.Thread(target=ask, daemon=True) for _ in range(3)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=15)
+
+        assert not any(thread.is_alive() for thread in threads)
+        assert errors == []
+        assert [sorted(listing) for listing in listings] == [sorted(expected)] * 3
+        # Each caller gets a dict of its own
+        assert len({id(listing) for listing in listings}) == 3
 
 
 if __name__ == "__main__":

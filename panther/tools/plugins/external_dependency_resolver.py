@@ -1,7 +1,4 @@
-from typing import Any, Dict, List, Optional, Union
-
-"""
-External Dependency Resolver
+"""External Dependency Resolver.
 
 This module handles validation and checking of non-plugin dependencies
 such as Docker, system packages, and external tools.
@@ -10,15 +7,17 @@ such as Docker, system packages, and external tools.
 import logging
 import re
 import subprocess
-from typing import List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple
 
-from packaging import version
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
+from packaging.version import InvalidVersion, Version
 
 
 class ExternalDependencyResolver:
     """Handle non-plugin dependencies."""
 
     def __init__(self):
+        """Create the logger and the table of named dependency checkers."""
         self.logger = logging.getLogger("ExternalDependencyResolver")
         self.checkers = {
             "docker": self._check_docker,
@@ -39,8 +38,7 @@ class ExternalDependencyResolver:
         }
 
     def check_dependency(self, dep_spec: str) -> Tuple[bool, str]:
-        """
-        Check if external dependency is satisfied.
+        """Check if external dependency is satisfied.
 
         Args:
             dep_spec: Dependency specification (e.g., "docker>=20.0", "cmake")
@@ -56,26 +54,28 @@ class ExternalDependencyResolver:
         # Try generic command check
         return self._check_generic_command(name, version_spec)
 
-    def check_all_dependencies(self, dependencies: List[str]) -> Tuple[bool, List[str]]:
-        """
-        Check multiple dependencies at once.
+    def check_all_dependencies(
+        self, dependencies: List[str]
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """Check multiple dependencies at once.
 
         Args:
             dependencies: List of dependency specifications
 
         Returns:
-            Tuple of (all_satisfied, list_of_error_messages)
+            ``{"satisfied": [...], "missing": [...]}``: each entry is a
+            ``{"dependency": spec, "message": text}`` dict, in input order.
         """
-        errors = []
+        results: Dict[str, List[Dict[str, Any]]] = {"satisfied": [], "missing": []}
 
         for dep in dependencies:
             satisfied, message = self.check_dependency(dep)
-            if not satisfied:
-                errors.append(f"{dep}: {message}")
+            key = "satisfied" if satisfied else "missing"
+            results[key].append({"dependency": dep, "message": message})
 
-        return len(errors) == 0, errors
+        return results
 
-    def _parse_spec(self, dep_spec: str) -> Union[Tuple[str, str, None]]:
+    def _parse_spec(self, dep_spec: str) -> Tuple[str, Optional[str]]:
         """Parse dependency specification into name and version."""
         # Match patterns like "name>=version", "name==version", etc.
         match = re.match(r"^([a-zA-Z0-9_-]+)([><=]+)?(.*)$", dep_spec)
@@ -121,10 +121,9 @@ class ExternalDependencyResolver:
             return True
 
         try:
-            spec = version.SpecifierSet(version_spec)
-            return version.Version(current_version) in spec
-        except Exception:
-            # If we can't parse versions, assume it's satisfied
+            return Version(current_version) in SpecifierSet(version_spec)
+        except (InvalidSpecifier, InvalidVersion):
+            # An unparsable version or specifier counts as satisfied
             return True
 
     # Individual dependency checkers
@@ -151,28 +150,23 @@ class ExternalDependencyResolver:
         return True, f"Docker {version_str} is available"
 
     def _check_docker_compose(self, version_spec: Optional[str]) -> Tuple[bool, str]:
-        """Check Docker Compose installation."""
-        # Try both docker-compose and docker compose commands
-        for cmd in [["docker-compose", "--version"], ["docker", "compose", "version"]]:
-            success, output = self._run_command(cmd)
-            if success:
-                version_str = self._extract_version(
-                    output,
-                    [
-                        r"docker-compose version ([0-9.]+)",
-                        r"Docker Compose version v?([0-9.]+)",
-                    ],
+        """Check the Docker Compose plugin (``docker compose``)."""
+        success, output = self._run_command(["docker", "compose", "version"])
+        if not success:
+            return False, "Docker Compose is not installed or not in PATH"
+
+        version_str = self._extract_version(
+            output, [r"Docker Compose version v?([0-9.]+)"]
+        )
+        if version_str and version_spec:
+            if not self._check_version_spec(version_str, version_spec):
+                return (
+                    False,
+                    f"Docker Compose version {version_str} "
+                    f"does not satisfy {version_spec}",
                 )
-                if version_str and version_spec:
-                    if not self._check_version_spec(version_str, version_spec):
-                        return (
-                            False,
-                            f"Docker Compose version {version_str} does not satisfy {version_spec}",
-                        )
 
-                return True, f"Docker Compose {version_str} is available"
-
-        return False, "Docker Compose is not installed or not in PATH"
+        return True, f"Docker Compose {version_str} is available"
 
     def _check_cmake(self, version_spec: Optional[str]) -> Tuple[bool, str]:
         """Check CMake installation."""
@@ -222,7 +216,7 @@ class ExternalDependencyResolver:
 
         return True, f"strace {version_str} is available"
 
-    def _check_gperf(self, version_spec: Optional[str]) -> Tuple[bool, str]:
+    def _check_gperf(self, _version_spec: Optional[str]) -> Tuple[bool, str]:
         """Check Google Performance Tools installation."""
         # Check for gperftools profiler
         success, _ = self._run_command(["pprof", "--help"])
@@ -400,7 +394,8 @@ class ExternalDependencyResolver:
                         if not self._check_version_spec(version_str, version_spec):
                             return (
                                 False,
-                                f"{command} version {version_str} does not satisfy {version_spec}",
+                                f"{command} version {version_str} "
+                                f"does not satisfy {version_spec}",
                             )
 
                 return True, f"{command} is available"

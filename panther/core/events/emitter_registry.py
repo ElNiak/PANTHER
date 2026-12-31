@@ -18,11 +18,10 @@ Usage::
 
     # Cleanup after completion
     registry.cleanup_test_emitter("my-test")
-    registry.cleanup_service_state("svc-1")
 """
 
 import threading
-from typing import Dict, List, Optional
+from typing import Dict, Optional
 
 from panther.core.events.assertion.emitter import AssertionEventEmitter
 from panther.core.events.environment.emitter import EnvironmentEventEmitter
@@ -65,8 +64,6 @@ class EmitterRegistry:
     Memory Management:
         - **Test emitters**: Created on-demand, cleaned up via
           `cleanup_test_emitter()` after test completion.
-        - **Service states**: Per ``service_id``, cleaned up via
-          `cleanup_service_state()`.
         - **Global emitters**: Persistent throughout application lifecycle.
     """
 
@@ -192,7 +189,7 @@ class EmitterRegistry:
         return True
 
     def emit_service_preparation_started_with_validation(
-        self, service_id: str, service_name: str, preparation_type: str = "default"
+        self, service_id: str, service_name: str
     ) -> bool:
         """Emit service preparation started event with state validation."""
         state_manager = self.get_service_state(service_id)
@@ -210,34 +207,6 @@ class EmitterRegistry:
         self.service_emitter.emit_service_preparation_started(
             service_id=service_id,
             service_name=service_name,
-        )
-        return True
-
-    def emit_service_deployment_started_with_validation(
-        self,
-        service_id: str,
-        service_name: str,
-        environment: str,
-        deployment_config: Optional[Dict[str, str]] = None,
-    ) -> bool:
-        """Emit service deployment started event with state validation."""
-        state_manager = self.get_service_state(service_id)
-        from panther.core.events.service.states import ServiceState
-
-        if not state_manager.can_transition_to(ServiceState.DEPLOYING):
-            self.service_emitter.logger.warning(
-                "Cannot transition service %s from %s to DEPLOYING",
-                service_id,
-                state_manager.current_state,
-            )
-            return False
-
-        state_manager.transition_to(ServiceState.DEPLOYING, trigger="deployment_start")
-        self.service_emitter.emit_service_deployment_started(
-            service_id=service_id,
-            service_name=service_name,
-            environment=environment,
-            deployment_config=deployment_config,
         )
         return True
 
@@ -264,40 +233,6 @@ class EmitterRegistry:
             service_id=service_id,
             service_name=service_name,
             readiness_checks=readiness_checks,
-        )
-        return True
-
-    def emit_service_deployment_completed_with_validation(
-        self,
-        service_id: str,
-        service_name: str,
-        environment: str,
-        endpoint: Optional[str] = None,
-        ports: Optional[List[int]] = None,
-        deployment_details: Optional[Dict[str, str]] = None,
-    ) -> bool:
-        """Emit service deployment completed event with state validation."""
-        state_manager = self.get_service_state(service_id)
-        from panther.core.events.service.states import ServiceState
-
-        if not state_manager.can_transition_to(ServiceState.DEPLOYED):
-            self.service_emitter.logger.warning(
-                "Cannot transition service %s from %s to DEPLOYED",
-                service_id,
-                state_manager.current_state,
-            )
-            return False
-
-        state_manager.transition_to(
-            ServiceState.DEPLOYED, trigger="deployment_completed"
-        )
-        self.service_emitter.emit_service_deployment_completed(
-            service_id=service_id,
-            service_name=service_name,
-            environment=environment,
-            endpoint=endpoint,
-            ports=ports,
-            deployment_details=deployment_details,
         )
         return True
 
@@ -401,9 +336,3 @@ class EmitterRegistry:
             if service_id not in self.service_states:
                 self.service_states[service_id] = ServiceStateManager(service_id)
             return self.service_states[service_id]
-
-    def cleanup_service_state(self, service_id: str):
-        """Remove a service-specific state manager after service cleanup."""
-        with self._lock:
-            if service_id in self.service_states:
-                del self.service_states[service_id]

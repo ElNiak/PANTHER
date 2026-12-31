@@ -38,9 +38,11 @@ class DockerComposeNetworkResolver(BaseNetworkResolver):
         Docker Compose strategy:
         - Primary IPs: use $(resolve_hostname service_name format) for runtime
           resolution by the entrypoint.sh script.
-        - Secondary endpoints (Path α): inline the statically-assigned IP
-          directly because docker-compose materializes them at compose-time
-          via ipv4_address on the auxiliary network.
+        - Secondary endpoints: inline the statically-assigned IP directly,
+          because docker-compose materializes each at compose-time as the
+          service's single ipv4_address on the auxiliary network. Only an ip
+          placeholder reaches this branch: validate_resolution_support refuses
+          a secondary endpoint on any other attribute.
 
         Args:
             placeholder: Placeholder information
@@ -49,7 +51,8 @@ class DockerComposeNetworkResolver(BaseNetworkResolver):
         Returns:
             Resolved value string
         """
-        # Path α short-circuit: secondary endpoints get statically-inlined IPs.
+        # A secondary endpoint gets its statically-assigned auxiliary-network IP
+        # inlined, never a runtime resolve_hostname call.
         if placeholder.secondary_name is not None:
             ip = service_info.secondary_endpoints.get(placeholder.secondary_name)
             if ip is None:
@@ -193,9 +196,13 @@ class DockerComposeNetworkResolver(BaseNetworkResolver):
             "hostname_resolution": True,
             "port_resolution": True,
             "service_name_resolution": True,
+            "secondary_endpoint_resolution": True,
             "decimal_ip_format": True,
             "dotted_ip_format": True,
             "hex_ip_format": True,
+            "string_ip_format": True,
+            "integer_ip_format": False,
+            "hostname_ip_format": False,
         }
 
     # Abstract method implementations required by BaseNetworkResolver
@@ -225,7 +232,7 @@ class DockerComposeNetworkResolver(BaseNetworkResolver):
     def _format_ip(ip_str: str, format_type: NetworkFormat) -> str:
         """Format an IPv4 address per the requested NetworkFormat.
 
-        Local helper for Path α secondary-endpoint resolution. Does NOT import
+        Local helper for secondary-endpoint resolution. Does NOT import
         IvyNetworkResolutionMixin._format_ip_hex from the panther_ivy submodule
         to keep the outer-worktree resolver independent of submodule code.
         """

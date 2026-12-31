@@ -42,7 +42,6 @@ class TestOutputCollectionEdgeCases:
         """Create mock event manager."""
         return Mock()
 
-    @pytest.mark.unit
     @pytest.mark.output_collection
     def test_docker_compose_path_resolution(
         self, temp_output_dir, mock_environment_config, mock_event_manager
@@ -66,7 +65,6 @@ class TestOutputCollectionEdgeCases:
         resolved_path = env._get_service_log_directory(service_name)
         assert resolved_path == expected_path
 
-    @pytest.mark.unit
     @pytest.mark.output_collection
     def test_localhost_path_resolution_fallback(
         self, temp_output_dir, mock_environment_config, mock_event_manager
@@ -96,7 +94,6 @@ class TestOutputCollectionEdgeCases:
         resolved_path = env._get_service_log_directory(service_name)
         assert resolved_path == expected_path
 
-    @pytest.mark.unit
     @pytest.mark.output_collection
     def test_shadow_ns_path_resolution_priority(
         self, temp_output_dir, mock_environment_config, mock_event_manager
@@ -130,7 +127,6 @@ class TestOutputCollectionEdgeCases:
         resolved_path = env._get_service_log_directory(service_name)
         assert resolved_path == service_specific
 
-    @pytest.mark.unit
     @pytest.mark.output_collection
     def test_enhanced_pattern_discovery(self, temp_output_dir):
         """Test that glob-based pattern discovery finds SSL keylog and pcap files."""
@@ -186,7 +182,6 @@ class TestOutputCollectionEdgeCases:
         assert "sslkeylogfile.txt" in discovered_names
         assert "test_service.pcap" in discovered_names
 
-    @pytest.mark.unit
     @pytest.mark.output_collection
     def test_missing_files_graceful_handling(self, temp_output_dir):
         """Test graceful handling when expected output files are missing."""
@@ -224,11 +219,9 @@ class TestOutputCollectionEdgeCases:
         with pytest.raises(FileNotFoundError):
             list(nonexistent_dir.iterdir())
 
-    @pytest.mark.unit
     @pytest.mark.output_collection
     def test_empty_files_handling(self, temp_output_dir):
         """Test handling of empty output files."""
-
         log_dir = temp_output_dir / "logs" / "test_service"
         log_dir.mkdir(parents=True, exist_ok=True)
 
@@ -258,11 +251,9 @@ class TestOutputCollectionEdgeCases:
         # Verify all files were registered despite being empty
         assert mock_collector.register_output_file.call_count == len(empty_files)
 
-    @pytest.mark.unit
     @pytest.mark.output_collection
     def test_permission_handling(self, temp_output_dir):
         """Test handling of files with permission issues."""
-
         log_dir = temp_output_dir / "logs" / "test_service"
         log_dir.mkdir(parents=True, exist_ok=True)
 
@@ -303,11 +294,9 @@ class TestOutputCollectionPerformance:
         yield Path(temp_dir)
         shutil.rmtree(temp_dir, ignore_errors=True)
 
-    @pytest.mark.performance
     @pytest.mark.output_collection
     def test_output_collection_timing(self, temp_output_dir):
         """Test that output collection doesn't significantly slow teardown."""
-
         # Create mock environment with many services
         num_services = 10
         log_dirs = []
@@ -348,11 +337,9 @@ class TestOutputCollectionPerformance:
         expected_calls = num_services * 4  # 4 files per service
         assert mock_collector.register_output_file.call_count == expected_calls
 
-    @pytest.mark.performance
     @pytest.mark.output_collection
     def test_large_file_handling(self, temp_output_dir):
         """Test output collection with large files."""
-
         log_dir = temp_output_dir / "logs" / "test_service"
         log_dir.mkdir(parents=True, exist_ok=True)
 
@@ -391,11 +378,9 @@ class TestOutputCollectionPerformance:
         assert len(files_found) == 4
         assert mock_collector.register_output_file.call_count == 4
 
-    @pytest.mark.performance
     @pytest.mark.output_collection
     def test_concurrent_service_collection(self, temp_output_dir):
         """Test output collection when multiple services finish simultaneously."""
-
         import concurrent.futures
         import threading
 

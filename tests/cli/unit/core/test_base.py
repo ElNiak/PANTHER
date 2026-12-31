@@ -9,7 +9,6 @@ import subprocess
 from unittest.mock import patch
 
 import click
-import pytest
 
 from panther.cli.core.base import (
     common_options,
@@ -157,6 +156,7 @@ class TestSetupLogging:
             mock_init.assert_called_once()
             config = mock_init.call_args[0][0]
             assert config["level"] == "DEBUG"
+            assert config["level_from_cli"] is True
 
     def test_setup_logging_verbose(self):
         """Test logging setup with verbose enabled uses LoggerFactory."""
@@ -167,6 +167,7 @@ class TestSetupLogging:
             mock_init.assert_called_once()
             config = mock_init.call_args[0][0]
             assert config["level"] == "INFO"
+            assert config["level_from_cli"] is True
 
     def test_setup_logging_default(self):
         """Test logging setup with defaults uses LoggerFactory."""
@@ -177,6 +178,7 @@ class TestSetupLogging:
             mock_init.assert_called_once()
             config = mock_init.call_args[0][0]
             assert config["level"] == "WARNING"
+            assert config["level_from_cli"] is False
 
 
 class TestPassContextAndSetupLogging:
@@ -262,7 +264,7 @@ class TestDecoratorsIntegration:
             assert "dry_run: True" in result.output
             assert "debug: True" in result.output
 
-    def test_error_handling_with_context(self, cli_runner):
+    def test_error_handling_with_context(self, cli_runner, monkeypatch):
         """Test error handling with context information (debug mode logs to logging)."""
 
         @click.command()
@@ -273,8 +275,9 @@ class TestDecoratorsIntegration:
             raise RuntimeError("Test error with debug")
 
         with patch("panther.cli.core.base.setup_logging"):
-            # Clear stale handlers from LoggerFactory initialized by prior tests
-            # to prevent ValueError: I/O operation on closed file
-            logging.root.handlers.clear()
+            # Run with no root handlers, so none a prior test left on a closed
+            # stream raises "I/O operation on closed file"; the root gets its
+            # own handlers back afterwards
+            monkeypatch.setattr(logging.root, "handlers", [])
             result = cli_runner.invoke(test_command, obj={"debug": True})
             assert result.exit_code == 1

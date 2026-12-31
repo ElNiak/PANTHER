@@ -1,7 +1,7 @@
 """Test execution logic for test cases."""
 
 import time
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 # Use TYPE_CHECKING to avoid circular imports
 if TYPE_CHECKING:
@@ -9,6 +9,7 @@ if TYPE_CHECKING:
 
 from panther.core.events.assertion.emitter import AssertionEventEmitter
 from panther.core.events.step.emitter import StepEventEmitter
+from panther.core.exceptions.fast_fail import CriticalAssertionException
 
 
 class TestExecutor:
@@ -28,6 +29,7 @@ class TestExecutor:
 
         self.logger.info("Executing test steps")
 
+        steps_time: Optional[float] = None
         try:
             # Get step emitter if available
             step_emitter = None
@@ -77,11 +79,15 @@ class TestExecutor:
             self.logger.error(f"Test step execution failed: {e}")
             # Emit steps execution failed
             if step_emitter:
-                step_emitter.emit_step_execution_completed(
+                step_emitter.emit_step_execution_failed(
                     step_id="execute_steps",
                     step_name="Execute test steps",
                     test_case_id=self.test_case.test_name,
-                    result={"completed_steps": ["wait", "record_pcap"]},
+                    error_message=str(e),
+                    error_details={"error_type": type(e).__name__},
+                    duration=(
+                        time.time() - steps_time if steps_time is not None else None
+                    ),
                 )
             raise
 
@@ -94,9 +100,10 @@ class TestExecutor:
         """Execute a single test step."""
         self.logger.info(f"Executing step: {step_name}")
 
+        start_time: Optional[float] = None
         try:
             # Emit step started event
-            self.emit_start_step(step_details, step_emitter)
+            self.emit_start_step(step_name, step_details, step_emitter)
             start_time = time.time()
 
             # Handle different step types
@@ -122,6 +129,8 @@ class TestExecutor:
                     )
 
             duration = time.time() - start_time
+            if isinstance(step_details, (int, float)):
+                self._warn_if_wait_overran(step_details, duration)
 
             # Emit step completed event
             if step_emitter:
@@ -139,13 +148,36 @@ class TestExecutor:
             self.logger.error(f"Step {step_name} failed: {e}")
             # Emit step failed event
             if step_emitter:
-                step_emitter.emit_step_execution_completed(
-                    step_id="execute_steps",
-                    step_name="Execute test steps",
+                step_emitter.emit_step_execution_failed(
+                    step_id=step_name,
+                    step_name=step_name,
                     test_case_id=self.test_case.test_name,
-                    result={"completed_steps": ["wait", "record_pcap"]},
+                    error_message=str(e),
+                    error_details={"error_type": type(e).__name__},
+                    duration=(
+                        time.time() - start_time if start_time is not None else None
+                    ),
                 )
             raise
+
+    def _warn_if_wait_overran(self, ceiling: float, duration: float) -> None:
+        """Log a warning when the wait step ran past its ceiling by more than the margin.
+
+        Args:
+            ceiling: The wait step's ceiling in seconds (``steps.wait``).
+            duration: The step's measured wall-clock duration in seconds.
+        """
+        margin = self.test_case.test_config.steps.wait_overrun_warning
+        if duration - ceiling > margin:
+            self.logger.warning(
+                "Wait step ran %.2fs against its %ss ceiling, %.2fs past it (more "
+                "than the %ss warning margin); a machine stall or host sleep may "
+                "explain it.",
+                duration,
+                ceiling,
+                duration - ceiling,
+                margin,
+            )
 
     def handle_step_execution(self, step_details, step_emitter):
         """Handle execution of a complex step configuration."""
@@ -163,18 +195,39 @@ class TestExecutor:
         else:
             self.logger.warning(f"Unknown step type: {step_type}")
 
-    def emit_start_step(self, step_details, step_emitter):
-        """Emit a step execution started event."""
+    def emit_start_step(self, step_name, step_details, step_emitter):
+        """Emit a step execution started event under the step's own id.
+
+        The step's completed and failed events carry the same id.
+
+        Args:
+            step_name: The step's name, sent as both its id and its name.
+            step_details: The step's configuration, sent as the event's config. A
+                wait step's seconds are sent as ``{"type": "wait", "duration":
+                <seconds>}``, the configuration the wait runs with.
+            step_emitter: The step event emitter, or None to send nothing.
+        """
         if step_emitter:
+            step_config = step_details
+            if isinstance(step_details, (int, float)):
+                step_config = {"type": "wait", "duration": step_details}
             step_emitter.emit_step_execution_started(
-                step_id="execute_steps",
-                step_name="Execute test steps",
+                step_id=step_name,
+                step_name=step_name,
                 test_case_id=self.test_case.test_name,
-                step_config=step_details,
+                step_config=step_config,
             )
 
     def _check_early_exit(self, step_config, step_emitter) -> None:
-        """Check if an early exit condition is met."""
+        """Run the wait step, ending it early when an environment asks.
+
+        The step sleeps in short intervals and, after each one, asks every
+        environment whether to end early. Its budget is the sum of those sleeps,
+        not a clock deadline, on purpose: a machine stall or host sleep lengthens
+        the step by its whole length, and each check between sleeps adds a little.
+        A clock deadline was weighed and declined; ``_execute_single_step`` warns
+        when the measured duration overruns the ceiling instead.
+        """
         step_name = step_config.get("type", "unknown")
         step_details = step_config.get("duration", 0)
         self.logger.info("Executing wait step for %s seconds", step_details)
@@ -282,7 +335,13 @@ class TestExecutor:
             self.logger.warning(f"Unknown assertion type: {assertion_type}")
 
     def validate_assertions(self) -> None:
-        """Validate assertions defined in test configuration."""
+        """Validate assertions defined in test configuration.
+
+        Raises:
+            CriticalAssertionException: When any assertion fails, with the failed
+                assertions' types, the assertion count as ``expected`` and the
+                number that passed as ``actual``.
+        """
         # Check if assertions exist in test config
         assertions = getattr(self.test_case.test_config, "assertions", None)
         if not assertions:
@@ -308,6 +367,7 @@ class TestExecutor:
             # Validate each assertion
             passed = 0
             failed = 0
+            failed_types = []
             total = len(assertions)
 
             for i, assertion in enumerate(assertions):
@@ -341,6 +401,7 @@ class TestExecutor:
                         )
                 except AssertionError as e:
                     failed += 1
+                    failed_types.append(a_type)
                     self.logger.error(f"Assertion failed: {e}")
                     # Emit per-assertion result (fail)
                     if assertion_emitter:
@@ -353,6 +414,7 @@ class TestExecutor:
                         )
                 except Exception as e:
                     failed += 1
+                    failed_types.append(a_type)
                     self.logger.error(f"Assertion error: {e}")
                     # Emit assertion error event
                     if assertion_emitter:
@@ -371,8 +433,11 @@ class TestExecutor:
                 )
 
             if failed > 0:
-                raise AssertionError(
-                    f"{failed} assertions failed out of {len(assertions)}"
+                raise CriticalAssertionException(
+                    f"{failed} assertions failed out of {total}",
+                    assertion_type=", ".join(failed_types),
+                    expected=total,
+                    actual=passed,
                 )
 
             self.logger.info(f"All {passed} assertions passed")

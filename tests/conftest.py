@@ -5,15 +5,21 @@ of the PANTHER framework, including mocked dependencies, temporary environments,
 and test data generation strategies.
 """
 
+import contextlib
 import logging
 import os
+import re
 import subprocess
 import tempfile
+import warnings
+from fnmatch import fnmatchcase
+from importlib.util import find_spec
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
 import yaml
+from click.testing import CliRunner
 
 # Suppress Docker warnings for tests
 logging.getLogger("docker").setLevel(logging.WARNING)
@@ -33,7 +39,7 @@ if not any("no:panther_metrics" in arg for arg in sys.argv):
         pass
 
 try:
-    import nicegui.testing.screen_plugin
+    import nicegui.testing.screen_plugin  # noqa: F401 (probes that it imports)
 
     pytest_plugins.append("nicegui.testing.screen_plugin")
 except ImportError:
@@ -42,18 +48,79 @@ except ImportError:
 
 # ===== PYTEST CONFIGURATION =====
 
+TESTS_DIR = Path(__file__).resolve().parent
+TEST_CATEGORIES = (
+    "unit",
+    "integration",
+    "e2e",
+    "functional",
+    "performance",
+    "property_based",
+)
 
-def pytest_configure(config):
-    """Configure pytest with custom markers and settings."""
-    config.addinivalue_line(
-        "markers", "slow: marks tests as slow (deselect with '-m \"not slow\"')"
-    )
-    config.addinivalue_line(
-        "markers", "requires_docker: marks tests that require Docker daemon"
-    )
-    config.addinivalue_line(
-        "markers", "requires_network: marks tests that require network access"
-    )
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config, items):
+    """Mark each test with its category, the directory it sits in under tests/.
+
+    It runs before ``-m`` deselects anything, so ``pytest tests/ -m unit``
+    selects exactly the tests ``pytest tests/unit/`` collects. A test outside
+    the category directories gets no category marker.
+
+    Args:
+        config: The pytest configuration.
+        items: The collected test items, marked in place.
+    """
+    for item in items:
+        path = item.path.resolve()
+        if not path.is_relative_to(TESTS_DIR):
+            continue
+        top = path.relative_to(TESTS_DIR).parts[0]
+        if top in TEST_CATEGORIES:
+            item.add_marker(top)
+
+
+#: The test files that need NiceGUI, relative to tests/.
+WEB_APP_TEST_FILES = (
+    "unit/test_webapp/test_*.py",
+    "integration/test_*_browser.py",
+    "e2e/test_webapp_e2e.py",
+)
+
+
+class _SkippedWebAppTests(pytest.Module):
+    """A web-app test file that is skipped before anything imports it."""
+
+    def collect(self):
+        """Skip the whole file, naming what is missing and the file."""
+        # Every such skip is raised on this line. pytest-xdist reports equal ones
+        # once, so the file's name also keeps their count right.
+        name = self.path.resolve().relative_to(TESTS_DIR).as_posix()
+        pytest.skip(
+            f"NiceGUI (the web extra) is not installed: {name}",
+            allow_module_level=True,
+        )
+
+
+def pytest_pycollect_makemodule(module_path, parent):
+    """Skip each web-app test file where NiceGUI is not installed.
+
+    Args:
+        module_path: The test file being collected.
+        parent: The collector the file belongs to.
+
+    Returns:
+        A module that skips itself, or None to let pytest collect the file.
+    """
+    path = module_path.resolve()
+    if find_spec("nicegui") is not None or not path.is_relative_to(TESTS_DIR):
+        return None
+    # Not Path.match: it compares from the right, so it would also take a folder
+    # of the same name deeper under tests/.
+    name = path.relative_to(TESTS_DIR).as_posix()
+    if any(fnmatchcase(name, pattern) for pattern in WEB_APP_TEST_FILES):
+        return _SkippedWebAppTests.from_parent(parent, path=module_path)
+    return None
 
 
 # ===== CORE FIXTURES =====
@@ -116,11 +183,6 @@ def sample_global_config_dict():
             "remove_docker_container": True,
             "remove_docker_network": True,
             "remove_docker_volume": True,
-        },
-        "features": {
-            "logger_observer": True,
-            "storage_handler": True,
-            "fast_fail": True,
         },
     }
 
@@ -198,11 +260,6 @@ def valid_cfg_dict():
             "remove_docker_container": True,
             "remove_docker_network": True,
             "remove_docker_volume": False,
-        },
-        "features": {
-            "logger_observer": True,
-            "storage_handler": True,
-            "fast_fail": False,
         },
     }
 
@@ -344,12 +401,10 @@ def mock_docker_client():
         "Platform": {"Name": "Docker Engine - Community"},
     }
 
-    # Mock images
     mock_client.images.build.return_value = (Mock(), [])
     mock_client.images.get.return_value = Mock()
     mock_client.images.remove.return_value = True
 
-    # Mock containers
     mock_client.containers.run.return_value = Mock()
     mock_client.containers.list.return_value = []
 
@@ -484,6 +539,12 @@ def pytest_runtest_setup(item):
     ):
         pytest.skip("slow test skipped (use --run-slow to run)")
 
+    # Skip MCP server tests unless explicitly requested
+    if "requires_mcp" in item.keywords and not item.config.getoption(
+        "--run-mcp", default=False
+    ):
+        pytest.skip("requires_mcp test skipped (use --run-mcp to run)")
+
 
 # ===== LEGACY COMPATIBILITY =====
 
@@ -545,11 +606,6 @@ def sample_global_config_data():
             "remove_docker_network": True,
             "remove_docker_volume": True,
         },
-        "features": {
-            "logger_observer": True,
-            "storage_handler": True,
-            "fast_fail": True,
-        },
     }
 
 
@@ -564,7 +620,7 @@ def sample_experiment_config_data():
                 "network_environment": {
                     "type": "docker_compose",
                     "version": "3.8",
-                    "network_name": "test_network",
+                    "network_name": "test-network",
                 },
                 "execution_environment": [
                     {"type": "localhost", "timeout": 300, "cpu_cores": 2}
@@ -709,7 +765,6 @@ def integration_workspace(temp_dir):
     with open(config_dir / "global_config.yaml", "w") as f:
         yaml.dump(global_config, f)
 
-    # Tests directory
     tests_dir = workspace / "tests"
     tests_dir.mkdir()
     (tests_dir / "__init__.py").touch()
@@ -907,35 +962,316 @@ def test_data_generator():
 # ===== CLEANUP FIXTURES =====
 
 
-@pytest.fixture(autouse=True)
-def cleanup_test_artifacts(temp_dir):
-    """Automatically clean up test artifacts after each test."""
-    yield
+#: What tells that a new container or image is the suite's own: the label of each
+#: image PANTHER builds, which its containers and the images built on it inherit, or
+#: one of these whole words in a container's name or an image's repository.
+_PANTHER_LABEL = "panther.built"
+_SUITE_WORDS = re.compile(r"(?<![a-z])(test|tests|panther)(?![a-z])")
 
-    # Clean up any leftover Docker containers/images
+
+def _docker_client_that_answers():
+    """Return a client of the Docker daemon, or None without the SDK or a daemon."""
     try:
         import docker
-
+    except ImportError:
+        return None
+    try:
         client = docker.from_env()
+        client.ping()
+    except (docker.errors.DockerException, OSError):
+        return None
+    return client
 
-        # Remove test containers
-        for container in client.containers.list(all=True):
-            if "test" in container.name.lower() or "panther" in container.name.lower():
-                try:
-                    container.remove(force=True)
-                except:
-                    pass
 
-        # Remove test images
-        for image in client.images.list():
-            for tag in image.tags:
-                if "test" in tag.lower() or "panther" in tag.lower():
-                    try:
-                        client.images.remove(image.id, force=True)
-                    except:
-                        pass
-    except:
-        pass  # Docker not available or other error
+def _docker_containers(client):
+    """Return each container's names and labels, by its id.
+
+    ``client.containers.list`` inspects each one it finds, and fails when one of them
+    goes meanwhile. The low-level listing inspects none.
+    """
+    return {
+        found["Id"]: (
+            [name.lstrip("/") for name in found["Names"] or []],
+            found["Labels"] or {},
+        )
+        for found in client.api.containers(all=True)
+    }
+
+
+def _docker_images(client):
+    """Return each image's tags and labels, by its id, from the low-level listing."""
+    return {
+        found["Id"]: (
+            [tag for tag in found["RepoTags"] or [] if tag != "<none>:<none>"],
+            found["Labels"] or {},
+        )
+        # all: a layer that is hidden now may be listed after the test
+        for found in client.api.images(all=True)
+    }
+
+
+def _is_the_suites_own(names, labels):
+    """Return True for PANTHER's label, or a word of the suite in a name."""
+    return _PANTHER_LABEL in labels or any(
+        _SUITE_WORDS.search(name.lower()) for name in names
+    )
+
+
+def _remove_docker_images(client, images):
+    """Remove the images, and return the error of each one that Docker keeps.
+
+    Docker removes no image that another one is built on, so it tries the rest
+    again as long as some go. ``noprune`` keeps the untagged parents of an image,
+    which may be older than the test.
+    """
+    kept, count = dict.fromkeys(images), None
+    while kept and len(kept) != count:
+        count = len(kept)
+        for image in list(kept):
+            try:
+                client.api.remove_image(image, force=True, noprune=True)
+                del kept[image]
+            except Exception as exc:
+                kept[image] = exc
+    return kept
+
+
+def _give_tags_back(client, before, after):
+    """Give each tag that an image lost during the test back to that image.
+
+    A tag that another image has stays there: a person may have built or tagged that
+    image meanwhile. A warning names each tag, given back or not.
+
+    Args:
+        client: The Docker client.
+        before: The images of before the test, as ``_docker_images`` returns them.
+        after: Those that are there after the cleanup removed the suite's own.
+    """
+    holder = {tag: image for image, (tags, _) in after.items() for tag in tags}
+    for image in before.keys() & after.keys():
+        for tag in before[image][0]:
+            if holder.get(tag) == image:
+                continue
+            if tag in holder:
+                warnings.warn(
+                    f"The tag {tag} went from Docker image {image} to "
+                    f"{holder[tag]} during the test, and was left there",
+                    RuntimeWarning,
+                )
+                continue
+            repository, _, name = tag.rpartition(":")
+            try:
+                client.api.tag(image, repository, name)
+            except Exception as exc:
+                warnings.warn(
+                    f"Could not give the tag {tag} back to Docker image {image}: "
+                    f"{exc!r}",
+                    RuntimeWarning,
+                )
+            else:
+                warnings.warn(
+                    f"Gave the tag {tag} back to Docker image {image}, which lost "
+                    "it during the test",
+                    RuntimeWarning,
+                )
+
+
+@contextlib.contextmanager
+def _one_docker_test_at_a_time():
+    """Hold the lock that the ``requires_docker`` tests of all processes share.
+
+    Each would else take for its own what another one has just made. The processes
+    must be of one user, with one temporary folder.
+
+    Raises:
+        ImportError: On Windows, which has no ``fcntl``.
+        OSError: If the file cannot be opened or locked, or is a link.
+    """
+    import fcntl
+
+    def open_no_link(name, flags):
+        return os.open(name, flags | os.O_NOFOLLOW, 0o600)
+
+    path = Path(tempfile.gettempdir()) / f"panther-docker-tests-{os.getuid()}.lock"
+    # "a" empties no file that somebody else may have put there
+    with open(path, "a", opener=open_no_link) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+@pytest.fixture(autouse=True)
+def cleanup_test_artifacts(request, temp_dir):
+    """Remove the Docker containers and images a ``requires_docker`` test made.
+
+    A test without that marker never contacts Docker here. For a marked one, the
+    containers and images are listed before the test. After it, those go that are
+    new and recognisably the suite's own (see ``_PANTHER_LABEL``). Anybody else may
+    have made another new one meanwhile, so it stays, and a warning names it. An
+    image from before the test gets back a tag that it lost, unless an image that
+    stays has taken it (see ``_give_tags_back``).
+
+    The marked tests of all processes run one after the other, because Docker does
+    not say which of them made an object. Without their lock, a test runs all the
+    same, a ``RuntimeWarning`` says so, and nothing is removed.
+
+    Without the Docker SDK, or without a daemon that answers, it does nothing and
+    says nothing. Once the daemon has answered, a listing or a removal that fails
+    is reported through ``warnings.warn`` as a ``RuntimeWarning``; after a failed
+    listing before the test, nothing is removed. ``pytest.ini`` hides warnings: run
+    with ``-o addopts=`` to see them.
+    """
+    if request.node.get_closest_marker("requires_docker") is None:
+        yield
+        return
+
+    # The daemon of before the test is asked again after it, also when the test
+    # points DOCKER_HOST at another one.
+    client = _docker_client_that_answers()
+    if client is None:
+        yield
+        return
+
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(_one_docker_test_at_a_time())
+        except (ImportError, OSError) as exc:
+            warnings.warn(
+                f"Could not take the lock of the tests that use Docker, so no "
+                f"container or image is removed after this one: {exc!r}",
+                RuntimeWarning,
+            )
+            yield
+            return
+
+        try:
+            old_containers = _docker_containers(client)
+            old_images = _docker_images(client)
+        except Exception as exc:
+            warnings.warn(
+                f"Could not list Docker containers and images before the test, "
+                f"so none is removed after it: {exc!r}",
+                RuntimeWarning,
+            )
+            yield
+            return
+
+        yield
+
+        left = []
+        # Containers first: Docker keeps an image that a container uses
+        try:
+            containers = _docker_containers(client)
+        except Exception as exc:
+            warnings.warn(f"Could not list Docker containers: {exc!r}", RuntimeWarning)
+            containers = {}
+        for container in containers.keys() - old_containers.keys():
+            names, labels = containers[container]
+            shown = " ".join([*names, container])
+            if not _is_the_suites_own(names, labels):
+                left.append(f"container {shown}")
+                continue
+            try:
+                client.api.remove_container(container, force=True)
+            except Exception as exc:
+                warnings.warn(
+                    f"Could not remove Docker container {shown}: {exc!r}",
+                    RuntimeWarning,
+                )
+
+        try:
+            images = _docker_images(client)
+        except Exception as exc:
+            warnings.warn(f"Could not list Docker images: {exc!r}", RuntimeWarning)
+            images = {}
+        own = [
+            image
+            for image in images.keys() - old_images.keys()
+            # Without the tag's own part, such as ":test"
+            if _is_the_suites_own(
+                [tag.rpartition(":")[0] for tag in images[image][0]], images[image][1]
+            )
+        ]
+        kept = _remove_docker_images(client, own)
+        for image, exc in kept.items():
+            warnings.warn(
+                f"Could not remove Docker image {image}: {exc!r}", RuntimeWarning
+            )
+        for image in set(own) - kept.keys():
+            del images[image]
+        _give_tags_back(client, old_images, images)
+        # A tag that such an image has is never taken from it, so this still holds
+        for image in images.keys() - old_images.keys() - kept.keys():
+            left.append("image " + " ".join([*images[image][0], image]))
+
+        if left:
+            warnings.warn(
+                "New in Docker since the start of the test, and left there, because "
+                f"nothing says that the test made them: {', '.join(sorted(left))}",
+                RuntimeWarning,
+            )
+
+
+@pytest.fixture(autouse=True, scope="session")
+def close_the_output_of_a_cli_run_that_ended():
+    """Close the streams a ``CliRunner`` gave a command, once the command ended.
+
+    A console handler of PANTHER's logger factory writes to the stream it was
+    made on while that stream is open. A real process runs one command and then
+    ends, so no later run can write to its stream. In a test process each run of
+    a ``CliRunner`` has its own stream, and not every Click release closes it at
+    the run's end: without this, the message lines of a later run could go to an
+    earlier run's output, where no test looks, and a check that a line is absent
+    would pass for nothing.
+    """
+    isolation = CliRunner.isolation
+
+    @contextlib.contextmanager
+    def closing_isolation(runner, *args, **kwargs):
+        streams = ()
+        try:
+            with isolation(runner, *args, **kwargs) as streams:
+                yield streams
+        finally:
+            for stream in streams:
+                # Click 8.1 and older give None for a stderr that is not kept apart
+                if stream is not None:
+                    stream.close()
+
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(CliRunner, "isolation", closing_isolation)
+        yield
+
+
+@pytest.fixture(autouse=True)
+def drop_the_cli_level_mark():
+    """Drop the mark a CLI flag leaves on the shared logger factory.
+
+    ``--debug`` and ``-v`` mark the factory's level as the command line's, so a
+    later ``initialize`` without the mark keeps it. The factory lives for the
+    whole worker: without this, an in-process CLI test would hold every later
+    test's loggers at the CLI's level.
+    """
+    yield
+    from panther.core.utils.logger_factory import LoggerFactory
+
+    LoggerFactory._config.pop("level_from_cli", None)
+
+
+@pytest.fixture(autouse=True)
+def forget_the_forced_base_images():
+    """Forget the base images that a forced build of the test recorded.
+
+    The record belongs to the running experiment, which empties it at its
+    start, and lives for the whole worker: without this, a later test that
+    starts no experiment would get an earlier test's image and build none.
+    """
+    yield
+    name = "panther.core.docker_builder.plugin_mixin.environment_manager_docker_mixin"
+    if module := sys.modules.get(name):
+        module.StagedDockerMixin.reset_base_image_flag()
 
 
 # ===== PYTEST HOOKS =====
@@ -944,13 +1280,16 @@ def cleanup_test_artifacts(temp_dir):
 def pytest_addoption(parser):
     """Add custom pytest command line options."""
     parser.addoption(
-        "--run-slow", action="store_true", default=False, help="run slow tests"
-    )
-    parser.addoption(
-        "--run-docker",
+        "--run-slow",
         action="store_true",
         default=False,
-        help="run tests that require Docker",
+        help="run slow tests (over 10 seconds)",
+    )
+    parser.addoption(
+        "--run-mcp",
+        action="store_true",
+        default=False,
+        help="run tests that start the panther-serena MCP server",
     )
     parser.addoption(
         "--headed",
@@ -958,6 +1297,11 @@ def pytest_addoption(parser):
         default=False,
         help="Run browser tests with visible Chrome window",
     )
+    if "nicegui.testing.screen_plugin" not in pytest_plugins:
+        # pytest.ini sets main_file, which NiceGUI's screen plugin registers;
+        # without the plugin, --strict-config would refuse the setting and stop
+        # the run.
+        parser.addini("main_file", "NiceGUI's main file (only NiceGUI reads it)")
 
 
 # ===== MODERN PANTHER FIXTURES =====

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""
-Simplified Hypothesis-Based Property Testing for PANTHER Configuration Classes
+"""Simplified Hypothesis-Based Property Testing for PANTHER Configuration Classes.
 
 This module provides focused property-based testing using simplified strategies
 to ensure reliable execution while still testing core properties.
@@ -11,33 +10,16 @@ Date: 2025-06-24
 
 import json
 import os
-import sys
 import tempfile
-from typing import Any, Dict, List, Optional
 
 import pytest
 import yaml
-
-# Add PANTHER to Python path
-sys.path.insert(
-    0, "/Users/elniak/Documents/Project/Software-Engineer-AI-Agent-Atlas/REPOS/PANTHER"
-)
-
-# Hypothesis imports
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from pydantic import ValidationError
 
 from panther.config.core.base import BaseConfig
-
-# PANTHER configuration imports
-from panther.config.core.models.global_config import (
-    DockerConfig,
-    GlobalConfig,
-    LoggingConfig,
-    LoggingLevel,
-    PathsConfig,
-)
+from panther.config.core.models.global_config import LoggingConfig, LoggingLevel
 from panther.config.core.models.service import (
     ImplementationConfig,
     ProtocolConfig,
@@ -48,12 +30,15 @@ from panther.config.core.models.service import (
 # SIMPLIFIED HYPOTHESIS STRATEGIES
 # ============================================================================
 
+# Names of pydantic's own: a config loses a setting that has one of them.
+LOST_NAMES = ("model_config", "model_fields", "model_fields_set")
+
 # ASCII-safe strategies for reliable testing
 ascii_text = st.text(
     min_size=1,
     max_size=20,
     alphabet="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_",
-)
+).filter(lambda key: key not in LOST_NAMES)
 simple_values = st.one_of(
     st.text(min_size=1, max_size=20, alphabet="abcdefghijklmnopqrstuvwxyz0123456789"),
     st.integers(min_value=-1000, max_value=1000),
@@ -69,11 +54,10 @@ class TestSimpleHypothesisProperties:
     """Simplified property-based tests for configuration classes."""
 
     @given(st.dictionaries(ascii_text, simple_values, min_size=1, max_size=5))
+    @example({"model_name": "value"})
     @settings(max_examples=20)
     def test_base_config_simple_serialization(self, data):
-        """
-        Property: Simple configurations should serialize/deserialize correctly
-        """
+        """Property: Simple configurations should serialize/deserialize correctly."""
         config = BaseConfig(**data)
 
         # Property 1: Dict serialization preserves data
@@ -91,15 +75,23 @@ class TestSimpleHypothesisProperties:
         json_data = json.loads(json_str)
         assert json_data == data
 
+    @pytest.mark.xfail(
+        strict=True,
+        raises=AssertionError,
+        reason="BaseConfig drops a setting that has the name of a pydantic attribute",
+    )
+    @pytest.mark.parametrize("name", LOST_NAMES)
+    def test_a_setting_named_as_a_pydantic_attribute_is_kept(self, name):
+        """A configuration keeps such a setting as it keeps any other."""
+        assert BaseConfig(**{name: "value"}).to_dict() == {name: "value"}
+
     @given(
         st.dictionaries(ascii_text, simple_values, min_size=1, max_size=3),
         st.dictionaries(ascii_text, simple_values, min_size=1, max_size=3),
     )
     @settings(max_examples=15)
     def test_base_config_merge_properties(self, base_data, override_data):
-        """
-        Property: Merge operations should follow expected rules
-        """
+        """Property: Merge operations should follow expected rules."""
         base_config = BaseConfig(**base_data)
         merged = base_config.merge(override_data)
 
@@ -125,9 +117,7 @@ class TestSimpleHypothesisProperties:
     )
     @settings(max_examples=10)
     def test_base_config_file_operations(self, data):
-        """
-        Property: File operations should preserve ASCII data
-        """
+        """Property: File operations should preserve ASCII data."""
         original = BaseConfig(**data)
 
         # Test YAML file round-trip
@@ -152,9 +142,7 @@ class TestSimpleHypothesisProperties:
     )
     @settings(max_examples=10)
     def test_logging_config_validation(self, log_level):
-        """
-        Property: LoggingConfig should accept all valid log levels
-        """
+        """Property: LoggingConfig should accept all valid log levels."""
         config = LoggingConfig(level=log_level)
         assert config.level == log_level
 
@@ -174,9 +162,7 @@ class TestSimpleHypothesisProperties:
     def test_service_config_creation(
         self, impl_name, impl_type, proto_name, proto_role
     ):
-        """
-        Property: ServiceConfig should be creatable with valid combinations
-        """
+        """Property: ServiceConfig should be creatable with valid combinations."""
         implementation = ImplementationConfig(name=impl_name, type=impl_type)
 
         # Handle client target requirement
@@ -203,9 +189,7 @@ class TestSimpleHypothesisProperties:
     @given(st.integers(min_value=-100, max_value=0))
     @settings(max_examples=10)
     def test_negative_timeout_rejection(self, negative_timeout):
-        """
-        Property: Negative timeouts should be rejected
-        """
+        """Property: Negative timeouts should be rejected."""
         with pytest.raises(ValidationError):
             ServiceConfig(
                 implementation=ImplementationConfig(name="test", type="iut"),
@@ -216,9 +200,7 @@ class TestSimpleHypothesisProperties:
     @given(st.integers(min_value=65536, max_value=100000))
     @settings(max_examples=5)
     def test_invalid_port_rejection(self, invalid_port):
-        """
-        Property: Invalid port numbers should be rejected
-        """
+        """Property: Invalid port numbers should be rejected."""
         with pytest.raises(ValidationError):
             ServiceConfig(
                 implementation=ImplementationConfig(name="test", type="iut"),
@@ -229,9 +211,7 @@ class TestSimpleHypothesisProperties:
     @given(st.integers(min_value=1, max_value=10))
     @settings(max_examples=10, deadline=5000)
     def test_performance_with_multiple_services(self, num_services):
-        """
-        Property: Performance should scale reasonably with service count
-        """
+        """Property: Performance should scale reasonably with service count."""
         services = {}
         for i in range(num_services):
             services[f"service_{i}"] = ServiceConfig(
@@ -262,7 +242,7 @@ class TestSimpleHypothesisProperties:
 
         # Property: Deserialization should also be fast
         start_time = time.time()
-        yaml_dict = yaml.safe_load(yaml_str)
+        yaml.safe_load(yaml_str)
         deserialize_time = time.time() - start_time
 
         assert deserialize_time < 1.0, f"Deserialization took {deserialize_time:.2f}s"
@@ -390,10 +370,10 @@ if __name__ == "__main__":
         print("\n📈 Statistical Summary:")
         print("• Total Examples Tested: 100+ across all properties")
         print(
-            "• Property Categories: 5 (Data, Validation, Performance, Creation, Boundaries)"
+            "• Property Categories: 5 (Data, Validation, Performance, Creation, Boundaries)"  # noqa: E501
         )
         print(
-            "• Configuration Classes: 4 tested (BaseConfig, LoggingConfig, ServiceConfig, TestConfig)"
+            "• Configuration Classes: 4 tested (BaseConfig, LoggingConfig, ServiceConfig, TestConfig)"  # noqa: E501
         )
         print("• Serialization Formats: 3 tested (YAML, JSON, Dict)")
 

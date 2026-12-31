@@ -1,31 +1,28 @@
-"""
-Feature-aware logging mixin for PANTHER components.
+"""Feature-aware logging mixin for PANTHER components.
 
 This module provides the FeatureLoggerMixin class that enables components
 to use feature-specific logging levels automatically.
 """
 
-import logging
 from typing import Optional
 
+from .feature_registry import feature_registry
 from .logger_factory import LoggerFactory
 
 
 class FeatureLoggerMixin:
-    """
-    Mixin class that provides feature-aware logging capabilities.
+    """Mixin class that provides feature-aware logging capabilities.
 
-    This mixin automatically detects the appropriate feature for a component
-    and configures logging accordingly.
+    This mixin asks the feature registry for the feature of a component's
+    logger name and configures logging accordingly.
     """
 
     def __init_logger__(self, feature: Optional[str] = None):
-        """
-        Initialize the logger for this component.
+        """Initialize the logger for this component.
 
         Args:
-            feature: Optional explicit feature name. If not provided,
-                    will be auto-detected from class name.
+            feature: Optional explicit feature name. If not provided, the
+                    feature registry's feature for the logger name is used.
         """
         # Get class name for logger identification
         class_name = self.__class__.__name__
@@ -45,9 +42,6 @@ class FeatureLoggerMixin:
             else LoggerFactory.get_logger(logger_name)
         )
 
-        # Store feature for debugging
-        self._feature = feature
-
     @property
     def logger(self):
         """Get the logger instance."""
@@ -56,83 +50,18 @@ class FeatureLoggerMixin:
         return self._logger
 
     def _auto_detect_feature(self) -> Optional[str]:
-        """
-        Auto-detect the appropriate feature for this component.
+        """Return the feature registry's feature for this component's logger name.
+
+        The logger is named ``<module>.<class>``, and the registry is asked with
+        that name, so the feature a logger gets when it is created is the one
+        ``LoggerFactory.update_all_feature_levels`` finds for it later.
 
         Returns:
             Detected feature name or None if no match found
         """
-        class_name = self.__class__.__name__.lower()
-        module_name = self.__class__.__module__.lower()
-
-        # Check class name patterns first
-        feature_patterns = {
-            "command_generation": ["command", "cmd"],
-            "template_rendering": ["template", "render"],
-            "docker_operations": ["docker", "container"],
-            "config_processing": ["config", "configuration"],
-            "event_system": ["event", "emitter", "state"],
-            "file_operations": ["file", "output", "storage"],
-            "service_managers": ["service", "manager"],
-            "ivy_operations": ["ivy"],
-            "quic_services": [
-                "quic",
-                "picoquic",
-                "aioquic",
-                "lsquic",
-                "mvfst",
-                "quiche",
-                "quinn",
-            ],
-            "plugin_loading": ["plugin", "loader"],
-            "network_environments": ["network", "environment"],
-            "execution_environment": [
-                "execution",
-                "strace",
-                "gperf",
-                "memcheck",
-                "helgrind",
-            ],
-            "docker_compose": ["compose"],
-            "shadow_ns": ["shadow"],
-            "localhost_container": ["localhost"],
-            "observer_operations": ["observer"],
-            "certificate_management": ["cert", "certificate", "tls"],
-            "network_setup": ["network"],
-            "port_management": ["port"],
-            "protocol_communication": ["protocol"],
-            "metrics_collection": ["metrics", "monitor"],
-            "data_storage": ["storage", "store"],
-            "result_processing": ["result"],
-            "test_execution": ["test", "experiment"],
-            "validation_checks": ["validation", "validator"],
-            "error_handling": ["error", "exception", "fail"],
-        }
-
-        # Check patterns against class and module names
-        for feature, patterns in feature_patterns.items():
-            for pattern in patterns:
-                if pattern in class_name or pattern in module_name:
-                    return feature
-
-        return None
-
-    def log_with_feature(self, level: str, message: str, *args, **kwargs):
-        """
-        Log a message with explicit feature context.
-
-        Args:
-            level: Logging level (DEBUG, INFO, etc.)
-            message: Log message
-            *args: Additional positional arguments
-            **kwargs: Additional keyword arguments
-        """
-        if not hasattr(self, "logger"):
-            self.__init_logger__()
-
-        log_method = getattr(self.logger, level.lower(), None)
-        if log_method:
-            log_method(message, *args, **kwargs)
+        return feature_registry.detect_feature(
+            f"{self.__class__.__module__}.{self.__class__.__name__}"
+        )
 
     def trace(self, message: str, *args, **kwargs):
         """Log a TRACE level message."""
@@ -171,32 +100,9 @@ class FeatureLoggerMixin:
             self.__init_logger__()
         self.logger.critical(message, *args, **kwargs)
 
-    def get_effective_feature(self) -> Optional[str]:
-        """
-        Get the effective feature for this component.
-
-        Returns:
-            Feature name or None if no feature detected
-        """
-        return getattr(self, "_feature", None)
-
-    def update_feature_level(self, level: str):
-        """
-        Update the logging level for this component's feature.
-
-        Args:
-            level: New logging level (DEBUG, INFO, etc.)
-        """
-        if hasattr(self, "_feature") and self._feature:
-            LoggerFactory.update_feature_level(self._feature, level)
-
-            # Reinitialize logger with new level
-            self.__init_logger__(self._feature)
-
 
 def get_feature_logger(name: str, feature: str):
-    """
-    Convenience function to get a feature-aware logger.
+    """Convenience function to get a feature-aware logger.
 
     Args:
         name: Logger name
@@ -209,8 +115,7 @@ def get_feature_logger(name: str, feature: str):
 
 
 def auto_detect_feature_from_name(name: str) -> Optional[str]:
-    """
-    Auto-detect feature from a name string.
+    """Auto-detect feature from a name string.
 
     Args:
         name: Name to analyze (class name, module name, etc.)

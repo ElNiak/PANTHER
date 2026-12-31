@@ -6,16 +6,22 @@ execution environment plugin command generation, including:
 - Output file management
 - Wrapper command generation
 - Command processing and application
+- pprof arguments for gperftools profiles
 """
 
 import hashlib
 import logging
-from dataclasses import dataclass, field
+import shlex
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from panther.config.core.models import ProtocolRole
 from panther.core.command_processor.builders import ServiceCommandBuilder
-from panther.core.command_processor.utils.summarizer import CommandSummarizer
+from panther.core.command_processor.models.shell_command import ShellCommand
+from panther.core.command_processor.utils.summarizer import (
+    CommandSummarizer,
+    masked_command_text,
+)
 from panther.plugins.services.services_interface import IServiceManager
 
 
@@ -28,26 +34,6 @@ class OutputFileSpec:
     service_name: str  # Name of the service this file belongs to
     description: Optional[str] = None  # Human-readable description
     is_primary: bool = True  # Whether this is a primary output (vs auxiliary)
-
-
-@dataclass
-class WrapperCommandSpec:
-    """Specification for generating wrapper commands."""
-
-    environment_name: str  # Name of the execution environment
-    service_name: str  # Name of the service being wrapped
-    wrapper_setup: str  # Main wrapper setup commands
-    pre_run_commands: List[str] = field(
-        default_factory=list
-    )  # Commands before main execution
-    post_run_commands: List[str] = field(
-        default_factory=list
-    )  # Commands after main execution
-    environment_vars: Dict[str, str] = field(
-        default_factory=dict
-    )  # Environment variables to set
-    is_critical: bool = False  # Whether wrapper failure should fail the entire test
-    use_wrapper_chaining: bool = True  # Whether to support chaining multiple wrappers
 
 
 class OutputFileManager:
@@ -64,7 +50,6 @@ class OutputFileManager:
         """
         self.register_output_callback = register_output_callback
         self.logger = logger or logging.getLogger(__name__)
-        self._registered_files: List[OutputFileSpec] = []
 
     def generate_output_path(
         self,
@@ -99,6 +84,9 @@ class OutputFileManager:
     ) -> OutputFileSpec:
         """Register an output file with the environment.
 
+        The callback receives the file type, path and service name, and the
+        description and is_primary flag as keyword arguments.
+
         Args:
             file_type: Type identifier for the file
             file_path: Full path to the output file
@@ -118,8 +106,13 @@ class OutputFileManager:
         )
 
         # Register with the execution environment
-        self.register_output_callback(file_type, file_path, service_name)
-        self._registered_files.append(spec)
+        self.register_output_callback(
+            file_type,
+            file_path,
+            service_name,
+            description=description,
+            is_primary=is_primary,
+        )
 
         self.logger.debug(
             "Registered output file: %s -> %s (%s)", file_type, file_path, service_name
@@ -127,99 +120,17 @@ class OutputFileManager:
 
         return spec
 
-    def get_registered_files(
-        self, service_name: Optional[str] = None
-    ) -> List[OutputFileSpec]:
-        """Get all registered output files, optionally filtered by service.
-
-        Args:
-            service_name: Optional service name to filter by
-
-        Returns:
-            List[OutputFileSpec]: List of registered file specifications
-        """
-        if service_name:
-            return [f for f in self._registered_files if f.service_name == service_name]
-        return self._registered_files.copy()
-
 
 class WrapperCommandGenerator:
-    """Generates common wrapper command patterns for execution environments."""
+    """Generates the post-processing commands of execution environments."""
 
     def __init__(self, logger: Optional[logging.Logger] = None):
-        """Initialize the wrapper command generator.
+        """Initialize the post-processing command generator.
 
         Args:
             logger: Optional logger instance
         """
         self.logger = logger or logging.getLogger(__name__)
-
-    def generate_environment_wrapper(
-        self,
-        environment_name: str,
-        wrapper_command: str,
-        service_name: str,
-        additional_env_vars: Optional[Dict[str, str]] = None,
-    ) -> str:
-        """Generate a standard environment wrapper setup command.
-
-        Args:
-            environment_name: Name of the execution environment
-            wrapper_command: The wrapper command to set up
-            service_name: Name of the service being wrapped
-            additional_env_vars: Optional additional environment variables
-
-        Returns:
-            str: Multi-line wrapper setup command
-        """
-        env_vars_setup = ""
-        if additional_env_vars:
-            env_vars_lines = [
-                f"export {key}={value}" for key, value in additional_env_vars.items()
-            ]
-            env_vars_setup = "\n".join(env_vars_lines) + "\n"
-
-        return f"""
-# Setup {environment_name} wrapper for {service_name}
-{env_vars_setup}# Execute wrapper command directly instead of writing to file
-# This prevents wrapper file content concatenation issues
-echo "Executing {environment_name} wrapper for {service_name}" >> /app/logs/{service_name}_exec_env_setup.log
-{wrapper_command}
-echo "Completed {environment_name} wrapper for {service_name}" >> /app/logs/{service_name}_exec_env_setup.log
-""".strip()
-
-    def generate_conditional_wrapper(
-        self,
-        condition: str,
-        environment_name: str,
-        wrapper_command: str,
-        service_name: str,
-        fallback_message: Optional[str] = None,
-    ) -> str:
-        """Generate a conditional wrapper setup command.
-
-        Args:
-            condition: Shell condition for wrapper setup
-            environment_name: Name of the execution environment
-            wrapper_command: The wrapper command to set up
-            service_name: Name of the service being wrapped
-            fallback_message: Optional message when condition fails
-
-        Returns:
-            str: Multi-line conditional wrapper command
-        """
-        fallback = ""
-        if fallback_message:
-            fallback = f"""
-else
-    echo "{fallback_message}" >> /app/logs/{service_name}_exec_env_setup.log"""
-
-        return f"""
-# Conditional {environment_name} wrapper setup for {service_name}
-if {condition}; then
-    {self.generate_environment_wrapper(environment_name, wrapper_command, service_name)}{fallback}
-fi
-""".strip()
 
     def generate_post_processing_command(
         self,
@@ -256,6 +167,98 @@ fi
 """.strip()
 
 
+def profile_program_line(profile: str) -> str:
+    """Build the shell line that reads a gperftools profile's program from it.
+
+    pprof needs the profiled program beside the profile. gperftools writes the
+    process's memory map into a heap dump and after the samples of a CPU
+    profile, and the map's first executable mapping of a file is the program;
+    for an interpreted service it is the interpreter. Mappings without an
+    absolute path, such as [vdso], are never taken.
+
+    The line sets the shell variable ``program``, to the empty string when the
+    profile names no program (an empty profile, for example). Put
+    ``${program:+"$program"}`` before the profile in the pprof call that
+    follows: it is one word, spaces included, or no word at all.
+
+    Args:
+        profile: The profile's path as one shell word, quoted by the caller if
+            it needs quoting (for example ``"$latest_profile"``, with its quotes)
+
+    Returns:
+        str: One line of shell, without a newline
+    """
+    # -a and LC_ALL=C: a CPU profile holds binary samples before its map, and
+    # the map's first line may follow them on the same line.
+    mapping = "[0-9a-f]+-[0-9a-f]+ r-xp [0-9a-f]+ [0-9a-f]+:[0-9a-f]+ [0-9]+ +/.*"
+    return (
+        f"program=$(LC_ALL=C grep -a -o -E '{mapping}' {profile}"
+        " | head -1 | sed 's|^[^/]*||')"
+    )
+
+
+def pprof_filter_arguments(
+    exclude_functions: List[str], include_only_functions: List[str]
+) -> List[str]:
+    """Turn the function filters of a gperftools environment into pprof arguments.
+
+    pprof keeps only the last of several --ignore (or --focus) options and reads
+    the value as a regular expression, so each list becomes one option whose
+    value joins the names with '|'.
+
+    Args:
+        exclude_functions: Names or patterns for --ignore
+        include_only_functions: Names or patterns for --focus
+
+    Returns:
+        List[str]: The arguments as shell words, already quoted; empty when both
+        lists are empty
+    """
+    arguments = []
+    if exclude_functions:
+        arguments.extend(["--ignore", shlex.quote("|".join(exclude_functions))])
+    if include_only_functions:
+        arguments.extend(["--focus", shlex.quote("|".join(include_only_functions))])
+    return arguments
+
+
+def _wrapper_file(service_name: str) -> str:
+    """Return the path of a service's one wrapper file."""
+    return f"/app/logs/{service_name}_exec_env_wrappers.txt"
+
+
+def last_wrapping_environment(service: IServiceManager) -> Optional[str]:
+    """Name the execution environment whose wrapper a service's command runs under.
+
+    Each wrapping environment set up on the service puts its wrapper-file write,
+    headed '# Write <env> wrapper to wrapper file for <service>', in the
+    service's pre-run commands. The service has one wrapper file, so the last
+    write is the one that counts.
+
+    Args:
+        service: The service's manager, as its execution environments left it.
+
+    Returns:
+        Optional[str]: The environment of the last such write, or None when no
+        environment wrote the service's wrapper file.
+    """
+    commands = getattr(service, "run_cmd", None)
+    if not isinstance(commands, dict):
+        return None
+    service_name = getattr(service, "service_name", service.__class__.__name__)
+    wrapper_write = f"cat > {_wrapper_file(service_name)} << 'EOF'"
+    header_start = "# Write "
+    header_end = f" wrapper to wrapper file for {service_name}"
+    last = None
+    for command in commands.get("pre_run_cmds") or []:
+        if not isinstance(command, str) or wrapper_write not in command:
+            continue
+        for line in command.splitlines():
+            if line.startswith(header_start) and line.endswith(header_end):
+                last = line[len(header_start) : -len(header_end)]
+    return last
+
+
 class ExecutionEnvironmentCommandBuilder:
     """Unified command builder for execution environment tool wrappers.
 
@@ -272,7 +275,7 @@ class ExecutionEnvironmentCommandBuilder:
         environment_name: Execution environment name (strace, valgrind, etc.).
         timestamp: Unique timestamp for output file naming.
         output_file_manager: Manages output file registration and paths.
-        wrapper_generator: Generates wrapper commands.
+        wrapper_generator: Generates the post-processing commands.
         service_name: Extracted service name for logging and file naming.
         service_role: Service role (client/server) for context-aware generation.
         command_builder: Underlying ServiceCommandBuilder.
@@ -295,7 +298,7 @@ class ExecutionEnvironmentCommandBuilder:
             environment_name: Name of the execution environment
             timestamp: Timestamp for this execution
             output_file_manager: Manager for output files
-            wrapper_generator: Generator for wrapper commands
+            wrapper_generator: Generator of the post-processing commands
             logger: Optional logger instance
         """
         self.service = service
@@ -320,29 +323,60 @@ class ExecutionEnvironmentCommandBuilder:
 
     def add_wrapper_command(
         self,
-        wrapper_command: str,
+        main_command_wrapper: str,
         description: Optional[str] = None,
-        additional_env_vars: Optional[Dict[str, str]] = None,
         is_critical: bool = False,
         setup_commands: Optional[List[str]] = None,
-        main_command_wrapper: Optional[str] = None,
     ) -> "ExecutionEnvironmentCommandBuilder":
         """Add a wrapper command for the execution environment.
 
         Args:
-            wrapper_command: The wrapper command to add (legacy - for backward compatibility)
-            description: Optional description of the wrapper
-            additional_env_vars: Optional additional environment variables
-            is_critical: Whether this wrapper is critical for the test
+            main_command_wrapper: The prefix that wraps the service's main
+                command, without "$@" (e.g., "strace -o file.log --"). The builder
+                appends ' "$@"', which the entrypoint replaces with the service's
+                command, and writes the result to the service's wrapper file.
+                The prefix is required and must be a string that is neither
+                empty nor only whitespace.
+            description: Optional label for the setup commands
+                ("<description> setup N"; without a description they are
+                labelled "<env> setup N"); the wrapper-file write is always
+                labelled "Write <env> wrapper to file".
+            is_critical: A flag recorded with the setup and wrapper-file
+                commands; it does not change how a step fails.
+                is_critical reaches only the builder's metadata: build_and_apply
+                applies command strings, and the entrypoint renders each
+                multi-line step as critical, so every step must end with a zero
+                status.
             setup_commands: Optional list of setup commands to run before main command
-            main_command_wrapper: Optional wrapper to apply to main command (e.g., "strace -o file.log")
 
         Returns:
             ExecutionEnvironmentCommandBuilder: Self for method chaining
+
+        Raises:
+            ValueError: If main_command_wrapper is not a string, or is empty or
+                only whitespace; or, as "Command validation failed", if the
+                command validator refuses the wrapper or a setup command.
         """
+        if (
+            not isinstance(main_command_wrapper, str)
+            or not main_command_wrapper.strip()
+        ):
+            # Name the type only: a rejected value can hold a secret, and this
+            # message is not masked like the debug lines below.
+            if isinstance(main_command_wrapper, str):
+                got = "a blank string"
+            else:
+                got = type(main_command_wrapper).__name__
+            raise ValueError(
+                f"main_command_wrapper must be a non-empty command prefix, got {got}"
+            )
+
         # Create command fingerprint for deduplication
+        # The fingerprint leaves out description and is_critical: a second call
+        # that differs only in those is skipped as a duplicate. No environment
+        # calls this twice on one builder.
         command_fingerprint = hashlib.md5(
-            f"{self.environment_name}:{wrapper_command}:{str(additional_env_vars)}:{str(setup_commands)}:{main_command_wrapper}".encode()
+            f"{self.environment_name}:{str(setup_commands)}:{main_command_wrapper}".encode()
         ).hexdigest()
 
         # Check if this wrapper command has already been applied
@@ -350,79 +384,44 @@ class ExecutionEnvironmentCommandBuilder:
             self.logger.debug(
                 "Skipping duplicate wrapper command for %s: %s",
                 self.service_name,
-                (
-                    f"{wrapper_command[:50]}..."
-                    if len(wrapper_command) > 50
-                    else wrapper_command
-                ),
+                CommandSummarizer.summarize_single_command(main_command_wrapper),
             )
             return self
 
         # Mark this wrapper as applied
         self._applied_wrappers.add(command_fingerprint)
 
-        # Handle new architecture: setup commands + main command wrapper
-        if setup_commands or main_command_wrapper:
-            # Add setup commands to pre_run_cmds if provided
-            if setup_commands:
-                for i, setup_cmd in enumerate(setup_commands):
-                    self.command_builder.add_command(
-                        command=setup_cmd,
-                        description=f"{description or self.environment_name} setup {i+1}",
-                        is_multiline=True,
-                        is_critical=is_critical,
-                        environment=additional_env_vars or {},
-                    )
-                    self._wrapper_commands.append(setup_cmd)
-
-            # Write main command wrapper to wrapper file if provided
-            if main_command_wrapper:
-                wrapper_file_command = self._generate_wrapper_file_command(
-                    main_command_wrapper
-                )
+        # Add setup commands to pre_run_cmds if provided
+        if setup_commands:
+            for i, setup_cmd in enumerate(setup_commands):
                 self.command_builder.add_command(
-                    command=wrapper_file_command,
-                    description=f"Write {self.environment_name} wrapper to file",
+                    command=setup_cmd,
+                    description=f"{description or self.environment_name} setup {i+1}",
                     is_multiline=True,
                     is_critical=is_critical,
-                    environment=additional_env_vars or {},
                 )
-                self._wrapper_commands.append(wrapper_file_command)
+                self._wrapper_commands.append(setup_cmd)
 
-        else:
-            # Legacy approach: treat wrapper_command as setup command
-            wrapper_setup = self.wrapper_generator.generate_environment_wrapper(
-                self.environment_name,
-                wrapper_command,
-                self.service_name,
-                additional_env_vars,
-            )
+        # Write main command wrapper to wrapper file
+        wrapper = f'{main_command_wrapper} "$@"'
+        # The wrapper is written inside a quoted here-document, whose body the
+        # command validator reads as text, and later runs as a command: check
+        # it on its own, so that a quote it leaves open still fails setup.
+        ShellCommand(wrapper)
+        wrapper_file_command = self._generate_wrapper_file_command(wrapper)
+        self.command_builder.add_command(
+            command=wrapper_file_command,
+            description=f"Write {self.environment_name} wrapper to file",
+            is_multiline=True,
+            is_critical=is_critical,
+        )
+        self._wrapper_commands.append(wrapper_file_command)
 
-            self.command_builder.add_command(
-                command=wrapper_setup,
-                description=description
-                or f"Setup {self.environment_name} wrapper for {self.service_name}",
-                is_multiline=True,
-                is_critical=is_critical,
-                environment=additional_env_vars or {},
-            )
-
-            self._wrapper_commands.append(wrapper_setup)
-
-        # Use smart command summarization for logging
-        if main_command_wrapper:
-            self.logger.debug(
-                "Added wrapper for %s: setup commands + main wrapper: %s",
-                self.service_name,
-                main_command_wrapper,
-            )
-        else:
-            command_summary = CommandSummarizer.summarize_single_command(
-                wrapper_command
-            )
-            self.logger.debug(
-                "Added wrapper command for %s: %s", self.service_name, command_summary
-            )
+        self.logger.debug(
+            "Added wrapper for %s: setup commands + main wrapper: %s",
+            self.service_name,
+            CommandSummarizer.summarize_single_command(main_command_wrapper),
+        )
 
         return self
 
@@ -431,18 +430,24 @@ class ExecutionEnvironmentCommandBuilder:
 
         This command writes the wrapper immediately during setup phase, ensuring
         the wrapper file exists before the entrypoint script tries to read it.
+        The service has one wrapper file, so when several environments wrap the
+        same service the last one written is the one that runs; the command
+        logs a WARNING to the service's setup log when it replaces a wrapper.
 
         Args:
-            main_command_wrapper: The wrapper command to write to file
+            main_command_wrapper: The complete wrapper, ending in "$@"
 
         Returns:
             str: Command to write wrapper to file
         """
-        wrapper_file = f"/app/logs/{self.service_name}_exec_env_wrappers.txt"
+        wrapper_file = _wrapper_file(self.service_name)
 
         return f"""
 # Write {self.environment_name} wrapper to wrapper file for {self.service_name}
 echo "Writing {self.environment_name} wrapper to {wrapper_file}" >> /app/logs/{self.service_name}_exec_env_setup.log
+if [ -s {wrapper_file} ]; then
+    echo "WARNING: the {self.environment_name} wrapper replaces the wrapper already in {wrapper_file}; only the last wrapping environment runs" >> /app/logs/{self.service_name}_exec_env_setup.log
+fi
 # Use cat with EOF to properly write wrapper content with special characters
 cat > {wrapper_file} << 'EOF'
 {main_command_wrapper}
@@ -452,46 +457,6 @@ cat {wrapper_file} >> /app/logs/{self.service_name}_exec_env_setup.log 2>/dev/nu
 # Ensure wrapper file is available for entrypoint script
 ls -la {wrapper_file} >> /app/logs/{self.service_name}_exec_env_setup.log 2>/dev/null || echo "Wrapper file not found after creation" >> /app/logs/{self.service_name}_exec_env_setup.log
 """
-
-    def add_conditional_wrapper(
-        self,
-        condition: str,
-        wrapper_command: str,
-        description: Optional[str] = None,
-        fallback_message: Optional[str] = None,
-        is_critical: bool = False,
-    ) -> "ExecutionEnvironmentCommandBuilder":
-        """Add a conditional wrapper command.
-
-        Args:
-            condition: Shell condition for wrapper setup
-            wrapper_command: The wrapper command to add
-            description: Optional description of the wrapper
-            fallback_message: Optional message when condition fails
-            is_critical: Whether this wrapper is critical for the test
-
-        Returns:
-            ExecutionEnvironmentCommandBuilder: Self for method chaining
-        """
-        conditional_wrapper = self.wrapper_generator.generate_conditional_wrapper(
-            condition,
-            self.environment_name,
-            wrapper_command,
-            self.service_name,
-            fallback_message,
-        )
-
-        self.command_builder.add_command(
-            command=conditional_wrapper,
-            description=description
-            or f"Conditional {self.environment_name} wrapper for {self.service_name}",
-            is_multiline=True,
-            is_critical=is_critical,
-        )
-
-        self._wrapper_commands.append(conditional_wrapper)
-
-        return self
 
     def add_post_processing(
         self,
@@ -572,6 +537,10 @@ ls -la {wrapper_file} >> /app/logs/{self.service_name}_exec_env_setup.log 2>/dev
     def build_and_apply(self, command_modifier_callback) -> Dict[str, Any]:
         """Build all commands and apply them to the service.
 
+        When an environment set up earlier on the same service already writes
+        the service's wrapper file, a WARNING names both environments: only
+        the last wrapper written runs.
+
         Args:
             command_modifier_callback: Callback to modify service commands
 
@@ -580,11 +549,13 @@ ls -la {wrapper_file} >> /app/logs/{self.service_name}_exec_env_setup.log 2>/dev
         """
         # Process all commands
         processed_commands = self.command_builder.process_commands()
+        debug = self.logger.isEnabledFor(logging.DEBUG)
+        shown = masked_command_text(processed_commands) if debug else ""
         self.logger.debug(
             "Processing commands for service %s in environment %s: %s",
             self.service_name,
             self.environment_name,
-            processed_commands,
+            shown,
         )
         if not processed_commands:
             self.logger.warning(
@@ -612,17 +583,29 @@ ls -la {wrapper_file} >> /app/logs/{self.service_name}_exec_env_setup.log 2>/dev
             "Applying commands for service %s in environment %s: %s",
             self.service_name,
             self.environment_name,
-            processed_commands,
+            shown,
         )
 
-        self.logger.debug(
-            "Wrapper commands: %s, Post-run commands: %s",
-            wrapper_commands,
-            post_run_commands,
-        )
+        if debug:
+            self.logger.debug(
+                "Wrapper commands: %s, Post-run commands: %s",
+                masked_command_text(wrapper_commands),
+                masked_command_text(post_run_commands),
+            )
 
         # Apply wrapper commands
         if wrapper_commands:
+            # The service has one wrapper file: say at setup, as well as in
+            # the container's setup log, that this wrapper replaces another.
+            replaced = last_wrapping_environment(self.service)
+            if replaced is not None:
+                self.logger.warning(
+                    "The %s wrapper replaces the %s wrapper of service %s; "
+                    "only the last wrapping environment runs",
+                    self.environment_name,
+                    replaced,
+                    self.service_name,
+                )
             wrapper_result = command_modifier_callback(
                 self.service,
                 f"{self.environment_name}_wrapper",
@@ -666,11 +649,12 @@ ls -la {wrapper_file} >> /app/logs/{self.service_name}_exec_env_setup.log 2>/dev
             self.service.environments = {}
         self.service.environments[self.environment_name.upper()] = True
 
-        self.logger.debug(
-            "Service commands after %s modification: %s",
-            self.environment_name,
-            self.service.run_cmd,
-        )
+        if debug:
+            self.logger.debug(
+                "Service commands after %s modification: %s",
+                self.environment_name,
+                masked_command_text(self.service.run_cmd),
+            )
 
         return results
 

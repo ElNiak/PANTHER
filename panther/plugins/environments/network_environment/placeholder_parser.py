@@ -3,10 +3,14 @@
 This module provides functionality to parse and validate network placeholders
 in command templates using the format: @{service:attribute[secondary_name]:format}
 The bracketed [secondary_name] segment and the trailing :format are both optional.
+The bracket names a secondary endpoint, which carries only an IP: a resolver
+takes it on the ip attribute only, and only a resolver whose capabilities set
+secondary_endpoint_resolution true resolves one. A bracket that is empty or
+holds only whitespace names no endpoint, and its placeholder is refused.
 """
 
 import re
-from typing import Dict, List, Optional, Set
+from typing import List, Optional
 
 from panther.config.core.models.network_resolution import (
     NetworkAttribute,
@@ -29,6 +33,15 @@ class PlaceholderParser:
     # Group 3: optional secondary endpoint name (between [] after attribute)
     # Group 4: optional format suffix
 
+    # A placeholder whose bracket is empty or holds only whitespace.
+    # PLACEHOLDER_PATTERN does not match the empty one and takes the blank one.
+    # The service token is a name PlaceholderInfo accepts and the attribute is
+    # one word, so that other text, such as Perl's @{$r ? $r : []}, is left alone.
+    # The format stops at a brace, so that a search over many unclosed @{ is fast.
+    _NAMELESS_BRACKET_PATTERN = re.compile(
+        r"@\{\s*[a-zA-Z][a-zA-Z0-9_-]*\s*:\s*\w+\s*\[\s*\](?::[^{}]+)?\}"
+    )
+
     def __init__(self):
         """Initialize the placeholder parser."""
         self._valid_attributes = {attr.value for attr in NetworkAttribute}
@@ -44,7 +57,9 @@ class PlaceholderParser:
             List of parsed placeholder information
 
         Raises:
-            PlaceholderParsingException: If parsing fails
+            PlaceholderParsingException: If parsing fails, or if a placeholder's
+                bracket holds no secondary endpoint name; that refusal names
+                the placeholder.
         """
         placeholders = []
 
@@ -76,6 +91,15 @@ class PlaceholderParser:
                 str(e),
             )
 
+        nameless = self._NAMELESS_BRACKET_PATTERN.search(command_template)
+        if nameless:
+            raise PlaceholderParsingException(
+                "Empty secondary endpoint name. Remove the brackets, or name an "
+                "endpoint (on ip only, where the environment resolves one)",
+                nameless.group(0),
+                command_template,
+            )
+
         return placeholders
 
     def _create_placeholder_info(
@@ -104,7 +128,6 @@ class PlaceholderParser:
             PlaceholderParsingException: If validation fails
         """
         try:
-            # Validate attribute
             if attribute not in self._valid_attributes:
                 raise PlaceholderParsingException(
                     f"Invalid attribute '{attribute}'. Valid attributes: {', '.join(self._valid_attributes)}",
@@ -136,59 +159,11 @@ class PlaceholderParser:
                 str(e), raw_placeholder, command_template, str(e)
             )
 
-    def find_placeholder_strings(self, command_template: str) -> List[str]:
-        """Find all placeholder strings in a command template.
-
-        Args:
-            command_template: Command template to search
-
-        Returns:
-            List of placeholder strings
-        """
-        matches = self.PLACEHOLDER_PATTERN.findall(command_template)
-        return [
-            f"@{{{service}:{attribute}"
-            f"{f'[{secondary}]' if secondary else ''}"
-            f"{':' + fmt if fmt else ''}}}"
-            for service, attribute, secondary, fmt in matches
-        ]
-
-    def validate_command_template(self, command_template: str) -> Dict[str, List[str]]:
-        """Validate a command template and return validation results.
-
-        Args:
-            command_template: Command template to validate
-
-        Returns:
-            Dict with 'valid' and 'invalid' placeholder lists
-        """
-        result = {"valid": [], "invalid": []}
-
-        try:
-            placeholders = self.parse_placeholders(command_template)
-            result["valid"] = [p.raw_placeholder for p in placeholders]
-        except PlaceholderParsingException as e:
-            result["invalid"].append(e.context["resolution_context"]["placeholder"])
-
-        return result
-
-    def get_required_services(self, command_template: str) -> Set[str]:
-        """Get set of service names required by placeholders in template.
-
-        Args:
-            command_template: Command template to analyze
-
-        Returns:
-            Set of required service names
-        """
-        try:
-            placeholders = self.parse_placeholders(command_template)
-            return {p.service for p in placeholders}
-        except PlaceholderParsingException:
-            return set()
-
     def has_placeholders(self, command_template: str) -> bool:
         """Check if command template contains any placeholders.
+
+        A placeholder whose bracket holds no secondary endpoint name counts as
+        one, so that a caller goes on to parse_placeholders, which refuses it.
 
         Args:
             command_template: Command template to check
@@ -196,21 +171,7 @@ class PlaceholderParser:
         Returns:
             True if placeholders found, False otherwise
         """
-        return bool(self.PLACEHOLDER_PATTERN.search(command_template))
-
-    def replace_placeholders(
-        self, command_template: str, substitutions: Dict[str, str]
-    ) -> str:
-        """Replace placeholders in template with provided substitutions.
-
-        Args:
-            command_template: Command template with placeholders
-            substitutions: Dict mapping placeholder strings to values
-
-        Returns:
-            Command template with substitutions applied
-        """
-        result = command_template
-        for placeholder, value in substitutions.items():
-            result = result.replace(placeholder, value)
-        return result
+        return bool(
+            self.PLACEHOLDER_PATTERN.search(command_template)
+            or self._NAMELESS_BRACKET_PATTERN.search(command_template)
+        )

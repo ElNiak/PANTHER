@@ -5,8 +5,9 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 zip-safe = false
+license-files = ["LICENSE.md", "THIRD_PARTY_NOTICES.md"]
 include-package-data = true
-packages = { find = { exclude = ["docs*", "docs_src*", "tests*", "scripts*", "outputs*", "custom_output*", "__pycache__*", "site*", "*.egg-info", "*.dist-info", ".venv*", "venv*", "build*", "htmlcov*", "container-tar*", "experiment-config*", "plans*", "todos*", ".claude*", "pytest-of-*"] } }
+packages = { find = { exclude = ["docs*", "docs_src*", "tests*", "scripts*", "outputs*", "custom_output*", "__pycache__*", "site*", "*.egg-info", "*.dist-info", ".venv*", "venv*", "build*", "htmlcov*", "container-tar*", "experiment-config*", "plans*", "todos*", ".claude*", "pytest-of-*", "panther.plugins.environments.integration_example", "panther.plugins.environments.integration_example.*"] } }
 
 #  package-data definition with explicit patterns
 package-data = { panther = [
@@ -21,12 +22,7 @@ package-data = { panther = [
     "plugins/**/*.yaml",
     "**/*.jinja",
     "**/*.j2",
-    "plugins/services/tutorials/**/template/**",
-    "plugins/environments/tutorials/**/template/**",
-    "plugins/protocols/tutorials/**/template/**",
-    "plugins/services/tutorials/**/template/**/*.j2",
-    "plugins/environments/tutorials/**/template/**/*.j2",
-    "plugins/protocols/tutorials/**/template/**/*.j2",
+    "tools/plugins/*/tutorials/template/**",
     "plugins/services/iut/**",
     "plugins/services/testers/panther_ivy/ivy/**",
     "plugins/services/testers/panther_ivy/scripts/**",
@@ -47,12 +43,15 @@ package-data = { panther = [
 panther = [
     "plugins/services/testers/panther_ivy/protocol-testing/apt/test/nordsec/**",
     "plugins/services/testers/panther_ivy/submodules/**",
+    # The examples the environment plugin tutorial writes; the package search
+    # above and MANIFEST.in leave their folder out as well
+    "plugins/environments/integration_example/**",
 ]
 
 [project]
 name = "panther-net"
 version = "1.2.1"
-description = "Panther: Protocol formal Analysis and formal Network Threat Evaluation Resources"
+description = "PANTHER: Protocol Analysis and Testing Harness for Extensible Research"
 readme = "README.md"
 authors = [
     { name = "ElNiak", email = "christophe.crochet.researcher@gmail.com" },
@@ -98,6 +97,7 @@ dependencies = [
     "importlib_metadata>=6.0.0,<8.0",
     "packaging",
     "pydantic>=2.0.0,<3.0",
+    "jsonschema>=4.0.0,<5.0",
 
     # Command line interface
     "termcolor>=2.3.0,<3.0",
@@ -118,6 +118,7 @@ dependencies = [
     "plantuml>=0.3.0,<1.0",
     "scapy>=2.5.0,<3.0",
     "click>=8.0.0,<9.0",
+    "markdown-it-py>=2.2.0,<5.0",
 
     # Metrics and monitoring
     "psutil>=5.9.0,<6.0",
@@ -133,7 +134,6 @@ tests = [
     "pytest-timeout>=2.1.0,<3.0",
     "pytest-xdist>=3.3.0,<4.0",
     "pytest-docker>=3.1.0,<4.0",
-    "hypothesis",
     "selenium>=4.10.0,<5.0",
     "webdriver-manager>=4.0.0,<5.0",
 ]
@@ -151,7 +151,6 @@ lint = [
 # Documentation dependencies
 doc = [
     "mkdocs",
-    "mkdocs-material",
     "mkdocs-git-revision-date-localized-plugin",
     "markdown-callouts",
     "mkdocs-coverage",
@@ -161,7 +160,10 @@ doc = [
     "mkdocs-literate-nav",
     "mkdocs-section-index",
     "mkdocstrings[python]",
-    "mkdocstrings-python",
+    # 2.0.3 is the first release that requires griffe 2, which fires the
+    # on_package hook that prunes panther_ivy from the API docs; griffe 1.13
+    # and older fire on_package_loaded instead.
+    "mkdocstrings-python>=2.0.3",
     "mkdocs-same-dir",
     "mkdocs-mermaid2-plugin",
     "griffe-pydantic",
@@ -169,7 +171,7 @@ doc = [
     "mkdocs-material[imaging]",
 ]
 
-# Development dependencies (combines all optional deps)
+# Development dependencies (the tests, lint and doc extras, plus packaging tools)
 dev = [
     "panther-net[tests,lint,doc]",
     "twine>=4.0.0,<7.0",
@@ -187,7 +189,8 @@ security = [
 
 # Web interface (NiceGUI + PydanticForm)
 web = [
-    "nicegui>=3.0.0,<4.0",
+    # From 3.7.0 on, ui.markdown filters the HTML in a run's report
+    "nicegui>=3.7.0,<4.0",
     "uvicorn[standard]>=0.20.0,<1.0",
     "websockets>=12.0,<14.0",
 ]
@@ -204,7 +207,7 @@ repository = "https://github.com/ElNiak/PANTHER"
 documentation = "https://elniak.github.io/PANTHER/"
 ivy = "https://github.com/ElNiak/PANTHER-Ivy"
 issues = "https://github.com/ElNiak/PANTHER/issues"
-changelog = "https://github.com/ElNiak/PANTHER/blob/main/CHANGELOG.md"
+changelog = "https://github.com/ElNiak/PANTHER/blob/production/CHANGELOG.md"
 
 [project.scripts]
 panther = "panther.cli.core.main:main"
@@ -234,6 +237,13 @@ extend-exclude = '''
 )/
 '''
 
+[tool.ruff]
+# Written by the environment plugin tutorial. Git ignores it, but ruff started on
+# a folder below the root does not see that rule
+extend-exclude = [
+    "panther/plugins/environments/integration_example/communication_example.py",
+]
+
 [tool.ruff.lint]
 select = ["D"]
 
@@ -255,32 +265,6 @@ line_length = 88
 skip_gitignore = true
 skip_glob = ["panther/plugins/services/testers/panther_ivy/**/*"]
 
-[tool.pytest.ini_options]
-minversion = "7.0"
-addopts = [
-    "-ra",
-    "--strict-markers",
-    "--strict-config",
-    "--cov=panther",
-    "--cov-report=term-missing",
-    "--cov-report=html",
-    "--cov-report=xml",
-    "--cov-fail-under=70",
-]
-testpaths = ["tests"]
-markers = [
-    "unit: Unit tests (fast, no external dependencies)",
-    "integration: Integration tests (may require Docker)",
-    "e2e: End-to-end tests (full workflow tests)",
-    "property: Property-based tests using Hypothesis",
-    "requires_docker: Tests that require Docker to be running",
-    "requires_network: Tests that require network access",
-    "requires_ivy: Tests that require Ivy tester",
-    "slow: Tests that take more than 10 seconds",
-    "critical: Critical functionality tests that must pass",
-]
-filterwarnings = ["error", "ignore::UserWarning", "ignore::DeprecationWarning"]
-
 [tool.coverage.run]
 source = ["panther"]
 branch = true
@@ -291,7 +275,6 @@ omit = [
     "*/conftest.py",
     "*/__main__.py",
     "*/migrations/*",
-    "*/webapp/static/*",
     "*/metrics/*",
     "*/panther_ivy/*",
 ]

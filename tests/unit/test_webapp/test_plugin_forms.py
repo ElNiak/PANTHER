@@ -6,7 +6,6 @@ import pytest
 from pydantic import BaseModel, Field
 
 
-@pytest.mark.unit
 class TestPluginFormInfo:
     def test_get_plugin_form_info_unknown_returns_none(self):
         from panther.webapp.components.forms.plugin_forms import get_plugin_form_info
@@ -22,10 +21,13 @@ class TestPluginFormInfo:
         if info is None:
             pytest.skip("picoquic plugin not importable in test environment")
         assert info.plugin_name == "picoquic"
-        assert info.form_model is not None
-        assert "omega_config" not in info.form_model.model_fields
+        assert info.config_model is not None
+        assert "omega_config" not in info.config_model.model_fields
         assert isinstance(info.defaults, dict)
-        assert isinstance(info.id_field, str)
+        assert isinstance(info.enum_choices, dict)
+        assert isinstance(info.complex_fields, dict)
+        assert isinstance(info.description, str)
+        assert isinstance(info.supported_protocols, list)
 
     def test_enum_extraction(self):
         from panther.webapp.components.forms.plugin_forms import _extract_enum_choices
@@ -60,7 +62,6 @@ class TestPluginFormInfo:
         assert "on" in choices["status"]
 
 
-@pytest.mark.unit
 class TestListPlugins:
     def test_list_available_plugins_returns_list(self):
         from panther.webapp.components.forms.plugin_forms import list_available_plugins

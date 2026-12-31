@@ -1,8 +1,6 @@
-"""Tests for docker_compose plugin config_schema (Path α extension)."""
+"""Tests for docker_compose plugin config_schema (the auxiliary network)."""
 
 import pytest
-
-pytestmark = [pytest.mark.unit]
 
 
 def test_auxiliary_network_config_defaults():
@@ -68,7 +66,7 @@ def test_docker_compose_config_auxiliary_network_round_trip():
 
 
 # ============================================================================
-# Render-context helper tests (Path α single-IP guard + default-source-of-truth)
+# Render-context helper tests (one auxiliary IP per service + schema defaults)
 # ============================================================================
 
 
@@ -122,115 +120,105 @@ def test_auxiliary_network_render_context_raises_on_multi_secondary():
 # ============================================================================
 
 
-class _MockServiceConfig:
-    """Mock ServiceConfig for template render tests."""
+def _render_compose(tmp_path, secondary_endpoints):
+    """Render docker-compose.yml through generate_environment_services; parse it.
 
-    def __init__(
-        self, secondary_endpoints=None, ports=None, generate_new_certificates=False
-    ):
-        self.secondary_endpoints = secondary_endpoints or {}
-        self.ports = ports or []
-        self.generate_new_certificates = generate_new_certificates
-
-
-class _MockService:
-    """Minimal mock of a service-with-container-name object the template iterates over."""
-
-    def __init__(self, service_name="ivy_tester", secondary_endpoints=None):
-        self.service_name = service_name
-        self.docker_image_tag = "panther/ivy_tester:latest"
-        self.service_protocol = type("P", (), {"version": "rfc4271"})()
-        self.implementation_name = "ivy_tester"
-        self.build_mode = None
-        self.runtime_mode = "minimal"
-        self.z3_source = "local"
-        self.service_config_to_test = _MockServiceConfig(
-            secondary_endpoints=secondary_endpoints
-        )
-        self.environments = {}
-        self.volumes = []
-        self.run_cmd = {"run_cmd": {"working_dir": "/app"}}
-
-
-def test_template_renders_aux_network_for_service_with_secondary_endpoints():
-    """Service with secondary_endpoints declared -> aux network appears in render."""
+    A server and an ivy_tester are rendered; the tester declares
+    ``secondary_endpoints``. Only the entrypoint scripts and the Docker
+    builder are replaced, so the render context is the one production builds.
+    """
     from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import patch
 
     import yaml
-    from jinja2 import Environment, FileSystemLoader
 
-    template_dir = Path(
-        "panther/plugins/environments/network_environment/docker_compose/templates"
+    from panther.core.observer.management.event_manager import EventManager
+    from panther.plugins.environments.network_environment.docker_compose.config_schema import (
+        DockerComposeConfig,
     )
-    env = Environment(loader=FileSystemLoader(str(template_dir)))
-    # Register custom filters used by template
-    env.filters["regex_replace"] = lambda v, *_args, **_kw: v
-    env.filters["realpath"] = lambda v: v
-    env.filters["is_dict"] = lambda v: isinstance(v, dict)
-    template = env.get_template("docker-compose.yml.jinja")
-    rendered = template.render(
-        experiment_name="test",
-        services=[_MockService(secondary_endpoints={"bgp_c": "10.0.0.2"})],
-        any_service_has_secondary_endpoints=True,
-        aux_network_name="panther_aux_network",
-        aux_network_subnet="10.0.0.0/24",
-        log_dir="/tmp/logs",
-        output_dir="/tmp/output",
-        docker_user_mapping=None,
-        additional_param=type(
-            "AP",
-            (),
-            {
-                "computed_target_platform": "linux/amd64",
-                "docker_config": None,
-            },
-        )(),
+    from panther.plugins.environments.network_environment.docker_compose.docker_compose import (
+        DockerComposeEnvironment,
     )
-    parsed = yaml.safe_load(rendered)
-    svc_networks = parsed["services"]["ivy_tester"]["networks"]
-    assert "panther_network" in svc_networks
-    assert "panther_aux_network" in svc_networks
-    assert svc_networks["panther_aux_network"]["ipv4_address"] == "10.0.0.2"
-    assert "panther_aux_network" in parsed["networks"]
+
+    def service(name, tester, endpoints):
+        return SimpleNamespace(
+            service_name=name,
+            implementation_name="ivy_tester" if tester else "frr",
+            docker_image_tag=f"{name}:latest",
+            environments={},
+            volumes=[],
+            run_cmd={"run_cmd": {"working_dir": "/app"}},
+            is_tester=lambda: tester,
+            service_config_to_test=SimpleNamespace(
+                secondary_endpoints=endpoints,
+                ports=[],
+                generate_new_certificates=False,
+            ),
+        )
+
+    def write_entrypoint(service, paths, timestamp, script_path, template_path):
+        Path(script_path).touch()
+
+    EventManager.reset_instance()
+    try:
+        events = EventManager()
+        env = DockerComposeEnvironment(
+            env_config_to_test=DockerComposeConfig(),
+            output_dir=str(tmp_path),
+            env_type="network_environment",
+            env_sub_type="docker_compose",
+            event_manager=events,
+        )
+        env.services_managers = [
+            service("server", False, {}),
+            service("ivy_tester", True, secondary_endpoints),
+        ]
+        env.initialize(None, tmp_path, events, None)
+        env.generate_entrypoint_with_structured_args = write_entrypoint
+        with patch("panther.core.docker_builder.DockerBuilder") as builder:
+            builder.get_instance.return_value.get_target_platform.return_value = (
+                "linux/amd64"
+            )
+            env.generate_environment_services(
+                paths={
+                    "output_dir": str(tmp_path),
+                    "log_dir": str(tmp_path / "logs"),
+                    "template_dir": "t",
+                },
+                timestamp="run_timestamp",
+            )
+        return yaml.safe_load(Path(env.services_network_config_file_path).read_text())
+    finally:
+        EventManager.reset_instance()
+
+
+def test_template_renders_aux_network_for_service_with_secondary_endpoints(tmp_path):
+    """Service with secondary_endpoints declared -> aux network appears in render."""
+    parsed = _render_compose(tmp_path, {"bgp_c": "10.0.0.2"})
+
+    tester = parsed["services"]["ivy_tester"]
+    assert "panther_network" in tester["networks"]
+    assert tester["networks"]["panther_aux_network"]["ipv4_address"] == "10.0.0.2"
+    assert "panther_aux_network" not in parsed["services"]["server"]["networks"]
     assert (
         parsed["networks"]["panther_aux_network"]["ipam"]["config"][0]["subnet"]
         == "10.0.0.0/24"
     )
+    assert tester["environment"]["AUX_NETWORK_SUBNET"] == "10.0.0.0/24"
 
 
-def test_template_omits_aux_network_when_no_secondary_endpoints():
+def test_template_omits_aux_network_when_no_secondary_endpoints(tmp_path):
     """No secondary_endpoints -> no aux network in render."""
-    from pathlib import Path
-
-    import yaml
-    from jinja2 import Environment, FileSystemLoader
-
-    template_dir = Path(
-        "panther/plugins/environments/network_environment/docker_compose/templates"
+    from panther.plugins.environments.network_environment.docker_compose.config_schema import (
+        AuxiliaryNetworkConfig,
     )
-    env = Environment(loader=FileSystemLoader(str(template_dir)))
-    env.filters["regex_replace"] = lambda v, *_args, **_kw: v
-    env.filters["realpath"] = lambda v: v
-    env.filters["is_dict"] = lambda v: isinstance(v, dict)
-    template = env.get_template("docker-compose.yml.jinja")
-    rendered = template.render(
-        experiment_name="test",
-        services=[_MockService(secondary_endpoints={})],
-        any_service_has_secondary_endpoints=False,
-        aux_network_name="panther_aux_network",
-        aux_network_subnet="10.0.0.0/24",
-        log_dir="/tmp/logs",
-        output_dir="/tmp/output",
-        docker_user_mapping=None,
-        additional_param=type(
-            "AP",
-            (),
-            {
-                "computed_target_platform": "linux/amd64",
-                "docker_config": None,
-            },
-        )(),
-    )
-    parsed = yaml.safe_load(rendered)
-    assert "panther_aux_network" not in parsed["services"]["ivy_tester"]["networks"]
-    assert "panther_aux_network" not in parsed.get("networks", {})
+
+    aux_network = AuxiliaryNetworkConfig().name
+    parsed = _render_compose(tmp_path, {})
+
+    for name in ("server", "ivy_tester"):
+        assert "panther_network" in parsed["services"][name]["networks"]
+        assert aux_network not in parsed["services"][name]["networks"]
+    assert "panther_network" in parsed["networks"]
+    assert aux_network not in parsed["networks"]

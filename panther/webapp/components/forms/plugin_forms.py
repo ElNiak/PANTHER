@@ -4,7 +4,7 @@ Provides helpers that connect the PANTHER (Protocol ANalysis and Testing
 Harness for Extensible Research) decorator-based plugin registry to the
 web dashboard's form rendering layer.  The main responsibilities are:
 
-* **Plugin discovery** — ``_ensure_plugins_discovered()`` runs
+* **Plugin discovery** — ``ensure_plugins_discovered()`` runs
   ``PluginDiscovery.discover_plugins()`` once per process (thread-safe).
 * **Config class lookup** — ``_discover_config_class()`` resolves a
   plugin name to its Pydantic config model via the schema registry
@@ -43,8 +43,19 @@ _discovery_lock = threading.Lock()
 _discovery_done = False
 
 
-def _ensure_plugins_discovered():
-    """Run plugin discovery once per process; subsequent calls are no-ops."""
+def ensure_plugins_discovered() -> None:
+    """Fill the plugin and protocol registries by running plugin discovery.
+
+    Discovery imports each plugin module, so its ``@register_plugin``
+    decorator registers the plugin and its config class, and a protocol
+    module's ``@register_protocol`` registers, in a registry of its own, the
+    protocol's class and its parameter schema, when it has one. A protocol's
+    class and parameter schema are found only in the protocol registry, and
+    the config builder finds a network environment's config class only in
+    the plugin registry (the plugin config resolver also finds it by its
+    module path). The call is thread-safe and runs discovery once per
+    process: after a successful discovery, every later call returns at once.
+    """
     global _discovery_done
     if _discovery_done:
         return
@@ -94,8 +105,14 @@ class PluginFormInfo:
 
 
 # ── Plugin config class registry ─────────────────────────────────────
-# Maps lowercase plugin name -> module path for config_schema.py imports.
-# Populated lazily from _DECORATED_PLUGINS or from known paths.
+# Maps a plugin name, as given, to the config class the plugin registry gave
+# for it; a name the registry gave no class for (unknown, registered without
+# a config class, or a lookup that raised) is looked up again next time. The
+# cache is not cleared with the plugin registry: after clear_decorated_plugins
+# or restore_decorated_plugins (both mainly for testing) a cached name keeps
+# its class, also where get_config_model gives None, and _discovery_done stays
+# True; a test that clears the registry clears this cache and resets that flag
+# too.
 
 _CONFIG_CLASS_CACHE: dict[str, type[BaseModel]] = {}
 
@@ -104,7 +121,8 @@ def _discover_config_class(plugin_name: str) -> type[BaseModel] | None:
     """Try to find the Pydantic config class for a plugin by name.
 
     Uses the schema registry populated by ``@register_plugin``
-    auto-discovery.  Results are cached in ``_CONFIG_CLASS_CACHE``.
+    auto-discovery.  A class found is cached in ``_CONFIG_CLASS_CACHE``; a
+    name with none is looked up again.
 
     Args:
         plugin_name: The plugin name to resolve.
@@ -184,6 +202,9 @@ def get_plugin_form_info(plugin_name: str) -> PluginFormInfo | None:
     try:
         defaults = config_cls().model_dump(mode="json")
     except Exception:
+        logger.warning(
+            "Failed to build default config for %s", plugin_name, exc_info=True
+        )
         defaults = {}
 
     description = ""
@@ -225,7 +246,7 @@ def list_available_plugins(plugin_type: str | None = None) -> list[dict[str, str
         ``"description"``, and ``"protocols"`` (comma-separated string).
         Returns ``[]`` on any discovery or registry error.
     """
-    _ensure_plugins_discovered()
+    ensure_plugins_discovered()
 
     try:
         from panther.plugins.core.plugin_decorators import get_decorated_plugins
@@ -262,7 +283,7 @@ def get_protocol_choices() -> list[str]:
         Sorted list of unique protocol name strings (e.g.
         ``["http3", "quic"]``).  Returns ``[]`` on error.
     """
-    _ensure_plugins_discovered()
+    ensure_plugins_discovered()
     try:
         from panther.plugins.core.plugin_decorators import get_decorated_plugins
 
@@ -286,7 +307,7 @@ def get_implementation_choices(
         service_type: Filter by plugin type (``"iut"`` or ``"tester"``).
             When ``None``, returns both IUT and tester implementations.
     """
-    _ensure_plugins_discovered()
+    ensure_plugins_discovered()
     try:
         from panther.plugins.core.plugin_decorators import get_decorated_plugins
 
@@ -327,7 +348,7 @@ def get_version_choices(protocol_name: str) -> list[str]:
         List of version strings (e.g. ``["rfc9000", "rfc9001"]``).
         Returns ``[]`` on error or if the protocol is not found.
     """
-    _ensure_plugins_discovered()
+    ensure_plugins_discovered()
     try:
         from panther.plugins.core.plugin_decorators import get_protocol_versions
 

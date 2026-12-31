@@ -1,9 +1,10 @@
 """Peer-to-peer protocol plugins.
 
-Contains protocol definitions for peer-to-peer architectures:
+The place for protocol definitions of peer-to-peer architectures; none
+exists yet:
 
-- **bittorrent** – BitTorrent protocol testing
+- **bittorrent** – an empty placeholder: no protocol manager is registered yet
 
-Each sub-package registers itself via `@register_protocol()` and
-provides a `config_schema.py` with Pydantic validation.
+A sub-package registers its protocol manager with `@register_protocol()`;
+bittorrent registers none yet.
 """

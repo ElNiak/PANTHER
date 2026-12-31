@@ -12,7 +12,7 @@ Design decisions and integration patterns for the NiceGUI-based webapp.
 | **Tester** | A verification tool that checks IUT behavior (e.g., panther_ivy for formal verification). |
 | **Service** | A running process in the experiment (either an IUT or a tester), typically deployed as a Docker container. |
 | **Plugin** | A PANTHER extension that provides an IUT, tester, protocol, or environment implementation. Discovered at runtime via decorators. |
-| **Protocol** | The network protocol being tested (e.g., QUIC, HTTP/3). Each service declares its protocol name, version, and role (server/client/peer). |
+| **Protocol** | The network protocol being tested (e.g., QUIC, BGP). Each service declares its protocol name, version, and role (server/client/peer). |
 | **Network Environment** | The infrastructure layer for an experiment: Docker Compose (containers on a shared network), Shadow (network simulation), or localhost. |
 | **EventManager** | PANTHER's central event bus. All experiment lifecycle events (test started, service crashed, metrics collected) flow through it. |
 | **Observer** | A subscriber to EventManager events. The webapp's WebObserver bridges these events to browser components. |
@@ -67,7 +67,7 @@ form.set_value({"level": "DEBUG"})
 - Recursive nested BaseModel rendering (expansion panels, cards, or flat)
 - Enum fields rendered as dropdowns
 - Optional[BaseModel] fields with toggle switches
-- Dict[str, str], Dict[str, BaseModel], List[BaseModel] via specialized widgets
+- Dict[str, str], a bare dict whose default is a non-empty mapping of text to text, Dict[str, BaseModel], List[BaseModel] via specialized widgets
 - `json_schema_extra` metadata drives UI hints (widget_type, advanced, category)
 - Validation through Pydantic with graceful fallback
 
@@ -100,7 +100,7 @@ pages/experiments.py
 | ConfigService     | ConfigurationLoader, deep_merge (PANTHER's YAML loading and merge utilities) | Load/save/validate experiment YAML configs with path safety |
 | ResultsService    | Filesystem (`outputs/` directory) | Browse past experiment results, parse logs, extract metrics for charts |
 
-Stateless services (ConfigService, PluginService, ResultsService) are instantiated per-page-load. ExperimentService is a module-level singleton accessed via `get_experiment_service()`.
+ConfigService, PluginService and ResultsService are instantiated per page load (the topology API routes also build a ConfigService per request), except the one PluginService the topology service shares, which keeps its plugin list for the whole process. ExperimentService is a module-level singleton accessed via `get_experiment_service()`.
 
 **Data flow through the service layer:**
 
@@ -117,35 +117,36 @@ Stateless services (ConfigService, PluginService, ResultsService) are instantiat
 **Threading model:**
 - **Main thread**: NiceGUI's asyncio event loop. All UI code runs here. Never block this thread.
 - **Background thread**: Experiment execution runs via `asyncio.to_thread()` in `ExperimentService.run_experiment()`. The `ExperimentManager.run_tests()` call is blocking and can run for minutes.
-- **Thread bridge**: `WebObserver.update_gui()` is called from the background thread. It iterates a copy of the subscription list (`list(self._subscriptions)`) under a lock to avoid race conditions. NiceGUI auto-pushes state changes to the browser over its WebSocket.
+- **Thread bridge**: `WebObserver.on_event()` is called from the background thread. It copies the subscription list (`list(self._subscriptions)`) under a lock and iterates the copy, to avoid race conditions. NiceGUI auto-pushes state changes to the browser over its WebSocket.
 
 **Service composition:**
-- **ConfigService**: Stateless. Load/validate/save YAML configs. Used by the config builder page and experiment launch.
-- **ExperimentService**: Singleton (via `get_experiment_service()`). Manages experiment lifecycle, holds log buffer and status across page navigations. The only stateful service.
-- **ResultsService**: Stateless. Reads from the `outputs/` filesystem. Used by the results and analysis pages.
-- **PluginService**: Stateless. Wraps `PluginManager` for plugin discovery. Used by the plugins page and config builder (for implementation dropdowns).
+- **ConfigService**: Stateless. Load/validate/save YAML configs. Used by the config builder page, the experiment page (to list configs), the topology page and the topology API routes.
+- **ExperimentService**: Singleton (via `get_experiment_service()`). Manages experiment lifecycle, holds log buffer and status across page navigations.
+- **ResultsService**: Reads from the `outputs/` filesystem and keeps a per-instance cache of the experiment summaries it has collected through StatusCollector, each kept until a file or folder of the run changes, which is looked for once each time the run's window is opened; the summary files it reads are read again on each call. A status it works out from a run's logs is kept for the whole process, until the report's size or one of its times changes, or those of a file or folder that could not be read. Each folder and file of a run is looked at on its own; `unread_paths()` names those that could not be read, and the page shows them. Used by the dashboard and the results page.
+- **PluginService**: Wraps `PluginManager` for plugin discovery and caches the plugin list per instance. Used by the dashboard, the plugins page and the topology service (one shared instance, kept for the whole process).
 
-Services do not call each other. Pages compose them: e.g., the experiment page uses both `ConfigService` (to validate before launch) and `ExperimentService` (to run).
+Services do not call each other, with one exception: `TopologyService` (`services/topology_service.py`, which turns a loaded config into the topology graph) lists and looks up plugins through a PluginService, by default the shared one above. Pages compose them: e.g., the experiment page uses both `ConfigService` (to list the configs) and `ExperimentService` (to run one, which validates it through `ConfigurationManager` in its worker thread).
 
 ### Page Architecture
 
-Each page is a Python function decorated with `@ui.page('/path')`. NiceGUI calls the function on navigation and builds the UI using component calls:
+Each page is a Python function decorated with `@ui.page('/path')` in `create_app()`. NiceGUI calls the function on navigation; it draws the shared layout, then calls the page module's `content()`, which builds the UI using component calls:
 
 ```python
-# pages/plugins.py
-from nicegui import ui
+# app.py, in create_app()
+@ui.page("/plugins")
+def plugins_page():
+    create_layout("Plugins")        # shared sidebar + header
+    plugins.content()
 
-def register(plugin_service):
-    @ui.page('/plugins')
-    def plugins_page():
-        with layout():              # shared sidebar + header
-            ui.label('Installed Plugins').classes('text-h4')
-            plugins = plugin_service.list_all()
-            with ui.table(columns=[...], rows=plugins):
-                pass
+# pages/plugins.py, simplified
+def content():
+    plugin_svc = PluginService()
+    plugins = plugin_svc.list_plugins()
+    ui.label("Registered Plugins").classes("text-h5 q-mb-md")
+    ...
 ```
 
-No template engine, no HTML, no JavaScript. The UI is declared in Python and NiceGUI translates it to Vue/Quasar components over a WebSocket.
+No template engine and no JavaScript build step. The UI is declared in Python and NiceGUI translates it to Vue/Quasar components over a WebSocket.
 
 ### Real-Time Updates: WebObserver
 
@@ -158,7 +159,7 @@ batching on top to prevent UI flooding.
 
 PANTHER's observer system (`IObserver` -> `on_event(BaseEvent)`) is the integration point for live updates.
 
-The webapp defines a `WebObserver` that subclasses `GUIObserver` (`panther/core/observer/impl/gui_observer.py`):
+The webapp defines a `WebObserver` (`panther/webapp/infra/web_observer.py`) that implements `IObserver` (`panther/core/observer/base/observer_interface.py`):
 
 ```python
 # Simplified for illustration; see panther/webapp/infra/web_observer.py for the full API.
@@ -178,9 +179,9 @@ sub = observer.subscribe(
 observer.unsubscribe(sub)  # remove by Subscription handle
 ```
 
-When an experiment runs, the `WebObserver` is registered with `EventManager`. Every event flows through `on_event()` -> `update_gui()` -> subscribed NiceGUI components. NiceGUI auto-pushes state changes over its WebSocket, so the browser updates immediately.
+When an experiment runs, the `WebObserver` is registered with `EventManager`. Every event flows through `on_event()` -> `_dispatch_to_subscribers()` -> subscribed NiceGUI components. NiceGUI auto-pushes state changes over its WebSocket, so the browser updates immediately.
 
-`GUIObserver` provides built-in:
+`WebObserver` also provides:
 - Event history tracking (`get_event_history()`, max 1000 events)
 - GUI state dict (`get_gui_state()` with counters and timestamps per event type)
 - Automatic `_update_gui_state()` on every event
@@ -201,8 +202,9 @@ def handle_event(event: BaseEvent):
     if event_type == "test.completed":
         update_test_progress(event)     # NiceGUI auto-pushes via WebSocket
 
-# 3. Unsubscribe on client disconnect (prevent stale callbacks)
-client.on_disconnect(
+# 3. Unsubscribe when the client is deleted (prevent stale callbacks), not in
+#    on_disconnect: the same tab can come back to a client that lost its connection
+client.on_delete(
     lambda: experiment_svc.web_observer.unsubscribe(sub)
 )
 ```
@@ -221,17 +223,17 @@ The config builder page has two panels:
 2. **Right: YAML preview** -- live display updated from form changes via a periodic timer
 
 **Sync directions:**
-- **Forms -> YAML** (automatic): A timer periodically collects form values and updates the YAML preview.
-- **YAML/file -> Forms** (on import/load): Users can import YAML text or load a config file, which populates forms via `_populate_forms_from_dict()`.
+- **Forms -> YAML** (automatic): A timer periodically collects form values and updates the YAML preview. It keeps the top-level keys of the last loaded config that no form models (`features:`, say), merged under the forms' sections by `keep_unmodelled_keys()`, so they survive the sync and a later Save. A section a form models always comes from the form.
+- **YAML/file -> Forms** (on import/load): Users can import YAML text or load a config file, which populates forms via `_populate_forms_from_dict()`. The page writes the YAML editor and keeps the parsed config for the sync only once the forms took it: a load that fails writes neither the failed file into the editor nor its keys into the kept keys, which stay the previous load's. The next timer tick then syncs the forms as the failed load left them, which may be partly filled from the failed file.
 
 ```
-Form field change -> timer -> model.model_dump() -> yaml.dump() -> YAML preview
+Form field change -> timer -> form.get_value() -> keep_unmodelled_keys() -> yaml.dump() -> YAML preview
 Import/Load YAML  -> parse -> _populate_forms_from_dict() -> form.set_value()
 ```
 
 ### Config Model Hierarchy
 
-The Pydantic models form a tree that maps directly to the YAML structure. Understanding this hierarchy is essential for the config builder and topology editor.
+The Pydantic models form a tree that maps directly to the YAML structure. Understanding this hierarchy is essential for the config builder and the topology view.
 
 ```
 ExperimentConfig                          # Top-level: one YAML file
@@ -239,7 +241,7 @@ ExperimentConfig                          # Top-level: one YAML file
 └── tests: List[TestConfig]               # Each test = independent scenario
     ├── name: str                         # Test identifier
     ├── network_environment: NetworkEnvironmentConfig
-    │   └── type: str                     # "docker_compose" | "shadow" | "localhost"
+    │   └── type: str                     # "docker_compose" | "shadow_ns" | "localhost_single_container"
     ├── execution_environment: List[ExecutionEnvironmentConfig]
     ├── services: Dict[str, ServiceConfig]    # Key = service name (= container name)
     │   ├── implementation: ImplementationConfig
@@ -252,24 +254,25 @@ ExperimentConfig                          # Top-level: one YAML file
     │   │   └── target: Optional[str]     # References another services dict key
     │   ├── network: Optional[NetworkConfig]  # interface, port, host
     │   └── depends_on: List[str]         # Startup ordering
-    ├── steps: StepsConfig                # pre_commands, wait, post_commands
-    └── iterations: int                   # How many times to repeat
+    ├── steps: StepsConfig                # pre_commands, wait, wait_overrun_warning, post_commands
+    └── iterations: int                   # How many times the whole test runs (1 = once)
 ```
 
-**Graph-relevant fields** (for the topology editor):
+**Graph-relevant fields** (for the topology view):
 
 | Config field | Graph concept | Notes |
 |-------------|--------------|-------|
 | `TestConfig` | Independent subgraph/group | Each test is a separate topology |
 | `TestConfig.services[key]` | Node (key = label) | Dict key = Docker container name |
-| `ImplementationType` | Node category (color/shape) | IUT = green, Tester = orange |
-| `ProtocolConfig.role` | Node role badge | server/client/peer |
+| `ImplementationType` | Node category (color) | IUT = green, Tester = blue |
+| `ProtocolConfig.role` | Node shape | server = circle, client = rounded rectangle |
 | `ProtocolConfig.target` | Directed edge (source→target) | Client points to server |
-| `ProtocolConfig.name` + `version` | Edge label | e.g., "quic / rfc9000" |
-| `NetworkEnvironmentConfig.type` | Group property or background | docker_compose, shadow, localhost |
-| `ServiceConfig.depends_on` | Dashed dependency edge | Startup ordering |
+| `ProtocolConfig.name` | Edge label | the name in upper case, e.g., "QUIC"; shown in a graph of at most 4 edges |
+| `NetworkEnvironmentConfig.type` | Chip above the graph (no group or background is drawn) | The network-environment plugin's name: docker_compose, shadow_ns, localhost_single_container |
+| shadow_ns `network` block | Summary chip in a test's per-test header | The graph Shadow runs: the default one-node graph with its latency, jitter and packet loss (the schema's defaults when unset), a declared graph's node and edge counts, or the `1_gbit_switch` |
+| `ServiceConfig.depends_on` | Not drawn | Startup ordering |
 
-These mapping rules are invariant regardless of which graph approach is chosen for the topology editor. The conversion logic between graph and config models is the core thesis contribution — see "Topology Design Reference" below for research context.
+The topology view (`/topology`) reads these fields one way: `TopologyService` turns a loaded config into graph data and `TopologyRenderer` draws it with NiceGUI's ECharts element, as one overview of every test or one graph per test. The view is read-only: it never writes a config, and a node click opens that service in the Config Builder, where it is edited. "Visual Topology Editor" below keeps the design notes for an editor that would also turn a graph back into a config, which is not built.
 
 **Source files:** `panther/config/core/models/experiment.py`, `panther/config/core/models/service.py`
 
@@ -280,12 +283,14 @@ These mapping rules are invariant regardless of which graph approach is chosen f
 ```python
 async def run_experiment(self, config_path):
     def _run():
-        manager = ExperimentManager(
+        with ExperimentManager(  # Leaving the block cleans the experiment up
             global_config=global_config,
-            experiment_name=config_dict.get("name", "web_experiment"),
-        )
-        success = manager.run_tests()
-        ...
+            experiment_name=(config_dict.get("metadata") or {}).get("name")
+            or "web_experiment",
+        ) as manager:
+            manager.initialize_experiments(experiment_config)
+            success = manager.run_tests()
+            ...
     await asyncio.to_thread(_run)
 ```
 
@@ -312,7 +317,7 @@ outputs/<experiment_date_name>/
     analysis/
       analysis_results.json           # Tester pass/fail results
       service_health.json             # Per-service health data
-  metrics*.json                       # Resource metrics
+  metrics/metrics.json                # Resource metrics (the Metrics tab reads it)
 ```
 
 Use `StatusCollector(experiment_dir).collect_experiment_summary()` to build an `ExperimentSummary` from any experiment directory.
@@ -320,10 +325,9 @@ Use `StatusCollector(experiment_dir).collect_experiment_summary()` to build an `
 ### Analysis Dashboard: ECharts
 
 NiceGUI has built-in ECharts support via `ui.echart()`. The analysis dashboard uses:
-- **Pie charts**: pass/fail/skip/timeout distribution per experiment
-- **Bar charts**: test duration comparison
-- **Line charts**: metrics over time (from `metrics*.json`)
-- **Comparison tables**: side-by-side experiment results
+- **Pie chart**: the errors of an experiment by category
+- **Bar charts**: the durations of an experiment's tests and of its phases
+- **Line chart**: CPU and memory use over time, which `MetricsDataLoader` reads from each experiment's `metrics/metrics.json`
 
 ```python
 ui.echart({
@@ -336,11 +340,14 @@ ui.echart({
 ### Visual Topology Editor
 
 Protocol testing experiments are inherently graph-structured: services (nodes)
-communicate via protocols (edges) within network environments (groups). A visual
-editor makes this structure explicit. The topology editor is the **core thesis
-contribution**.
+communicate via protocols (edges) within network environments (groups). What is
+built today is the read-only topology view (`pages/topology.py`,
+`components/topology/topology_renderer.py`): it draws a loaded config with
+`ui.echart()`'s Graph type (approach 3's read-only sub-option below) and edits
+nothing. A visual editor, which would also turn an edited graph back into a
+config, is not built; the notes below are its design reference.
 
-The developer evaluates at least 3 visualization approaches and implements one:
+An editor would evaluate at least 3 visualization approaches and implement one:
 
 1. **vis.js Network** — Mature JS graph library with built-in physics and manipulation
    API. Requires CDN + JavaScript bridge.
@@ -351,10 +358,10 @@ The developer evaluates at least 3 visualization approaches and implements one:
    implementation. Sub-options include SVG + custom JS for full editing, or
    `ui.echart()` Graph type for read-only visualization with force-directed layout.
 
-The evaluation criteria, methodology, and final recommendation are the developer's
-to define. This comparison becomes an analytical thesis chapter.
+None of them has been chosen for an editor.
 
-**Graph-relevant config fields** (see "Config Model Hierarchy" above for the full tree):
+**An editor's intended mapping of config fields** (design notes, not what the view
+draws; see "Config Model Hierarchy" above for the full tree and the view's mapping):
 
 | Config field | Graph concept |
 |-------------|--------------|
@@ -365,16 +372,16 @@ to define. This comparison becomes an analytical thesis chapter.
 | `NetworkEnvironmentConfig.type` | Group property |
 | `ServiceConfig.depends_on` | Dependency edge |
 
-### UX Improvements (Parallel with Topology)
+### UX Improvements (planned)
 
-During topology implementation, the developer also improves the overall webapp UX:
+Alongside a topology editor, the webapp UX could also improve:
 
 - **Breadcrumbs**: All pages get breadcrumb navigation (e.g., Config > Test 1 > picoquic)
 - **Workflow stepper**: Progress indicator showing Config → Topology → Launch → Results
 - **"Next Step" buttons**: Contextual navigation between pages
 - **Structured JSON viewer**: Replace raw JSON display with collapsible syntax-highlighted trees
 - **Deep-links**: Results link back to the config that produced them
-- **Polishing**: The scaffold is functional; remaining work involves edge-case handling, error message refinement, and responsive layout optimization.
+- **Polishing**: Edge-case handling, error message refinement, and responsive layout optimization.
 
 ### Stretch Goals (Priority Order)
 
@@ -382,8 +389,6 @@ During topology implementation, the developer also improves the overall webapp U
 2. **Conformance matrix**: IUT × Test pass/fail grid aggregated across experiments
 3. **Batch comparison**: Same test across multiple IUTs, side-by-side results
 4. **Export for papers**: Charts/tables as CSV, LaTeX, SVG
-
-See `TASKS.md` for full details and timeline.
 
 ## Other Features Considered but HARD
 

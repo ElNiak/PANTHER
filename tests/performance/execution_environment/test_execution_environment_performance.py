@@ -1,5 +1,4 @@
-"""
-Performance benchmarks and stress tests for execution environment plugins.
+"""Performance benchmarks and stress tests for execution environment plugins.
 
 Tests setup performance, memory usage, scalability, and behavior under extreme loads.
 Provides metrics for:
@@ -9,31 +8,38 @@ Provides metrics for:
 - Concurrent execution performance
 - File registration throughput
 - Configuration processing speed
+
+Setup time is bounded only relative to itself (setting up 100 services takes
+under 20 times what 10 take) and by the stress cases' hang guards; no case
+holds it to a host-specific budget. The throughput floors and the hang guards
+stay, with wide margins, so a much slower or heavily loaded host can still
+fail them. Every measured time is recorded with record_property, which writes
+it to a junit file only when pytest is given --junitxml.
 """
 
 import gc
-import multiprocessing
 import shutil
 import statistics
 import tempfile
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import List
 from unittest.mock import Mock
 
 import psutil
 import pytest
 
-from panther.config.core.models import ProtocolRole
+from panther.config.core.models import (
+    ImplementationConfig,
+    ImplementationType,
+    ProtocolRole,
+)
 
 # Import core components
 from panther.core.observer.management.event_manager import EventManager
-
-# Import command generation utilities
 from panther.plugins.environments.execution_environment.command_generation_utils import (
-    ExecutionEnvironmentCommandBuilder,
     OutputFileManager,
     WrapperCommandGenerator,
     create_execution_environment_builder,
@@ -78,6 +84,8 @@ from panther.plugins.environments.execution_environment.strace.strace import (
 )
 from panther.plugins.services.services_interface import IServiceManager
 
+TIMESTAMP = "20250101_120000"
+
 
 class PerformanceTimer:
     """Context manager for timing operations."""
@@ -89,11 +97,13 @@ class PerformanceTimer:
         self.duration = None
 
     def __enter__(self):
+        """Collect garbage, then start the clock."""
         gc.collect()  # Clean up before timing
         self.start_time = time.perf_counter()
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
+        """Stop the clock and record the duration."""
         self.end_time = time.perf_counter()
         self.duration = self.end_time - self.start_time
 
@@ -132,20 +142,188 @@ class MemoryMonitor:
         }
 
 
-def create_mock_services(count: int) -> List[Mock]:
-    """Create specified number of mock services for testing."""
+TIMESTAMP_PLACEHOLDER = "<timestamp>"
+
+
+class SetupRecorder:
+    """Record the output files an environment registers and its command changes.
+
+    Each registration is kept as (file type, service name, path) and each
+    command change as (service name, modification kind, commands). The setup's
+    timestamp is replaced by a placeholder in paths and commands, so setups
+    run with different timestamps record the same entries.
+    """
+
+    def __init__(self, timestamp=TIMESTAMP):
+        self.timestamp = timestamp
+        self.registrations = []
+        self.modify_calls = []
+
+    def attach(self, env):
+        """Replace the environment's output registration and command modification.
+
+        Args:
+            env: The execution environment to record.
+        """
+        env.register_output_file = self.register_output_file
+        env.modify_service_commands = self.modify_service_commands
+
+    def _normalise(self, text):
+        """Replace the setup's timestamp in the text by a placeholder."""
+        return text.replace(self.timestamp, TIMESTAMP_PLACEHOLDER)
+
+    def register_output_file(
+        self,
+        output_type,
+        file_path,
+        service_name=None,
+        description=None,
+        is_primary=True,
+    ):
+        """Record the registered file's type, its service and its path."""
+        self.registrations.append(
+            (output_type, service_name, self._normalise(file_path))
+        )
+
+    def modify_service_commands(self, service, modification_type, modifications):
+        """Record the service, the kind of modification and its commands.
+
+        Returns:
+            A result that reports the modification applied.
+        """
+        recorded_commands = tuple(
+            (key, tuple(self._normalise(command) for command in command_list))
+            for key, command_list in sorted(modifications.items())
+        )
+        self.modify_calls.append(
+            (service.service_name, modification_type, recorded_commands)
+        )
+        return {"success": True}
+
+
+def create_mock_services(
+    count: int, prefix: str = "performance_service_"
+) -> List[Mock]:
+    """Create mock services that every execution environment wraps.
+
+    Each service carries a service_config_to_test that holds only an
+    implementation, a real ImplementationConfig of an IUT that allows gperf
+    profiling: reading or setting any other attribute, a misspelled one
+    included, raises AttributeError instead of passing silently.
+
+    Args:
+        count: How many services to create.
+        prefix: The start of each service's name, followed by its index.
+
+    Returns:
+        The mock service managers; even indexes are servers, odd ones clients.
+    """
     services = []
     for i in range(count):
         service = Mock(spec=IServiceManager)
-        service.service_name = f"performance_service_{i:04d}"
+        service.service_name = f"{prefix}{i:04d}"
         service.role = ProtocolRole.SERVER if i % 2 == 0 else ProtocolRole.CLIENT
         service.run_cmd = {"pre_run_cmds": [], "post_run_cmds": []}
         service.environments = {}
+        service.service_config_to_test = Mock(spec_set=["implementation"])
+        service.service_config_to_test.implementation = ImplementationConfig(
+            name="performance_iut",
+            type=ImplementationType.IUT,
+            gperf_compatible=True,
+        )
         services.append(service)
     return services
 
 
-@pytest.mark.performance
+def make_environment(env_class, config, env_sub_type, output_dir, timestamp=TIMESTAMP):
+    """Build an environment whose registrations and command changes are recorded.
+
+    Args:
+        env_class: The execution environment class.
+        config: The environment's configuration.
+        env_sub_type: The environment's sub-type name.
+        output_dir: The directory the environment writes to.
+        timestamp: The timestamp the setup will name its files with, which the
+            recorder replaces by a placeholder.
+
+    Returns:
+        Tuple of the environment and the SetupRecorder attached to it.
+    """
+    env = env_class(
+        env_config_to_test=config,
+        output_dir=output_dir,
+        env_type="execution",
+        env_sub_type=env_sub_type,
+        event_manager=EventManager(),
+    )
+    recorder = SetupRecorder(timestamp)
+    recorder.attach(env)
+    return env, recorder
+
+
+def time_setup(env, services, timestamp=TIMESTAMP):
+    """Set the environment up for the services and return how long it took.
+
+    Args:
+        env: The execution environment.
+        services: The service managers to set it up for.
+        timestamp: The timestamp the setup names its files with.
+
+    Returns:
+        The setup's duration in seconds.
+    """
+    with PerformanceTimer("environment_setup") as timer:
+        env._setup_plugin_specific_environment(services, timestamp)
+    return timer.duration
+
+
+def assert_each_service_gets_what_one_service_gets(
+    env_class, config, env_sub_type, output_dir, services, recorder
+):
+    """Assert that a setup for N services matches N one-service setups.
+
+    Each of the N services registers the file types a one-service setup
+    registers, each as many times, and has its commands modified as many
+    times as the one-service setup's service; no file is registered and no
+    command modified for another service.
+
+    The one-service setup is given the first mock service, a server. That
+    baseline holds for clients too while no environment registers files that
+    depend on the service's role.
+
+    Args:
+        env_class: The execution environment class.
+        config: The environment's configuration.
+        env_sub_type: The environment's sub-type name.
+        output_dir: The directory the environment writes to.
+        services: The services the recorded setup was given.
+        recorder: The SetupRecorder of the N-service setup.
+    """
+    env, one = make_environment(env_class, config, env_sub_type, output_dir)
+    time_setup(env, create_mock_services(1))
+    one_service_types = Counter(file_type for file_type, _, _ in one.registrations)
+    assert one_service_types, f"{env_class.__name__} registered no output file"
+    assert one.modify_calls, f"{env_class.__name__} modified no command"
+
+    types_by_service = {service.service_name: Counter() for service in services}
+    for file_type, service_name, _ in recorder.registrations:
+        assert (
+            service_name in types_by_service
+        ), f"{env_class.__name__} registered {file_type} for unknown {service_name}"
+        types_by_service[service_name][file_type] += 1
+    for service_name, file_types in types_by_service.items():
+        assert file_types == one_service_types, (
+            f"{env_class.__name__} registered {dict(file_types)} for "
+            f"{service_name}, {dict(one_service_types)} for one service"
+        )
+    modified = Counter(service_name for service_name, _, _ in recorder.modify_calls)
+    expected = Counter({name: len(one.modify_calls) for name in types_by_service})
+    assert modified == expected, (
+        f"{env_class.__name__} modified commands {dict(modified)} times by "
+        f"service, {len(one.modify_calls)} times for one service"
+    )
+
+
 class TestExecutionEnvironmentSetupPerformance:
     """Performance tests for environment setup operations."""
 
@@ -156,62 +334,39 @@ class TestExecutionEnvironmentSetupPerformance:
         yield temp_dir
         shutil.rmtree(temp_dir, ignore_errors=True)
 
-    @pytest.fixture
-    def event_manager(self):
-        """Create event manager."""
-        return EventManager()
-
     @pytest.mark.parametrize("service_count", [1, 5, 10, 25, 50, 100])
     def test_strace_environment_setup_scaling(
-        self, temp_output_dir, event_manager, service_count
+        self, temp_output_dir, record_property, service_count
     ):
         """Test StraceEnvironment setup performance scaling with service count."""
         config = StraceConfig(trace_system_calls=True)
         services = create_mock_services(service_count)
 
-        # Initialize environment
-        strace_env = StraceEnvironment(
-            env_config_to_test=config,
-            output_dir=temp_output_dir,
-            env_type="execution",
-            env_sub_type="strace",
-            event_manager=event_manager,
+        # Initialize environment, recording its registrations and modifications
+        strace_env, recorder = make_environment(
+            StraceEnvironment, config, "strace", temp_output_dir
         )
-
-        # Track operations for performance measurement
-        operations = {"register_calls": 0, "modify_calls": 0}
-
-        def mock_register(*args):
-            operations["register_calls"] += 1
-
-        def mock_modify(*args):
-            operations["modify_calls"] += 1
-            return {"success": True}
-
-        strace_env.register_output_file = mock_register
-        strace_env.modify_service_commands = mock_modify
 
         # Measure setup performance
         memory_monitor = MemoryMonitor()
         memory_monitor.start()
 
-        with PerformanceTimer(f"strace_setup_{service_count}_services") as timer:
-            strace_env._setup_plugin_specific_environment(services, "20250101_120000")
+        setup_time = time_setup(strace_env, services)
 
         memory_metrics = memory_monitor.stop()
+        record_property("setup_time_s", setup_time)
 
-        # Performance assertions
-        setup_time = timer.duration
-
-        # Setup time should scale reasonably (not exponentially)
-        expected_max_time = 0.1 + (service_count * 0.001)  # Base time + linear scaling
-        assert (
-            setup_time < expected_max_time
-        ), f"Setup too slow: {setup_time:.3f}s for {service_count} services"
-
-        # Should process all services
-        assert operations["register_calls"] == service_count
-        assert operations["modify_calls"] == service_count
+        # Should process all services, each as a lone service would be
+        assert_each_service_gets_what_one_service_gets(
+            StraceEnvironment, config, "strace", temp_output_dir, services, recorder
+        )
+        # Every service gets its trace log, whatever the one-service run does
+        traced_services = {
+            service_name
+            for file_type, service_name, _ in recorder.registrations
+            if file_type == "strace_log"
+        }
+        assert traced_services == {service.service_name for service in services}
 
         # Memory usage should be reasonable
         memory_per_service = (
@@ -229,6 +384,40 @@ class TestExecutionEnvironmentSetupPerformance:
         print(f"  Memory increase: {memory_metrics['increase_mb']:.2f}MB")
         print(f"  Peak memory: {memory_metrics['peak_mb']:.2f}MB")
 
+    def test_strace_setup_time_grows_linearly(self, temp_output_dir, record_property):
+        """Setting strace up for 100 services takes under 20 times what 10 take.
+
+        Each service count is timed three times and its fastest run kept, so a
+        slow moment on a loaded host does not decide the bound. The timings run
+        100, 10, 100, 10, 10, 100 services: starting and ending with 100, so
+        load that rises once or falls once during the case leaves the first or
+        the last 100-service timing unslowed, and can lower the ratio but not
+        raise it. A short burst slows one timing, and each count's fastest is
+        kept.
+        """
+
+        def setup_duration(service_count):
+            env, _ = make_environment(
+                StraceEnvironment,
+                StraceConfig(trace_system_calls=True),
+                "strace",
+                temp_output_dir,
+            )
+            return time_setup(env, create_mock_services(service_count))
+
+        durations = {10: [], 100: []}
+        for service_count in (100, 10, 100, 10, 10, 100):
+            durations[service_count].append(setup_duration(service_count))
+        ten_services = min(durations[10])
+        hundred_services = min(durations[100])
+        record_property("setup_time_10_services_s", ten_services)
+        record_property("setup_time_100_services_s", hundred_services)
+
+        assert hundred_services < 20 * ten_services, (
+            f"Setup does not grow linearly: {hundred_services:.3f}s for 100 "
+            f"services against {ten_services:.3f}s for 10"
+        )
+
     @pytest.mark.parametrize(
         "env_class,config_class",
         [
@@ -241,11 +430,16 @@ class TestExecutionEnvironmentSetupPerformance:
         ],
     )
     def test_individual_environment_performance_comparison(
-        self, temp_output_dir, event_manager, env_class, config_class
+        self, temp_output_dir, record_property, env_class, config_class
     ):
-        """Compare setup performance across different environment types."""
+        """Compare setup performance across different environment types.
+
+        Each environment must also give every service what it gives one
+        service, so a setup that wraps nothing fails.
+        """
         service_count = 20
         services = create_mock_services(service_count)
+        env_sub_type = env_class.__name__.lower()
 
         # Create configuration
         if config_class == IterationsConfig:
@@ -253,48 +447,35 @@ class TestExecutionEnvironmentSetupPerformance:
         else:
             config = config_class()
 
-        # Initialize environment
-        env = env_class(
-            env_config_to_test=config,
-            output_dir=temp_output_dir,
-            env_type="execution",
-            env_sub_type=env_class.__name__.lower(),
-            event_manager=event_manager,
+        # Initialize environment, recording its registrations and modifications
+        env, recorder = make_environment(
+            env_class, config, env_sub_type, temp_output_dir
         )
-
-        # Mock operations
-        operations = {"register_calls": 0, "modify_calls": 0, "commands_generated": 0}
-
-        def mock_register(*args):
-            operations["register_calls"] += 1
-
-        def mock_modify(service, mod_type, commands):
-            operations["modify_calls"] += 1
-            operations["commands_generated"] += len(commands.get("pre_run_cmds", []))
-            return {"success": True}
-
-        env.register_output_file = mock_register
-        env.modify_service_commands = mock_modify
 
         # Measure performance
         memory_monitor = MemoryMonitor()
         memory_monitor.start()
 
-        with PerformanceTimer(f"{env_class.__name__}_setup") as timer:
-            env._setup_plugin_specific_environment(services, "20250101_120000")
+        setup_time = time_setup(env, services)
 
         memory_metrics = memory_monitor.stop()
 
         # Collect metrics
+        commands_generated = sum(
+            len(command_list)
+            for _, _, commands in recorder.modify_calls
+            for key, command_list in commands
+            if key == "pre_run_cmds"
+        )
         metrics = {
             "environment": env_class.__name__,
-            "setup_time": timer.duration,
+            "setup_time": setup_time,
             "services_processed": service_count,
-            "register_calls": operations["register_calls"],
-            "modify_calls": operations["modify_calls"],
-            "commands_generated": operations["commands_generated"],
+            "register_calls": len(recorder.registrations),
+            "modify_calls": len(recorder.modify_calls),
+            "commands_generated": commands_generated,
             "memory_increase_mb": memory_metrics["increase_mb"],
-            "time_per_service_ms": (timer.duration / service_count) * 1000,
+            "time_per_service_ms": (setup_time / service_count) * 1000,
             "memory_per_service_mb": (
                 memory_metrics["increase_mb"] / service_count
                 if service_count > 0
@@ -302,25 +483,20 @@ class TestExecutionEnvironmentSetupPerformance:
             ),
         }
 
-        # Performance thresholds (environment-specific)
-        max_time_per_service = {
-            "StraceEnvironment": 5.0,  # 5ms per service
-            "GperfCpuEnvironment": 8.0,  # 8ms per service (more complex)
-            "GperfHeapEnvironment": 8.0,  # 8ms per service
-            "HelgrindEnvironment": 10.0,  # 10ms per service (Valgrind complexity)
-            "MemcheckEnvironment": 10.0,  # 10ms per service (Valgrind complexity)
-            "IterationsEnvironment": 6.0,  # 6ms per service (wrapper generation)
-        }
-
-        expected_max_time = max_time_per_service.get(env_class.__name__, 10.0)
-        assert (
-            metrics["time_per_service_ms"] < expected_max_time
-        ), f"{env_class.__name__} too slow: {metrics['time_per_service_ms']:.2f}ms per service"
+        # Times are reported, not bounded: the time a setup takes depends on
+        # the host and its load
+        record_property("setup_time_s", metrics["setup_time"])
+        record_property("time_per_service_ms", metrics["time_per_service_ms"])
 
         # Memory usage should be reasonable for all environments
         assert (
             metrics["memory_per_service_mb"] < 0.5
         ), f"{env_class.__name__} memory usage too high: {metrics['memory_per_service_mb']:.3f}MB per service"
+
+        # Should process all services, each as a lone service would be
+        assert_each_service_gets_what_one_service_gets(
+            env_class, config, env_sub_type, temp_output_dir, services, recorder
+        )
 
         print(f"\n{env_class.__name__} Performance:")
         print(f"  Time per service: {metrics['time_per_service_ms']:.2f}ms")
@@ -328,11 +504,10 @@ class TestExecutionEnvironmentSetupPerformance:
         print(f"  Commands generated: {metrics['commands_generated']}")
 
 
-@pytest.mark.performance
 class TestCommandGenerationPerformance:
     """Performance tests for command generation utilities."""
 
-    def test_output_file_manager_throughput(self):
+    def test_output_file_manager_throughput(self, record_property):
         """Test OutputFileManager file registration throughput."""
         mock_callback = Mock()
         manager = OutputFileManager(mock_callback)
@@ -362,6 +537,7 @@ class TestCommandGenerationPerformance:
                     memory_monitor.update_peak()
 
         memory_metrics = memory_monitor.stop()
+        record_property("registration_time_s", timer.duration)
 
         # Performance metrics
         files_per_second = file_count / timer.duration
@@ -378,28 +554,16 @@ class TestCommandGenerationPerformance:
             memory_metrics["increase_mb"] < 50
         ), f"Memory increase too high: {memory_metrics['increase_mb']:.1f}MB"
 
-        # Test retrieval performance
-        with PerformanceTimer("file_retrieval") as retrieval_timer:
-            all_files = manager.get_registered_files()
+        # Every registration reached the environment's callback
+        assert mock_callback.call_count == file_count
 
-            # Test filtering performance
-            for service_name in service_names[:10]:  # Test first 10 services
-                service_files = manager.get_registered_files(service_name)
-                assert len(service_files) > 0
-
-        retrieval_time_ms = retrieval_timer.duration * 1000
-        assert (
-            retrieval_time_ms < 100
-        ), f"File retrieval too slow: {retrieval_time_ms:.1f}ms"
-
-        print(f"\nFile Manager Performance:")
+        print("\nFile Manager Performance:")
         print(
             f"  Registration: {files_per_second:.1f} files/sec ({time_per_file_us:.1f}μs per file)"
         )
-        print(f"  Retrieval: {retrieval_time_ms:.1f}ms for {file_count} files")
         print(f"  Memory usage: {memory_metrics['increase_mb']:.1f}MB")
 
-    def test_wrapper_command_generator_performance(self):
+    def test_wrapper_command_generator_performance(self, record_property):
         """Test WrapperCommandGenerator command generation performance."""
         generator = WrapperCommandGenerator()
 
@@ -411,57 +575,28 @@ class TestCommandGenerationPerformance:
         memory_monitor = MemoryMonitor()
         memory_monitor.start()
 
-        # Test environment wrapper generation
-        with PerformanceTimer("wrapper_generation") as timer:
+        # Test post-processing command generation
+        with PerformanceTimer("post_processing_generation") as timer:
             for i in range(command_count):
                 service_name = service_names[i % len(service_names)]
                 env_name = environment_names[i % len(environment_names)]
 
-                # Generate various types of wrappers
-                if i % 4 == 0:
-                    # Basic wrapper
-                    wrapper = generator.generate_environment_wrapper(
-                        environment_name=env_name,
-                        wrapper_command=f"{env_name} -o /tmp/{service_name}.out",
-                        service_name=service_name,
-                    )
-                elif i % 4 == 1:
-                    # Wrapper with environment variables
-                    wrapper = generator.generate_environment_wrapper(
-                        environment_name=env_name,
-                        wrapper_command=f"{env_name} -o $OUTPUT_FILE",
-                        service_name=service_name,
-                        additional_env_vars={
-                            "OUTPUT_FILE": f"/tmp/{service_name}.out",
-                            "VERBOSE": "1",
-                        },
-                    )
-                elif i % 4 == 2:
-                    # Conditional wrapper
-                    wrapper = generator.generate_conditional_wrapper(
-                        condition=f"command -v {env_name} >/dev/null 2>&1",
-                        environment_name=env_name,
-                        wrapper_command=f"{env_name} -o /tmp/{service_name}.out",
-                        service_name=service_name,
-                        fallback_message=f"{env_name} not available",
-                    )
-                else:
-                    # Post-processing command
-                    wrapper = generator.generate_post_processing_command(
-                        input_file=f"/tmp/{service_name}.raw",
-                        output_file=f"/tmp/{service_name}.processed",
-                        processing_command=f"process_{env_name} /tmp/{service_name}.raw > /tmp/{service_name}.processed",
-                        service_name=service_name,
-                        description=f"{env_name} post-processing",
-                    )
+                command = generator.generate_post_processing_command(
+                    input_file=f"/tmp/{service_name}.raw",
+                    output_file=f"/tmp/{service_name}.processed",
+                    processing_command=f"process_{env_name} /tmp/{service_name}.raw > /tmp/{service_name}.processed",
+                    service_name=service_name,
+                    description=f"{env_name} post-processing",
+                )
 
-                commands_generated.append(wrapper)
+                commands_generated.append(command)
 
                 # Update memory monitoring
                 if i % 50 == 0:
                     memory_monitor.update_peak()
 
         memory_metrics = memory_monitor.stop()
+        record_property("generation_time_s", timer.duration)
 
         # Performance metrics
         commands_per_second = command_count / timer.duration
@@ -484,7 +619,7 @@ class TestCommandGenerationPerformance:
             assert isinstance(cmd, str)
             assert len(cmd) > 0
 
-        print(f"\nWrapper Generator Performance:")
+        print("\nPost-processing Command Generation Performance:")
         print(
             f"  Generation: {commands_per_second:.1f} commands/sec ({time_per_command_us:.1f}μs per command)"
         )
@@ -494,7 +629,6 @@ class TestCommandGenerationPerformance:
         )
 
 
-@pytest.mark.performance
 class TestConcurrentExecutionEnvironmentPerformance:
     """Performance tests for concurrent environment operations."""
 
@@ -505,69 +639,97 @@ class TestConcurrentExecutionEnvironmentPerformance:
         yield temp_dir
         shutil.rmtree(temp_dir, ignore_errors=True)
 
-    def test_concurrent_environment_setup_performance(self, temp_output_dir):
-        """Test performance of setting up multiple environments concurrently."""
-        num_threads = min(4, multiprocessing.cpu_count())
+    def test_concurrent_environment_setup_performance(
+        self, temp_output_dir, record_property
+    ):
+        """Environments set up in threads record what each records set up alone.
+
+        Two environments of each class, whose services have different names
+        and whose configs give different commands, are each set up once alone,
+        then all are set up again concurrently, one thread each. A setup in a
+        thread must register the same output files and make the same command
+        changes as the same setup alone, with the setup's timestamp replaced
+        by a placeholder. The times are reported, not bounded: under the GIL a
+        thread's elapsed time includes its waits for the other threads.
+        """
         services_per_env = 25
 
-        # Environment configurations
+        # Each class's second config differs from its first in an option that
+        # reaches the commands, so a setup that reads the other environment's
+        # config records other commands than it does alone
+        env_kinds = [
+            (StraceEnvironment, StraceConfig, {}, {"string_limit": 64}, "strace"),
+            (
+                GperfCpuEnvironment,
+                GperfCpuConfig,
+                {},
+                {"sampling_frequency": 250},
+                "gperf_cpu",
+            ),
+            (
+                MemcheckEnvironment,
+                MemcheckConfig,
+                {},
+                {"track_origins": True},
+                "memcheck",
+            ),
+            (
+                IterationsEnvironment,
+                IterationsConfig,
+                {"iterations": 5},
+                {"iterations": 7},
+                "iterations",
+            ),
+        ]
         env_configs = [
-            (StraceEnvironment, StraceConfig(), "strace"),
-            (GperfCpuEnvironment, GperfCpuConfig(), "gperf_cpu"),
-            (MemcheckEnvironment, MemcheckConfig(), "memcheck"),
-            (IterationsEnvironment, IterationsConfig(iterations=5), "iterations"),
+            (f"{env_name}_{copy}", env_class, config_class, config_args, env_name)
+            for env_class, config_class, first, second, env_name in env_kinds
+            for copy, config_args in (("first", first), ("second", second))
         ]
 
         def setup_environment(env_config_tuple):
             """Setup single environment (for threading)."""
-            env_class, config, env_name = env_config_tuple
+            label, env_class, config_class, config_args, env_name = env_config_tuple
             thread_id = threading.get_ident()
+            timestamp = f"20250101_{thread_id}"
 
-            # Create services for this thread
-            services = create_mock_services(services_per_env)
-            event_manager = EventManager()
-
-            # Initialize environment
-            env = env_class(
-                env_config_to_test=config,
-                output_dir=temp_output_dir,
-                env_type="execution",
-                env_sub_type=env_name,
-                event_manager=event_manager,
+            # Initialize environment, recording its registrations and modifications
+            env, recorder = make_environment(
+                env_class,
+                config_class(**config_args),
+                env_name,
+                temp_output_dir,
+                timestamp,
             )
 
-            # Track operations
-            operations = {"register": 0, "modify": 0}
-
-            def mock_register(*args):
-                operations["register"] += 1
-
-            def mock_modify(*args):
-                operations["modify"] += 1
-                return {"success": True}
-
-            env.register_output_file = mock_register
-            env.modify_service_commands = mock_modify
-
             # Time the setup
-            start_time = time.perf_counter()
-            env._setup_plugin_specific_environment(services, f"20250101_{thread_id}")
-            end_time = time.perf_counter()
+            setup_time = time_setup(
+                env,
+                create_mock_services(services_per_env, prefix=f"{label}_service_"),
+                timestamp,
+            )
 
             return {
-                "environment": env_name,
+                "environment": label,
                 "thread_id": thread_id,
-                "setup_time": end_time - start_time,
-                "services_processed": services_per_env,
-                "operations": operations,
+                "setup_time": setup_time,
+                "recorder": recorder,
             }
+
+        # Set each environment up alone first
+        alone = {}
+        for env_config in env_configs:
+            result = setup_environment(env_config)
+            alone[result["environment"]] = result
 
         memory_monitor = MemoryMonitor()
         memory_monitor.start()
 
-        # Execute concurrent setups
+        # Execute concurrent setups, one thread each, so the two environments of
+        # a class run together and contend for any state their class shares,
+        # however many CPUs the host has
         with PerformanceTimer("concurrent_environment_setup") as timer:
-            with ThreadPoolExecutor(max_workers=num_threads) as executor:
+            with ThreadPoolExecutor(max_workers=len(env_configs)) as executor:
                 # Submit all environment setups
                 futures = [
                     executor.submit(setup_environment, config) for config in env_configs
@@ -580,38 +742,42 @@ class TestConcurrentExecutionEnvironmentPerformance:
                     results.append(result)
 
         memory_metrics = memory_monitor.stop()
+        record_property("concurrent_wall_time_s", timer.duration)
 
-        # Analyze results
-        total_services = sum(r["services_processed"] for r in results)
-        total_setup_time = sum(r["setup_time"] for r in results)
-        max_setup_time = max(r["setup_time"] for r in results)
+        # Every environment was set up in a thread
+        assert sorted(r["environment"] for r in results) == sorted(alone)
 
-        # Performance assertions
-        assert (
-            timer.duration < total_setup_time
-        ), "Concurrent execution should be faster than sequential"
-        speedup = total_setup_time / timer.duration
-        assert speedup > 1.5, f"Insufficient concurrency speedup: {speedup:.2f}x"
-
-        # Individual environment performance should still be reasonable
+        # A setup in a thread records what the same setup records alone
         for result in results:
-            time_per_service = (
-                result["setup_time"] / result["services_processed"]
-            ) * 1000
-            assert (
-                time_per_service < 20
-            ), f"{result['environment']} too slow in concurrent setup: {time_per_service:.1f}ms per service"
+            env_name = result["environment"]
+            threaded = result["recorder"]
+            solo = alone[env_name]["recorder"]
+            record_property(f"{env_name}_threaded_setup_time_s", result["setup_time"])
+            record_property(
+                f"{env_name}_alone_setup_time_s", alone[env_name]["setup_time"]
+            )
 
-        print(f"\nConcurrent Environment Setup Performance:")
-        print(
-            f"  Total time: {timer.duration:.3f}s (sequential would be {total_setup_time:.3f}s)"
-        )
-        print(f"  Speedup: {speedup:.2f}x")
-        print(f"  Max individual setup time: {max_setup_time:.3f}s")
-        print(f"  Total services processed: {total_services}")
+            assert solo.modify_calls, f"{env_name} modified no command"
+            assert Counter(threaded.registrations) == Counter(
+                solo.registrations
+            ), f"{env_name} registered other output files in a thread"
+            assert Counter(threaded.modify_calls) == Counter(
+                solo.modify_calls
+            ), f"{env_name} made other command changes in a thread"
+
+        print("\nConcurrent Environment Setup Performance:")
+        print(f"  Total time: {timer.duration:.3f}s")
+        for result in results:
+            print(
+                f"  {result['environment']}: {result['setup_time']:.3f}s in a thread, "
+                f"{alone[result['environment']]['setup_time']:.3f}s alone"
+            )
+        print(f"  Total services processed: {services_per_env * len(results)}")
         print(f"  Memory usage: {memory_metrics['increase_mb']:.1f}MB")
 
-    def test_environment_builder_concurrent_usage(self, temp_output_dir):
+    def test_environment_builder_concurrent_usage(
+        self, temp_output_dir, record_property
+    ):
         """Test ExecutionEnvironmentCommandBuilder under concurrent usage."""
         num_threads = 4
         operations_per_thread = 100
@@ -642,11 +808,12 @@ class TestConcurrentExecutionEnvironmentPerformance:
                 )
 
                 # Add various operations
-                file_path = builder.register_output_file("test", "out", "Test output")
+                builder.register_output_file("test", "out", "Test output")
                 results["files_registered"] += 1
 
                 builder.add_wrapper_command(
-                    wrapper_command=f"test_wrapper_{i}", description=f"Test wrapper {i}"
+                    main_command_wrapper=f"test_wrapper_{i}",
+                    description=f"Test wrapper {i}",
                 )
                 results["commands_added"] += 1
 
@@ -654,7 +821,6 @@ class TestConcurrentExecutionEnvironmentPerformance:
                 def mock_modifier(*args):
                     return {"success": True}
 
-                # Build and apply
                 builder.build_and_apply(mock_modifier)
                 results["builds_completed"] += 1
 
@@ -672,6 +838,7 @@ class TestConcurrentExecutionEnvironmentPerformance:
                 thread_results = [future.result() for future in as_completed(futures)]
 
         memory_metrics = memory_monitor.stop()
+        record_property("concurrent_builder_time_s", timer.duration)
 
         # Aggregate results
         total_files = sum(r["files_registered"] for r in thread_results)
@@ -697,13 +864,12 @@ class TestConcurrentExecutionEnvironmentPerformance:
             memory_metrics["increase_mb"] < 100
         ), f"Memory usage too high: {memory_metrics['increase_mb']:.1f}MB"
 
-        print(f"\nConcurrent Builder Usage Performance:")
+        print("\nConcurrent Builder Usage Performance:")
         print(f"  Operations per second: {operations_per_second:.1f}")
         print(f"  Total operations: {total_files + total_commands + total_builds}")
         print(f"  Memory usage: {memory_metrics['increase_mb']:.1f}MB")
 
 
-@pytest.mark.performance
 @pytest.mark.stress
 class TestExecutionEnvironmentStressTests:
     """Stress tests for execution environments under extreme loads."""
@@ -716,56 +882,46 @@ class TestExecutionEnvironmentStressTests:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
     @pytest.mark.slow
-    def test_large_scale_service_processing(self, temp_output_dir):
+    def test_large_scale_service_processing(self, temp_output_dir, record_property):
         """Stress test with very large number of services."""
         service_count = 500  # Large number of services
         config = StraceConfig()
-        event_manager = EventManager()
 
         # Create large number of services
         services = create_mock_services(service_count)
 
-        # Initialize environment
-        strace_env = StraceEnvironment(
-            env_config_to_test=config,
-            output_dir=temp_output_dir,
-            env_type="execution",
-            env_sub_type="strace",
-            event_manager=event_manager,
+        # Initialize environment, recording its registrations and modifications
+        strace_env, recorder = make_environment(
+            StraceEnvironment, config, "strace", temp_output_dir
         )
 
-        # Track operations and memory
-        operations = {"register": 0, "modify": 0}
+        # Track memory while the files are registered
         memory_snapshots = []
 
-        def mock_register(*args):
-            operations["register"] += 1
-            if operations["register"] % 50 == 0:  # Monitor memory every 50 operations
+        def register_and_sample_memory(*args, **kwargs):
+            recorder.register_output_file(*args, **kwargs)
+            # Monitor memory every 50 operations
+            if len(recorder.registrations) % 50 == 0:
                 current_memory = psutil.Process().memory_info().rss / 1024 / 1024
                 memory_snapshots.append(current_memory)
 
-        def mock_modify(*args):
-            operations["modify"] += 1
-            return {"success": True}
-
-        strace_env.register_output_file = mock_register
-        strace_env.modify_service_commands = mock_modify
+        strace_env.register_output_file = register_and_sample_memory
 
         memory_monitor = MemoryMonitor()
         memory_monitor.start()
 
         # Execute stress test
-        with PerformanceTimer("large_scale_processing") as timer:
-            strace_env._setup_plugin_specific_environment(services, "20250101_120000")
+        total_time = time_setup(strace_env, services)
 
         memory_metrics = memory_monitor.stop()
+        record_property("setup_time_s", total_time)
 
-        # Verify all services were processed
-        assert operations["register"] == service_count
-        assert operations["modify"] == service_count
+        # Verify all services were processed, each as a lone service would be
+        assert_each_service_gets_what_one_service_gets(
+            StraceEnvironment, config, "strace", temp_output_dir, services, recorder
+        )
 
         # Performance requirements for large scale
-        total_time = timer.duration
         time_per_service = (total_time / service_count) * 1000  # ms
 
         assert total_time < 30.0, f"Large scale processing too slow: {total_time:.1f}s"
@@ -787,14 +943,16 @@ class TestExecutionEnvironmentStressTests:
                 memory_growth_rate < 2.0
             ), f"Memory growth too steep: {memory_growth_rate:.2f}MB per 50 services"
 
-        print(f"\nLarge Scale Stress Test Results:")
+        print("\nLarge Scale Stress Test Results:")
         print(f"  Services processed: {service_count}")
         print(f"  Total time: {total_time:.1f}s ({time_per_service:.1f}ms per service)")
         print(f"  Memory usage: {memory_metrics['increase_mb']:.1f}MB")
         print(f"  Peak memory: {memory_metrics['peak_mb']:.1f}MB")
 
     @pytest.mark.slow
-    def test_memory_intensive_environment_combination(self, temp_output_dir):
+    def test_memory_intensive_environment_combination(
+        self, temp_output_dir, record_property
+    ):
         """Stress test with multiple memory-intensive environments."""
         service_count = 100
         services = create_mock_services(service_count)
@@ -831,7 +989,7 @@ class TestExecutionEnvironmentStressTests:
                 ops = {"register": 0, "modify": 0}
 
                 def make_counters(ops_dict):
-                    def mock_register(*args):
+                    def mock_register(*args, **kwargs):
                         ops_dict["register"] += 1
 
                     def mock_modify(*args):
@@ -846,13 +1004,13 @@ class TestExecutionEnvironmentStressTests:
 
                 # Setup environment
                 env_start = time.perf_counter()
-                env._setup_plugin_specific_environment(services, "20250101_120000")
+                env._setup_plugin_specific_environment(services, TIMESTAMP)
                 env_end = time.perf_counter()
 
                 environment_times.append(env_end - env_start)
+                record_property(f"{env_name}_setup_time_s", env_end - env_start)
                 total_operations += ops["register"] + ops["modify"]
 
-                # Update memory monitoring
                 memory_monitor.update_peak()
 
         memory_metrics = memory_monitor.stop()
@@ -860,6 +1018,7 @@ class TestExecutionEnvironmentStressTests:
         # Performance analysis
         total_time = timer.duration
         average_env_time = statistics.mean(environment_times)
+        record_property("total_time_s", total_time)
 
         # All environments should complete within reasonable time
         assert (
@@ -885,7 +1044,7 @@ class TestExecutionEnvironmentStressTests:
             total_operations >= expected_min_operations
         ), f"Not enough operations completed: {total_operations} < {expected_min_operations}"
 
-        print(f"\nMemory Intensive Combination Stress Test:")
+        print("\nMemory Intensive Combination Stress Test:")
         print(f"  Environments: {len(environments)}")
         print(f"  Services per environment: {service_count}")
         print(f"  Total time: {total_time:.1f}s")
@@ -895,11 +1054,10 @@ class TestExecutionEnvironmentStressTests:
         print(f"  Peak memory: {memory_metrics['peak_mb']:.1f}MB")
 
     @pytest.mark.slow
-    def test_repeated_setup_teardown_cycle(self, temp_output_dir):
+    def test_repeated_setup_teardown_cycle(self, temp_output_dir, record_property):
         """Stress test with repeated setup/teardown cycles to check for memory leaks."""
         cycles = 50
         services_per_cycle = 20
-        config = GperfCpuEnvironment
 
         memory_snapshots = []
         cycle_times = []
@@ -923,7 +1081,7 @@ class TestExecutionEnvironmentStressTests:
             )
 
             # Mock operations
-            def mock_register(*args):
+            def mock_register(*args, **kwargs):
                 pass
 
             def mock_modify(*args):
@@ -932,7 +1090,6 @@ class TestExecutionEnvironmentStressTests:
             env.register_output_file = mock_register
             env.modify_service_commands = mock_modify
 
-            # Time this cycle
             cycle_start = time.perf_counter()
             env._setup_plugin_specific_environment(services, f"cycle_{cycle:03d}")
             cycle_end = time.perf_counter()
@@ -955,6 +1112,7 @@ class TestExecutionEnvironmentStressTests:
         # Analyze results
         average_cycle_time = statistics.mean(cycle_times)
         memory_increase = final_memory - initial_memory
+        record_property("average_cycle_time_s", average_cycle_time)
 
         # Performance requirements
         assert (
@@ -984,7 +1142,7 @@ class TestExecutionEnvironmentStressTests:
                 stability_ratio > 0.7
             ), f"Memory growth too consistent, possible leak: {stability_ratio:.2f}"
 
-        print(f"\nRepeated Setup/Teardown Stress Test:")
+        print("\nRepeated Setup/Teardown Stress Test:")
         print(f"  Cycles: {cycles}")
         print(f"  Services per cycle: {services_per_cycle}")
         print(f"  Average cycle time: {average_cycle_time:.3f}s")

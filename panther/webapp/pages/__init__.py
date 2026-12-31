@@ -26,8 +26,8 @@ Routing table
 | ``/plugins``    | ``plugins``         | Card-based plugin browser with type       |
 |                 |                     | filtering and expandable detail panels.   |
 +-----------------+---------------------+-------------------------------------------+
-| ``/topology``   | ``topology``        | Visual topology editor (to be implemented |
-|                 |                     | by thesis student).                       |
+| ``/topology``   | ``topology``        | Read-only graph of a config's services;   |
+|                 |                     | a node click opens it in Config Builder.  |
 +-----------------+---------------------+-------------------------------------------+
 
 Composition pattern

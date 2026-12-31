@@ -1,7 +1,5 @@
 """Functional tests for localhost placeholder resolution end-to-end behavior."""
 
-import pytest
-
 from panther.plugins.environments.network_environment.localhost_single_container.localhost_network_resolver import (
     LocalhostNetworkResolver,
 )
@@ -79,7 +77,7 @@ class TestLocalhostPlaceholderResolutionFunctional:
         resolver.register_services(services)
 
         # Act: Check port assignments
-        registry = resolver.get_service_registry()
+        registry = resolver.service_registry
 
         # Assert: Verify port calculation follows base_port + (index * offset) pattern
         expected_ports = {

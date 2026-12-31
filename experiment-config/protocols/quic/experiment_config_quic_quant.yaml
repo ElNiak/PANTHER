@@ -1,0 +1,64 @@
+# quant (its image pinned by digest in quant's Dockerfiles) as the QUIC server,
+# tested by the Ivy QUIC tester as the client.
+#
+# quant's pinned image is linux/amd64 only: on an arm64 host build it as
+# linux/amd64 (the default when buildx is available); a linux/arm64 target
+# cannot use it.
+#
+#   panther run --config experiment-config/protocols/quic/experiment_config_quic_quant.yaml
+
+logging:
+  level: ERROR
+  format: "%(asctime)s [%(levelname)s] - %(module)s - %(message)s"
+
+paths:
+  output_dir: "outputs"
+  log_dir: "outputs/logs"
+  plugin_dir: "panther/plugins"
+
+docker:
+  force_build_docker_image: false
+  log_docker_image_build: true
+  use_buildx: true
+
+tests:
+  - name: "quant Server with Ivy Client"
+    description: "The Ivy QUIC tester runs its stream test as a client against a quant server."
+    network_environment:
+      type: "docker_compose"
+    iterations: 1
+    services:
+      quant_server:
+        name: "quant_server"
+        timeout: 200
+        implementation:
+          name: "quant"
+          type: "iut"
+        protocol:
+          name: "quic"
+          version: "rfc9000"
+          role: "server"
+        # QUIC runs over UDP: the server's port is published as UDP.
+        ports:
+          - "4443:4443/udp"
+        # The server's -c and -k options read /opt/certs/cert.pem and key.pem,
+        # which exist only when PANTHER generates and mounts them.
+        generate_new_certificates: true
+
+      ivy_client:
+        name: "ivy_client"
+        timeout: 200
+        implementation:
+          name: "panther_ivy"
+          type: "testers"
+          test: quic_server_test_stream
+        protocol:
+          name: "quic"
+          version: "rfc9000"
+          role: "client"
+          target: "quant_server"
+        ports:
+          - "5001:5001"
+        generate_new_certificates: False
+    steps:
+      wait: 540

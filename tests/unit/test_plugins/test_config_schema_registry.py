@@ -1,6 +1,6 @@
 """Tests for config schema registry: PluginManifest.config_model and auto-discovery."""
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -11,12 +11,13 @@ from panther.plugins.core.plugin_decorators import (
     clear_decorated_plugins,
     get_all_config_models,
     get_config_model,
+    get_decorated_plugins,
+    get_plugin_by_name,
     register_plugin,
+    restore_decorated_plugins,
 )
 from panther.plugins.core.structures.plugin_manifest import PluginManifest
 from panther.plugins.core.structures.plugin_type import PluginType
-
-pytestmark = [pytest.mark.unit]
 
 
 class TestPluginManifestConfigModel:
@@ -97,10 +98,15 @@ class TestRegistryLookupFunctions:
 
     @pytest.fixture(autouse=True)
     def _clean_registry(self):
-        """Clear the global registry before and after each test."""
+        """Empty the global registry for each test, then restore what it held.
+
+        Clearing without restoring left later tests in the same process with no
+        registered plugin, so a load found no plugin's config model.
+        """
+        saved = get_decorated_plugins()
         clear_decorated_plugins()
         yield
-        clear_decorated_plugins()
+        restore_decorated_plugins(saved)
 
     def test_get_config_model_returns_none_for_unknown(self):
         assert get_config_model("nonexistent_plugin") is None
@@ -142,6 +148,41 @@ class TestRegistryLookupFunctions:
         models = get_all_config_models()
         assert "test_plugin_2" in models
         assert models["test_plugin_2"] is FakeConfig
+
+    def test_restore_puts_back_exactly_the_snapshot(self):
+        """Restoring replaces the registry's entries.
+
+        An entry added since the snapshot goes, one replaced since gets its
+        snapshot value back, and one removed since comes back. The registry
+        copies the snapshot's entries, so clearing it leaves the caller's
+        snapshot whole.
+        """
+
+        @register_plugin(plugin_type=PluginType.IUT, name="kept_plugin")
+        class KeptManager:
+            pass
+
+        snapshot = get_decorated_plugins()
+        expected = dict(snapshot)
+
+        @register_plugin(plugin_type=PluginType.IUT, name="later_plugin")
+        class LaterManager:
+            pass
+
+        @register_plugin(plugin_type=PluginType.IUT, name="kept_plugin")
+        class ReplacingManager:
+            pass
+
+        assert get_plugin_by_name("kept_plugin")[0] is ReplacingManager
+
+        restore_decorated_plugins(snapshot)
+        assert get_decorated_plugins() == expected
+        assert get_plugin_by_name("kept_plugin")[0] is KeptManager
+
+        clear_decorated_plugins()
+        assert snapshot == expected, "the restore aliased the caller's snapshot"
+        restore_decorated_plugins(snapshot)
+        assert get_decorated_plugins() == expected
 
 
 class TestDiscoverySiblingEdgeCases:

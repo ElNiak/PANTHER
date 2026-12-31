@@ -609,13 +609,11 @@ if __name__ == "__main__":
         test_core.test_nested_config_initialization()
         print("✓ Core functionality tests passed")
 
-        # Test merging
         test_merge = TestBaseConfigMerging()
         test_merge.test_merge_simple_dict()
         test_merge.test_merge_nested_dict()
         print("✓ Merging functionality tests passed")
 
-        # Test serialization
         test_serial = TestBaseConfigSerialization()
         test_serial.test_to_dict_simple()
         test_serial.test_to_yaml_simple()

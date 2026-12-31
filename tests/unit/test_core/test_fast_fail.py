@@ -4,19 +4,28 @@
 Tests exercise the real FastFailHandler from
 panther.core.exceptions.fast_fail, including error handling with
 severity levels, cascade detection, error pattern analysis,
-critical error checks, and history management.
+critical error checks, and history management. The detection, the summary and
+the risk of a cascade count the same recent errors. The handler keeps a copy of
+each error, with the error's class, arguments and attributes but none of the
+frames it was raised through and none of the errors it was raised from or
+during; what it raises is the error it was given. A failed Buildx build's kept
+error so keeps no frame of the build, and a timed-out build's error chains a
+timeout that keeps none of the build's output.
 """
 
 from __future__ import annotations
 
 import logging
+import subprocess
+import threading
 from datetime import datetime, timedelta
 from unittest.mock import patch
 
+import docker.errors
 import pytest
 
+from panther.core.docker_builder.docker_builder import DockerBuilder
 from panther.core.exceptions.fast_fail import (
-    AuthenticationException,
     CertificateException,
     ConfigurationException,
     CriticalAssertionException,
@@ -37,7 +46,48 @@ from panther.core.exceptions.fast_fail import (
     TimeoutCascadeException,
 )
 
-pytestmark = [pytest.mark.unit, pytest.mark.fast_fail]
+pytestmark = [pytest.mark.fast_fail]
+
+
+def _fields(error):
+    """Return what the handler's copy of an error shares with the error.
+
+    Args:
+        error: An error, or the handler's copy of it.
+
+    Returns:
+        Its class, its arguments and its attributes (severity, category,
+        context and timestamp).
+    """
+    return type(error), error.args, vars(error)
+
+
+def _kept_frames(error):
+    """Return every frame an error keeps, through its tracebacks and its chain.
+
+    The errors it was raised from or during are followed too: an error keeps
+    them, and their frames, as well.
+
+    Args:
+        error: An error.
+
+    Returns:
+        The frames, error by error.
+    """
+    frames = []
+    seen = set()
+    pending = [error]
+    while pending:
+        error = pending.pop()
+        if error is None or id(error) in seen:
+            continue
+        seen.add(id(error))
+        traceback = error.__traceback__
+        while traceback is not None:
+            frames.append(traceback.tb_frame)
+            traceback = traceback.tb_next
+        pending.extend([error.__cause__, error.__context__])
+    return frames
 
 
 # ---------------------------------------------------------------------------
@@ -126,7 +176,15 @@ class TestExceptionSubclasses:
         exc = PortConflictException("port taken", 8080, "webserver")
         assert exc.severity == ErrorSeverity.HIGH
         assert exc.category == ErrorCategory.NETWORK_SETUP
-        assert exc.context["port"] == 8080
+        assert exc.context == {"port": 8080, "service": "webserver"}
+
+    def test_port_conflict_exception_keeps_the_protocol_it_is_given(self):
+        exc = PortConflictException("port taken", 8080, "webserver", "udp")
+        assert exc.context == {
+            "port": 8080,
+            "service": "webserver",
+            "protocol": "udp",
+        }
 
     def test_ivy_compilation_exception(self):
         exc = IvyCompilationException("compile fail", "test_quic", "error", 2)
@@ -152,11 +210,6 @@ class TestExceptionSubclasses:
         exc = TimeoutCascadeException("timeouts", 5, ["svc1", "svc2"])
         assert exc.severity == ErrorSeverity.HIGH
         assert exc.category == ErrorCategory.CASCADE
-
-    def test_authentication_exception(self):
-        exc = AuthenticationException("auth fail", "token", "registry")
-        assert exc.severity == ErrorSeverity.HIGH
-        assert exc.category == ErrorCategory.SECURITY
 
     def test_critical_assertion_exception(self):
         exc = CriticalAssertionException("assert fail", "equals", 42, 99)
@@ -260,7 +313,46 @@ class TestHandleError:
         """CRITICAL errors are stored on the handler for later retrieval."""
         err = PantherException("fatal", ErrorSeverity.CRITICAL, ErrorCategory.RESOURCE)
         real_fast_fail_handler.handle_error(err, raise_on_critical=False)
-        assert real_fast_fail_handler.critical_error is err
+        assert _fields(real_fast_fail_handler.critical_error) == _fields(err)
+
+    @pytest.mark.parametrize("raise_on_critical", [True, False])
+    def test_a_kept_error_keeps_no_frame_it_was_raised_through(
+        self, real_fast_fail_handler, raise_on_critical
+    ):
+        """The history and critical_error keep a copy of the error, frames dropped.
+
+        The error was raised from a frame holding a large local, during the
+        handling of another error. The copy keeps neither the frame nor the
+        other error; the error the handler raises is the one it was given,
+        its traceback and context whole.
+        """
+
+        def fail():
+            output = "the whole output of a build\n" * 1000
+            try:
+                raise ValueError(output[:40])
+            except ValueError:
+                raise DockerBuildException("build fail", "img", "Dockerfile", "boom")
+
+        with pytest.raises(DockerBuildException) as failed:
+            fail()
+        error = failed.value
+        handler = real_fast_fail_handler
+
+        if raise_on_critical:
+            with pytest.raises(DockerBuildException) as raised:
+                handler.handle_error(error)
+            assert raised.value is error
+        else:
+            assert handler.handle_error(error, raise_on_critical=False) is False
+
+        [(_, kept)] = handler.error_history
+        assert handler.critical_error is kept
+        assert kept is not error
+        assert _fields(kept) == _fields(error)
+        assert _kept_frames(kept) == []
+        assert isinstance(error.__context__, ValueError)
+        assert any(frame.f_code is fail.__code__ for frame in _kept_frames(error))
 
     def test_disabled_handler_always_continues(self):
         """When disabled, handle_error always returns True regardless of severity."""
@@ -530,6 +622,184 @@ class TestGetErrorSummary:
         assert cascade["category"] == "timeout"
 
 
+def _cascade_readings(handler, category):
+    """Return what each of the handler's three cascade readings says now.
+
+    Args:
+        handler: The handler to read.
+        category: The error category to read it for.
+
+    Returns:
+        The error count of the cascade ``detect_cascade`` finds, or None; the
+        count of the one ``get_error_summary`` lists, or None; and the risk.
+    """
+    error = PantherException("probe", ErrorSeverity.MEDIUM, category)
+    cascade = handler.detect_cascade(error)
+    listed = [
+        entry["count"]
+        for entry in handler.get_error_summary()["cascades_detected"]
+        if entry["category"] == category.value
+    ]
+    return (
+        cascade.context["error_count"] if cascade else None,
+        listed[0] if listed else None,
+        handler.get_cascade_risk(category),
+    )
+
+
+class TestOneCascadeWindow:
+    """The detection, the summary and the risk count over one window.
+
+    The window is the last errors of any category inside the time window:
+    twice as many as the largest threshold, rounded up, and at least 10.
+    """
+
+    @staticmethod
+    def _add(handler, category, count, age=0):
+        """Add ``count`` errors of a category, ``age`` seconds old, to the history."""
+        error = PantherException("e", ErrorSeverity.MEDIUM, category)
+        when = datetime.now() - timedelta(seconds=age)
+        handler.error_history.extend([(when, error)] * count)
+
+    def test_a_threshold_above_ten_is_reached_in_all_three(
+        self, real_fast_fail_handler
+    ):
+        """30 errors reach a threshold of 11, and each reading says so."""
+        handler = real_fast_fail_handler
+        handler.cascade_thresholds[ErrorCategory.TIMEOUT] = 11
+        self._add(handler, ErrorCategory.TIMEOUT, 30)
+
+        assert _cascade_readings(handler, ErrorCategory.TIMEOUT) == (22, 22, 1.0)
+
+    def test_one_other_error_hides_no_cascade_of_a_threshold_above_ten(
+        self, real_fast_fail_handler
+    ):
+        """24 timeouts with another error among them reach a threshold of 11."""
+        handler = real_fast_fail_handler
+        handler.cascade_thresholds[ErrorCategory.TIMEOUT] = 11
+        self._add(handler, ErrorCategory.TIMEOUT, 15)
+        self._add(handler, ErrorCategory.RESOURCE, 1)
+        self._add(handler, ErrorCategory.TIMEOUT, 9)
+
+        # 21 of the last 22 errors are timeouts
+        assert _cascade_readings(handler, ErrorCategory.TIMEOUT) == (21, 21, 1.0)
+
+    @pytest.mark.parametrize(
+        ("threshold", "readings"),
+        [
+            (12.0, (24, 24, 1.0)),
+            (12.3, (25, 25, 1.0)),
+            (float("inf"), (None, None, 0.0)),
+        ],
+    )
+    def test_a_threshold_that_is_no_int_is_read_without_an_error(
+        self, real_fast_fail_handler, threshold, readings
+    ):
+        """A float sets the window too, and an infinite one is never reached."""
+        handler = real_fast_fail_handler
+        handler.cascade_thresholds[ErrorCategory.TIMEOUT] = threshold
+        self._add(handler, ErrorCategory.TIMEOUT, 30)
+
+        assert _cascade_readings(handler, ErrorCategory.TIMEOUT) == readings
+
+    @pytest.mark.parametrize(
+        "threshold", [float("nan"), float("-inf")], ids=["nan", "minus-infinity"]
+    )
+    def test_a_threshold_that_is_no_number_breaks_no_other_category(
+        self, real_fast_fail_handler, threshold
+    ):
+        """Five errors of another category are read, and stop, as ever."""
+        handler = real_fast_fail_handler
+        handler.cascade_thresholds = {ErrorCategory.TIMEOUT: threshold}
+        # 13 errors, so that the window's bound is read too
+        self._add(handler, ErrorCategory.CONFIGURATION, 8)
+        self._add(handler, ErrorCategory.RESOURCE, 4)
+        error = PantherException("r", ErrorSeverity.MEDIUM, ErrorCategory.RESOURCE)
+
+        assert handler.handle_error(error) is False
+        assert _cascade_readings(handler, ErrorCategory.RESOURCE) == (5, 5, 1.0)
+
+    def test_a_nan_threshold_does_not_narrow_the_window_of_another(
+        self, real_fast_fail_handler
+    ):
+        """The threshold of 11 sets the window, though NaN comes first."""
+        handler = real_fast_fail_handler
+        handler.cascade_thresholds = {
+            ErrorCategory.TIMEOUT: float("nan"),
+            ErrorCategory.RESOURCE: 11,
+        }
+        self._add(handler, ErrorCategory.RESOURCE, 30)
+
+        assert _cascade_readings(handler, ErrorCategory.RESOURCE) == (22, 22, 1.0)
+
+    def test_without_any_threshold_the_default_of_five_holds(
+        self, real_fast_fail_handler
+    ):
+        """An empty table leaves the last ten errors and a threshold of five."""
+        handler = real_fast_fail_handler
+        handler.cascade_thresholds = {}
+        self._add(handler, ErrorCategory.CONFIGURATION, 8)
+        self._add(handler, ErrorCategory.TIMEOUT, 5)
+
+        assert _cascade_readings(handler, ErrorCategory.TIMEOUT) == (5, 5, 1.0)
+
+    def test_the_error_that_reaches_a_threshold_above_ten_stops(
+        self, real_fast_fail_handler
+    ):
+        """The handler lets ten errors through and stops on the eleventh."""
+        handler = real_fast_fail_handler
+        handler.cascade_thresholds[ErrorCategory.TIMEOUT] = 11
+        error = PantherException("t", ErrorSeverity.MEDIUM, ErrorCategory.TIMEOUT)
+
+        assert [handler.handle_error(error) for _ in range(11)] == [True] * 10 + [False]
+
+    def test_the_largest_threshold_sets_the_window_of_every_category(
+        self, real_fast_fail_handler
+    ):
+        """30 errors of one category count when another's threshold is 15."""
+        handler = real_fast_fail_handler
+        handler.cascade_thresholds[ErrorCategory.TIMEOUT] = 15
+        self._add(handler, ErrorCategory.DOCKER_RUNTIME, 35)
+
+        assert _cascade_readings(handler, ErrorCategory.DOCKER_RUNTIME) == (30, 30, 1.0)
+
+    def test_with_low_thresholds_the_last_ten_errors_still_count(
+        self, real_fast_fail_handler
+    ):
+        """Thresholds of 2 do not narrow the window below ten errors."""
+        handler = real_fast_fail_handler
+        handler.cascade_thresholds = dict.fromkeys(handler.cascade_thresholds, 2)
+        self._add(handler, ErrorCategory.TIMEOUT, 2)
+        self._add(handler, ErrorCategory.CONFIGURATION, 8)
+
+        assert _cascade_readings(handler, ErrorCategory.TIMEOUT) == (2, 2, 1.0)
+
+    def test_errors_older_than_the_time_window_count_in_none(
+        self, real_fast_fail_handler
+    ):
+        """The summary lists no cascade of errors that are too old."""
+        handler = real_fast_fail_handler
+        self._add(
+            handler, ErrorCategory.TIMEOUT, 4, age=handler.cascade_time_window + 60
+        )
+
+        assert _cascade_readings(handler, ErrorCategory.TIMEOUT) == (None, None, 0.0)
+        assert handler.get_error_summary()["errors_by_category"] == {"timeout": 4}
+
+    @pytest.mark.parametrize(
+        ("later", "readings"), [(7, (3, 3, 1.0)), (8, (None, None, 2 / 3))]
+    )
+    def test_with_the_default_thresholds_the_last_ten_errors_count(
+        self, real_fast_fail_handler, later, readings
+    ):
+        """Three timeouts are a cascade until later errors push one out."""
+        handler = real_fast_fail_handler
+        self._add(handler, ErrorCategory.TIMEOUT, 3)
+        self._add(handler, ErrorCategory.CONFIGURATION, later)
+
+        assert _cascade_readings(handler, ErrorCategory.TIMEOUT) == readings
+
+
 class TestCheckCritical:
     """Test check_critical() behavior."""
 
@@ -623,7 +893,6 @@ class TestFastFailIntegration:
                 "timeout", ErrorSeverity.MEDIUM, ErrorCategory.TIMEOUT
             )
             h.handle_error(err)
-        # A docker error
         docker_err = PantherException(
             "docker", ErrorSeverity.HIGH, ErrorCategory.DOCKER_RUNTIME
         )
@@ -654,13 +923,205 @@ class TestFastFailIntegration:
         err = DockerBuildException("build fail", "myimg", "Dockerfile")
         with pytest.raises(DockerBuildException, match="build fail"):
             real_fast_fail_handler.handle_error(err)
-        assert real_fast_fail_handler.critical_error is err
+        assert _fields(real_fast_fail_handler.critical_error) == _fields(err)
 
     def test_error_severity_ordering(self):
         """Verify ErrorSeverity enum values are ordered correctly."""
         assert ErrorSeverity.LOW.value < ErrorSeverity.MEDIUM.value
         assert ErrorSeverity.MEDIUM.value < ErrorSeverity.HIGH.value
         assert ErrorSeverity.HIGH.value < ErrorSeverity.CRITICAL.value
+
+
+# ---------------------------------------------------------------------------
+# A failed Buildx build's error, as the Docker builder's handler keeps it
+# ---------------------------------------------------------------------------
+
+# The Docker command line is replaced at the subprocess boundary only
+SUBPROCESS_RUN = "panther.core.docker_builder.docker_builder.subprocess.run"
+SUBPROCESS_POPEN = "panther.core.docker_builder.docker_builder.subprocess.Popen"
+OS_KILLPG = "panther.core.docker_builder.docker_builder.os.killpg"
+DOCKER_MODULE = "panther.core.docker_builder.docker_builder.docker"
+# No process holds this id, on Linux or macOS
+NO_SUCH_PROCESS = 2**30
+# How long a fake build waits for the builder, at most, so a wrong build
+# cannot hang the suite
+FAKE_WAIT_SECONDS = 5
+BUILD_LINES = tuple(f"#5 output line {number:03d}\n" for number in range(50))
+# A BuildKit Dockerfile, which only Buildx builds
+BUILDKIT_DOCKERFILE = (
+    "FROM ubuntu:22.04\nRUN --mount=type=cache,target=/var/cache/apt true\n"
+)
+
+
+def _docker_cli(cmd, *args, **kwargs):
+    """Answer a ``docker`` command but the build: Buildx 0.17.0, context default."""
+    cmd = list(cmd)
+    if cmd[:3] == ["docker", "buildx", "version"]:
+        return subprocess.CompletedProcess(
+            cmd, 0, "github.com/docker/buildx v0.17.0 6ae7e64\n", ""
+        )
+    if cmd[:3] == ["docker", "context", "show"]:
+        return subprocess.CompletedProcess(cmd, 0, "default\n", "")
+    return subprocess.CompletedProcess(cmd, 0, "", "")
+
+
+class _Pipe:
+    """One text pipe of a fake build: its lines, then its end.
+
+    A pipe of a build that hangs stays open after its lines until the build
+    is killed.
+    """
+
+    def __init__(self, lines, killed, hangs):
+        """Store the lines; none is given yet."""
+        self.lines = list(lines)
+        self.killed = killed
+        self.hangs = hangs
+        # Set when every line was given and the next one was asked for
+        self.drained = threading.Event()
+
+    def readline(self):
+        """Give the next line, or "" at the end."""
+        if self.lines:
+            return self.lines.pop(0)
+        self.drained.set()
+        if self.hangs:
+            self.killed.wait(FAKE_WAIT_SECONDS)
+        return ""
+
+    def close(self):
+        """Close the pipe."""
+
+
+class _BuildProcess:
+    """A ``docker buildx build`` that prints its lines, then exits 1 or hangs.
+
+    A build that hangs goes silent after its lines: a wait with a timeout
+    raises ``TimeoutExpired`` once both pipes gave their lines, and only the
+    kill ends it and its pipes.
+    """
+
+    def __init__(self, hangs):
+        """Start the process: its pipes, not yet read."""
+        self.hangs = hangs
+        self.killed = threading.Event()
+        self.returncode = None
+        self.pid = NO_SUCH_PROCESS
+        self.stdout = _Pipe(BUILD_LINES, self.killed, hangs)
+        self.stderr = _Pipe(["ERROR: failed to solve\n"], self.killed, hangs)
+
+    def poll(self):
+        """Return the exit code, or None while it runs."""
+        if self.killed.is_set():
+            self.returncode = -9
+        elif not self.hangs:
+            self.returncode = 1
+        return self.returncode
+
+    def wait(self, timeout=None):
+        """Wait for the process to end, as ``Popen.wait`` does."""
+        if self.hangs and not self.killed.is_set():
+            if timeout is not None:
+                self.stdout.drained.wait(FAKE_WAIT_SECONDS)
+                self.stderr.drained.wait(FAKE_WAIT_SECONDS)
+                raise subprocess.TimeoutExpired("docker buildx build", timeout)
+            self.killed.wait(FAKE_WAIT_SECONDS)
+        return self.poll()
+
+    def kill(self):
+        """Kill the process: a silent pipe ends."""
+        self.killed.set()
+
+
+def _failed_build(client, tmp_path, process):
+    """Run one Buildx build that fails, ``process`` as its ``docker buildx build``.
+
+    The builder is made with the fake command line in place: a builder looks
+    for Buildx when it is made.
+
+    Args:
+        client: The mocked Docker client.
+        tmp_path: The build context's folder.
+        process: The ``docker buildx build`` process.
+
+    Returns:
+        The builder, and the DockerBuildException the build raised.
+    """
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text(BUILDKIT_DOCKERFILE)
+    with (
+        patch(SUBPROCESS_RUN, side_effect=_docker_cli),
+        patch(SUBPROCESS_POPEN, return_value=process),
+        patch(OS_KILLPG),
+    ):
+        DockerBuilder.reset_singleton()
+        with patch(DOCKER_MODULE) as docker_module:
+            docker_module.from_env.return_value = client
+            docker_module.errors = docker.errors
+            builder = DockerBuilder(build_log_file=False)
+        with pytest.raises(DockerBuildException) as raised:
+            builder.build_image(
+                impl_name="picoquic",
+                version="rfc9000",
+                dockerfile_path=dockerfile,
+                context_path=tmp_path,
+                config={
+                    "build_mode": "",
+                    "runtime_mode": "minimal",
+                    "z3_source": "local",
+                    "commit": "abc123",
+                    "dependencies": {},
+                },
+            )
+    return builder, raised.value
+
+
+class TestAFailedBuildsError:
+    """What a failed Buildx build's error keeps of the build."""
+
+    def test_the_kept_error_of_a_failed_build_keeps_no_frame_of_the_build(
+        self, mock_docker_client, tmp_path, monkeypatch
+    ):
+        """The builder's handler keeps the build's error without the build's frame.
+
+        The error the build raises still has the build's frame, whose result
+        holds the build's whole output.
+        """
+        monkeypatch.chdir(tmp_path)
+
+        builder, error = _failed_build(
+            mock_docker_client, tmp_path, _BuildProcess(hangs=False)
+        )
+
+        assert "Buildx build failed" in str(error)
+        handler = builder.fast_fail_handler
+        assert _fields(handler.critical_error) == _fields(error)
+        assert handler.error_history
+        for _, kept in handler.error_history:
+            assert _kept_frames(kept) == []
+        assert any(
+            isinstance(value, subprocess.CompletedProcess)
+            and BUILD_LINES[-1] in (value.stdout or "")
+            for frame in _kept_frames(error)
+            for value in frame.f_locals.values()
+        )
+
+    def test_a_timed_out_builds_error_chains_a_timeout_without_the_output(
+        self, mock_docker_client, tmp_path, monkeypatch
+    ):
+        """The timeout a timed-out build's error is raised during keeps no output."""
+        monkeypatch.chdir(tmp_path)
+
+        _, error = _failed_build(
+            mock_docker_client, tmp_path, _BuildProcess(hangs=True)
+        )
+
+        assert "Buildx build timeout after 2 hours" in str(error)
+        timeout = error.__context__
+        assert isinstance(timeout, subprocess.TimeoutExpired)
+        assert timeout.cmd[:3] == ["docker", "buildx", "build"]
+        assert timeout.output is None
+        assert timeout.stderr is None
 
 
 if __name__ == "__main__":

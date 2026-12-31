@@ -12,14 +12,18 @@ env:
   PYTHON_VERSION: '3.10'
 
 jobs:
-  # Stage 1: Fast Validation (< 2 minutes)
+  # Stage 1: Fast Validation
   fast-validation:
     name: Fast Validation
-    runs-on: ubuntu-latest
-    timeout-minutes: 3
+    # A fixed system. ubuntu-latest is now 26.04, whose mkdir can let two calls make
+    # the same folder; some tests count on that not happening.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
 
     steps:
     - uses: actions/checkout@v4
+      with:
+        submodules: true  # panther_ivy, which the suite imports
 
     - name: Set up Python
       uses: actions/setup-python@v5
@@ -35,16 +39,21 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install -e .
-        pip install pytest pytest-xdist pytest-mock hypothesis
+        # defusedxml: panther/builder_metrics imports it, no extra names it
+        pip install -e ".[tests,web]" defusedxml
 
+    # A unit test that runs for 3 minutes is stopped and named. By signal, which
+    # fails that test alone; a Hypothesis test by thread, which ends its worker.
+    # 4 workers, here and below: auto would count two hardware threads as one
+    # processor.
     - name: Run fast unit tests
       run: |
         pytest tests/unit/ \
-          -n auto \
+          -n 4 \
           -m "not (slow or requires_docker or requires_network)" \
           -x --tb=short \
           --durations=5 \
+          --timeout=180 --timeout-method=signal \
           -p no:panther_metrics \
           --junit-xml=fast-test-results.xml
 
@@ -69,8 +78,8 @@ jobs:
   comprehensive-testing:
     name: Comprehensive Testing
     needs: fast-validation
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120  # for each category, until GitHub has shown real times
 
     strategy:
       matrix:
@@ -83,6 +92,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
+      with:
+        submodules: true  # panther_ivy, which the suite imports
 
     - name: Set up Python
       uses: actions/setup-python@v5
@@ -96,28 +107,29 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install -e .
-        pip install pytest pytest-xdist pytest-mock hypothesis pytest-cov
+        # defusedxml: panther/builder_metrics imports it, no extra names it
+        pip install -e ".[tests,web]" defusedxml
 
     - name: Run test category
       run: |
         case "${{ matrix.test-category }}" in
           "unit-complete")
-            pytest tests/unit/ -n auto -v \
+            pytest tests/unit/ -n 4 -v \
               --cov=panther \
               --cov-report=xml \
               --cov-report=html \
               --junit-xml=unit-test-results.xml \
+              --timeout=180 --timeout-method=signal \
               -p no:panther_metrics
             ;;
           "property-based")
-            pytest tests/property_based/ -n auto -v \
+            pytest tests/property_based/ -n 4 -v \
               --hypothesis-profile=ci \
               --junit-xml=property-test-results.xml \
               -p no:panther_metrics
             ;;
           "integration-basic")
-            pytest tests/integration/ -n auto -v \
+            pytest tests/integration/ -n 4 -v \
               -m "not (requires_network or requires_root)" \
               --junit-xml=integration-test-results.xml \
               -p no:panther_metrics || true  # Allow to continue for now
@@ -176,7 +188,7 @@ jobs:
           --tool semgrep
 
     - name: Security Scan with Trivy
-      uses: aquasecurity/trivy-action@master
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
       with:
         scan-type: 'fs'
         scan-ref: 'tests/'
@@ -211,6 +223,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
+      with:
+        submodules: true  # panther_ivy, which the suite imports
 
     - name: Set up Python
       uses: actions/setup-python@v5
@@ -220,14 +234,20 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install -e .
-        pip install pytest pytest-benchmark memory-profiler
+        # defusedxml: panther/builder_metrics imports it, no extra names it
+        pip install -e ".[tests,web]" defusedxml
+        pip install pytest-benchmark memory-profiler
 
+    # -n 0, against the -n auto of pytest.ini: two workers write one benchmark
+    # file and overwrite each other. The junit file keeps the recorded times,
+    # and says how many tests ran.
     - name: Run performance benchmarks
       run: |
         pytest tests/performance/ \
+          -n 0 \
           --benchmark-json=benchmark-results.json \
           --benchmark-min-rounds=3 \
+          --junit-xml=performance-test-results.xml \
           -p no:panther_metrics || true  # Don't fail if no performance tests exist
 
     - name: Upload benchmark results
@@ -235,7 +255,9 @@ jobs:
       if: always()
       with:
         name: benchmark-results
-        path: benchmark-results.json
+        path: |
+          benchmark-results.json
+          performance-test-results.xml
 
   # Final deployment readiness check
   deployment-ready:

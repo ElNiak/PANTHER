@@ -45,6 +45,7 @@ concrete environments override specific behavior while inheriting shared infrast
 """
 
 import os
+import shlex
 import subprocess
 import time
 from abc import abstractmethod
@@ -53,13 +54,20 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from omegaconf import OmegaConf
 
+from panther.config.core.models.environment import NetworkEnvironmentConfig
 from panther.config.core.models.experiment import TestConfig
 from panther.config.core.models.global_config import GlobalConfig
 from panther.config.core.models.service import ProtocolRole
+from panther.core.command_processor import CommandProcessor
+from panther.core.exceptions.fast_fail import PantherException
 from panther.core.outputs.output_collector import IOutputCollector
 from panther.core.utils.string_representation_mixin import StringRepresentationMixin
 
 # EnvironmentPluginEventMixin is already inherited through INetworkEnvironment
+from panther.plugins.environments.environment_event_methods import (
+    failure_text,
+    setup_failure_was_sent,
+)
 from panther.plugins.environments.network_environment.network_environment_interface import (
     INetworkEnvironment,
 )
@@ -90,6 +98,9 @@ class BaseNetworkEnvironment(INetworkEnvironment, StringRepresentationMixin):
     ``environment_setup_completed``, ``environment_teardown_started``,
     ``environment_teardown_completed``, ``environment_error_occurred``.
     """
+
+    # The network interface whose packets each service's capture holds
+    _capture_interface = "any"
 
     def __init__(
         self,
@@ -144,6 +155,8 @@ class BaseNetworkEnvironment(INetworkEnvironment, StringRepresentationMixin):
     def _get_user_mapping_config(self) -> Optional[str]:
         """Get user mapping configuration for containers.
 
+        An id of 0 is an id like any other: it names root.
+
         Returns:
             Optional[str]: User mapping string in format 'uid:gid' or None for root
         """
@@ -157,8 +170,9 @@ class BaseNetworkEnvironment(INetworkEnvironment, StringRepresentationMixin):
             try:
                 import os
 
-                uid = user_config.custom_uid or os.getuid()
-                gid = user_config.custom_gid or os.getgid()
+                uid, gid = user_config.custom_uid, user_config.custom_gid
+                uid = os.getuid() if uid is None else uid
+                gid = os.getgid() if gid is None else gid
                 return f"{uid}:{gid}"
             except (AttributeError, OSError):
                 if user_config.fallback_to_root:
@@ -168,7 +182,7 @@ class BaseNetworkEnvironment(INetworkEnvironment, StringRepresentationMixin):
                     raise RuntimeError(
                         "Cannot determine host user ID and fallback disabled"
                     )
-        elif user_config.custom_uid and user_config.custom_gid:
+        elif user_config.custom_uid is not None and user_config.custom_gid is not None:
             return f"{user_config.custom_uid}:{user_config.custom_gid}"
 
         return None
@@ -193,7 +207,23 @@ class BaseNetworkEnvironment(INetworkEnvironment, StringRepresentationMixin):
         """Common setup workflow for network environments.
 
         This method provides the standard setup sequence while allowing
-        subclasses to customize specific steps.
+        subclasses to customize specific steps. An error that ends it is logged
+        and sent with the environment's setup failed event, once, before it is
+        raised again.
+
+        Args:
+            services_managers: The managers of the test's services.
+            test_config: The test's configuration.
+            global_config: The run's global configuration.
+            timestamp: The timestamp that the generated files carry.
+            plugin_manager: The manager of the plugins.
+            execution_environment: The test's execution environments.
+
+        Returns:
+            True when the environment is set up.
+
+        Raises:
+            Exception: Whatever a step raises, unchanged.
         """
         self.notify_environment_setup_started(
             details={
@@ -213,21 +243,22 @@ class BaseNetworkEnvironment(INetworkEnvironment, StringRepresentationMixin):
         )
         self.setup_start_time = time.time()
         self.logger.info(f"Setting up {self.env_sub_type} environment")
-        self.update_environment(
-            execution_environment,
-            global_config,
-            plugin_manager,
-            services_managers,
-            test_config,
-        )
-
-        # Process output directory
-        self._process_output_directory(self.output_dir)
-
-        # Setup base configuration
-        self._validate_base_config()
 
         try:
+            self.update_environment(
+                execution_environment,
+                global_config,
+                plugin_manager,
+                services_managers,
+                test_config,
+            )
+
+            # Process output directory
+            self._process_output_directory(self.output_dir)
+
+            # Setup base configuration
+            self._validate_base_config()
+
             # Prepare environment
             self.prepare_environment()
 
@@ -251,36 +282,77 @@ class BaseNetworkEnvironment(INetworkEnvironment, StringRepresentationMixin):
             return True
 
         except Exception as e:
-            self.logger.error(f"Environment setup failed: {e}")
-
-            # Notify failure
-            self.notify_environment_setup_completed(
-                success=False, details={"error": str(e)}
-            )
+            self._report_failed_setup(e, execution_environment)
 
             # Attempt cleanup
             self._safe_cleanup()
 
             raise
 
+    def _report_failed_setup(
+        self, error: Exception, execution_environment: List["IExecutionEnvironment"]
+    ) -> None:
+        """Log the error that ended the set-up, and send its event.
+
+        An execution environment that failed may have sent that error itself:
+        it is not sent again then. An error met here is logged and not raised,
+        so that the one that ended the set-up goes on.
+
+        Args:
+            error: What ended the set-up.
+            execution_environment: The test's execution environments.
+        """
+        try:
+            text = failure_text(error, self.logger)
+            self.logger.error(
+                f"Environment setup failed for {self.env_sub_type} environment: "
+                f"{text}"
+            )
+            if not setup_failure_was_sent(text, execution_environment):
+                self.notify_environment_setup_completed(
+                    success=False,
+                    details={"error": text, "error_type": type(error).__name__},
+                )
+        except Exception as e:
+            self.logger.error(
+                "Could not report the failed environment setup: "
+                f"{type(e).__name__}: {e}"
+            )
+
     def teardown_environment(self) -> None:
         """Common teardown workflow for network environments.
 
         This method provides the standard teardown sequence while allowing
         subclasses to customize specific steps.
+
+        The teardown failed when a step raises, which ends it, and also when it
+        goes on after an error that the lifecycle manager kept. Either is sent
+        with the environment's teardown failed event and not raised.
         """
         if self.teardown_complete:
             self.logger.debug("Environment already torn down")
             return
 
+        services_stopped = False
         try:
             self.logger.info(f"Tearing down {self.env_sub_type} environment")
 
             # Notify teardown started
-            self.notify_environment_event("environment_teardown_started")
+            self.notify_environment_event(
+                "environment_teardown_started",
+                details={
+                    "reason": (
+                        "early_termination"
+                        if self._early_termination_requested
+                        else "test_completed"
+                    )
+                },
+            )
 
             # Perform environment-specific teardown
             self._teardown_environment()
+            kept_error = self._kept_teardown_error()
+            services_stopped = kept_error is None
 
             # Register outputs after services have stopped but before cleanup
             try:
@@ -309,16 +381,46 @@ class BaseNetworkEnvironment(INetworkEnvironment, StringRepresentationMixin):
             # Mark teardown complete
             self.teardown_complete = True
 
-            # Notify teardown completed
-            self.notify_environment_teardown(success=True)
+            # Notify teardown completed, or the error it went on after
+            if kept_error is None:
+                self.notify_environment_teardown(success=True)
+            else:
+                self.notify_environment_teardown(
+                    success=False,
+                    details={
+                        "error": kept_error,
+                        "partial_cleanup": services_stopped,
+                    },
+                )
 
         except Exception as e:
             self.logger.error(f"Error during teardown: {e}")
 
-            # Notify teardown failure
-            self.notify_environment_teardown(success=False, details={"error": str(e)})
+            # Notify teardown failure: "error" is the one that ended it, and the
+            # event's message also holds one that was kept before it
+            errors = [self._kept_teardown_error(), str(e)]
+            self.notify_environment_teardown(
+                success=False,
+                details={
+                    "error": str(e),
+                    "error_message": "; ".join(filter(None, errors)),
+                    "error_type": type(e).__name__,
+                    "partial_cleanup": services_stopped,
+                },
+            )
 
             # Don't re-raise to allow cleanup to continue
+
+    def _kept_teardown_error(self) -> Optional[str]:
+        """Return the error that the lifecycle manager kept from its teardown.
+
+        Returns:
+            The error's text; None when it kept none, or for an environment
+            that has no lifecycle manager.
+        """
+        lifecycle_manager = getattr(self, "lifecycle_manager", None)
+        kept = getattr(lifecycle_manager, "teardown_error", None)
+        return kept if isinstance(kept, str) and kept else None
 
     @abstractmethod
     def _teardown_environment(self) -> None:
@@ -398,32 +500,35 @@ class BaseNetworkEnvironment(INetworkEnvironment, StringRepresentationMixin):
             self.logger.error(f"Failed to run environment: {e}")
             raise
 
-    def prepare(self) -> bool:
+    def prepare(self) -> None:
         """Common prepare implementation.
 
-        Most network environments have similar prepare logic.
+        Most network environments have similar prepare logic. An error ends the
+        preparation and is not logged here: setup_environment logs it, reports
+        the failed set-up and raises it. Only a capture that cannot be added to a
+        service is logged and passed over.
+
+        Raises:
+            OSError: When a log folder cannot be made.
+            PantherException: When the post-compile phase that a service's waits
+                are added to has a shape that the command processor refuses.
+            Exception: What a service manager raises when its commands, volumes
+                or role are read.
         """
-        try:
-            self.logger.info(f"Preparing {self.env_sub_type} environment")
+        self.logger.info(f"Preparing {self.env_sub_type} environment")
 
-            # Ensure directories exist
-            self._ensure_directories()
+        # Ensure directories exist
+        self._ensure_directories()
 
-            # Create log directories for services
-            for service in self.services_managers:
-                self.create_log_dir(service)
+        # Create log directories for services
+        for service in self.services_managers:
+            self.create_log_dir(service)
 
-            # Add packet capture commands to services
-            self._add_packet_capture_commands()
-            self.__add_wait_for_testers()
-            self.__add_volumes_to_services()
-            self.logger.info("Environment prepared successfully")
-
-            return True
-
-        except Exception as e:
-            self.logger.error(f"Failed to prepare environment: {e}")
-            return False
+        # Add packet capture commands to services
+        self._add_packet_capture_commands()
+        self.__add_wait_for_testers()
+        self.__add_volumes_to_services()
+        self.logger.info("Environment prepared successfully")
 
     def __add_volumes_to_services(self) -> None:
         """Add shared volumes to all services.
@@ -447,10 +552,23 @@ class BaseNetworkEnvironment(INetworkEnvironment, StringRepresentationMixin):
             )
 
     def __add_wait_for_testers(self) -> None:
-        """Add wait commands for all services to ensure they are ready before running tests.
+        """Append each service's coordination waits to its post_compile_cmds.
 
-        This method injects wait commands into each service's pre_run_cmds
-        to ensure they are ready before proceeding with the experiment.
+        In a test where some service is a tester (``is_tester()``), every
+        service that is not a tester first waits for the marker an Ivy
+        tester's compile step writes (``/app/coordination/*ivy*_ready``), and
+        every service that is not a client, a tester included, logs that the
+        compilation is complete. In a test without a tester no service gets
+        that wait or that log line.
+
+        With or without a tester, every client then waits for the marker of
+        the server it targets (``/app/coordination/server_ready_<target>``),
+        and every service gets the coordination volume. A client whose target
+        is no server of the test waits for any server's marker.
+
+        A wait checks once a second and exits with status 1 when its marker is
+        still missing at its limit: ``ivy_compile_wait_seconds`` of the
+        environment's configuration for the first wait, 300 for the second.
         """
         if not hasattr(self, "services_managers") or not self.services_managers:
             self.logger.debug(
@@ -458,6 +576,12 @@ class BaseNetworkEnvironment(INetworkEnvironment, StringRepresentationMixin):
             )
             return
         self.logger.info("Adding wait commands to services")
+        has_tester = any(service.is_tester() for service in self.services_managers)
+        ivy_limit = getattr(
+            self.env_config_to_test,
+            "ivy_compile_wait_seconds",
+            NetworkEnvironmentConfig.model_fields["ivy_compile_wait_seconds"].default,
+        )
         for service in self.services_managers:
             self.logger.debug(
                 f"Processing service: {service.service_name} (client={service.is_client()}, server={service.is_server()}, tester={service.is_tester()})"
@@ -469,8 +593,9 @@ class BaseNetworkEnvironment(INetworkEnvironment, StringRepresentationMixin):
             # Determine service characteristics
             wait_commands = []
 
-            # All non-tester services wait for ivy compilation first
-            if not service.is_tester():
+            # In a test with a tester, all non-tester services wait for ivy
+            # compilation first
+            if has_tester and not service.is_tester():
                 self.logger.debug(
                     f"Adding ivy compilation wait logic for service: {service.service_name}"
                 )
@@ -479,7 +604,7 @@ class BaseNetworkEnvironment(INetworkEnvironment, StringRepresentationMixin):
                     + service.service_name
                     + ' waiting for ivy compilation..." >> /app/logs/coordination.log\n'
                     "WAIT_COUNT=0\n"
-                    "while [ $WAIT_COUNT -lt 300 ]; do\n"
+                    f"while [ $WAIT_COUNT -lt {ivy_limit} ]; do\n"
                     "\tif ls /app/coordination/*ivy*_ready 1>/dev/null 2>&1; then\n"
                     '\t\techo "Ivy compilation complete for '
                     + service.service_name
@@ -489,7 +614,7 @@ class BaseNetworkEnvironment(INetworkEnvironment, StringRepresentationMixin):
                     "\tsleep 1\n"
                     "\tWAIT_COUNT=$((WAIT_COUNT + 1))\n"
                     "done\n"
-                    "if [ $WAIT_COUNT -ge 300 ]; then\n"
+                    f"if [ $WAIT_COUNT -ge {ivy_limit} ]; then\n"
                     '\techo "ERROR: Timeout waiting for ivy compilation for '
                     + service.service_name
                     + '" >> /app/logs/coordination.log\n'
@@ -498,19 +623,28 @@ class BaseNetworkEnvironment(INetworkEnvironment, StringRepresentationMixin):
                 )
                 wait_commands.append(wait_script)
 
-            # After ivy compilation, different services have different additional waits
+            # With or without a tester, a client waits for a server
             if service.is_client():
                 self.logger.debug(
                     f"Adding client wait logic for service: {service.service_name}"
                 )
-                # Client services also wait for server readiness
+                # Client services wait for server readiness
+                marker = self._server_marker_awaited_by(service)
                 wait_script = (
                     '\necho "Client '
                     + service.service_name
                     + ' now waiting for server services..." >> /app/logs/coordination.log\n'
                     "WAIT_COUNT=0\n"
                     "while [ $WAIT_COUNT -lt 300 ]; do\n"
-                    "\tif ls /app/coordination/*server*_ready 1>/dev/null 2>&1; then\n"
+                    # Server readiness markers are written as
+                    # `server_ready_<service>`: the READY_FILE of a server in
+                    # entrypoint.sh.jinja, whose own cleanup of stale files
+                    # removes `server_ready_*`.
+                    # The previous glob here was `*server*_ready`, which requires
+                    # a `_ready` SUFFIX and therefore never matched
+                    # `server_ready_iut` -- every client waited the full 300 s
+                    # and the run died on the service timeout instead.
+                    f"\tif ls {marker} 1>/dev/null 2>&1; then\n"
                     '\t\techo "Server services ready - client '
                     + service.service_name
                     + ' can proceed" >> /app/logs/coordination.log\n'
@@ -531,18 +665,25 @@ class BaseNetworkEnvironment(INetworkEnvironment, StringRepresentationMixin):
                 self.logger.debug(
                     f"No additional wait logic needed for service: {service.service_name}"
                 )
-                # Other non-tester services just wait for ivy
-                wait_commands.append(
-                    'echo "Ivy compilation complete - '
-                    + service.service_name
-                    + ' ready to proceed" >> /app/logs/coordination.log'
-                )
+                # In a test with a tester, the others log that the compilation is done
+                if has_tester:
+                    wait_commands.append(
+                        'echo "Ivy compilation complete - '
+                        + service.service_name
+                        + ' ready to proceed" >> /app/logs/coordination.log'
+                    )
 
             # Add wait commands to post_compile_cmds if any were defined
             if wait_commands:
-                service.run_cmd["post_compile_cmds"] = (
-                    service.run_cmd["post_compile_cmds"] + wait_commands
-                )
+                post_compile = service.run_cmd["post_compile_cmds"]
+                try:
+                    joined = post_compile + wait_commands
+                except TypeError:
+                    self._refuse_a_misshapen_phase(
+                        service, "post_compile_cmds", post_compile
+                    )
+                    raise
+                service.run_cmd["post_compile_cmds"] = joined
                 self.logger.debug(
                     f"Added coordination wait commands to {service.service_name} (client={service.is_client()}, server={service.is_server()}, tester={service.is_tester()})"
                 )
@@ -551,11 +692,58 @@ class BaseNetworkEnvironment(INetworkEnvironment, StringRepresentationMixin):
                     f"No coordination wait needed for {service.service_name}"
                 )
 
+    def _server_marker_awaited_by(self, client: IServiceManager) -> str:
+        """Return the readiness marker that a client waits for, as a shell word.
+
+        Args:
+            client: The client's service manager.
+
+        Returns:
+            The path of its target's marker. When its target is no server of
+            this test, which writes no such marker, the pattern of every
+            server's.
+        """
+        markers = "/app/coordination/server_ready_"
+        config = getattr(client, "service_config_to_test", None)
+        target = getattr(getattr(config, "protocol", None), "target", None)
+        servers = [s.service_name for s in self.services_managers if s.is_server()]
+        return markers + (shlex.quote(target) if target in servers else "*")
+
+    @staticmethod
+    def _refuse_a_misshapen_phase(
+        service: IServiceManager, phase: str, commands: Any
+    ) -> None:
+        """Let the command processor name a phase that a list could not be added to.
+
+        A shape that the processor accepts passes: the caller raises its own
+        error then.
+
+        Args:
+            service: The service whose phase it is.
+            phase: The phase's key in the service's commands.
+            commands: What the service holds there.
+
+        Raises:
+            PantherException: When the processor refuses the phase's shape. The
+                message names the service and the phase.
+        """
+        try:
+            CommandProcessor().process_commands({phase: commands})
+        except PantherException as error:
+            raise PantherException(
+                message=f"Service '{service.service_name}': {error}",
+                severity=error.severity,
+                category=error.category,
+                context={**error.context, "service_name": service.service_name},
+            ) from error
+
     def _add_packet_capture_commands(self) -> None:
         """Add packet capture commands to all services.
 
         This method injects tshark commands into each service's pre_run_cmds
-        to enable packet capture for network analysis.
+        to enable packet capture for network analysis. The capture is the file
+        that the service's output patterns call "pcap", which PANTHER collects, or
+        <service>.pcap in its log folder; tshark's errors go to packet_capture.log.
         """
         if not hasattr(self, "services_managers") or not self.services_managers:
             self.logger.debug(
@@ -564,6 +752,8 @@ class BaseNetworkEnvironment(INetworkEnvironment, StringRepresentationMixin):
             return
 
         self.logger.info("Adding packet capture commands to services")
+        # What the collection of the outputs looks at
+        self._captures = {}
 
         for service in self.services_managers:
             try:
@@ -581,10 +771,19 @@ class BaseNetworkEnvironment(INetworkEnvironment, StringRepresentationMixin):
                     timeout = service.service_config_to_test.timeout
 
                 pcap_file = f"/app/logs/{service_name}.pcap"
+                if hasattr(service, "get_output_file_paths"):
+                    paths = service.get_output_file_paths()
+                    pcap_file = paths.get("pcap", pcap_file)
+                self._captures[service_name] = pcap_file
+                pcap_file = shlex.quote(pcap_file)
                 # Create the pcap file first
                 touch_cmd = f"touch {pcap_file};"
                 # Run tshark in background for packet capture
-                tshark_cmd = f"(tshark -a duration:{timeout} -i any -w {pcap_file} &);"
+                tshark_cmd = (
+                    f"(tshark -a duration:{timeout} "
+                    f"-i {self._capture_interface} -w {pcap_file} "
+                    "2>> /app/logs/packet_capture.log &);"
+                )
                 # Add to pre_run_cmds using the mixin method if available
                 service.run_cmd["pre_run_cmds"] = service.run_cmd["pre_run_cmds"] + [
                     f"echo 'Starting packet capture for {service_name}...' >> /app/logs/packet_capture.log;",

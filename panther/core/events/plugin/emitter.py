@@ -73,7 +73,24 @@ class PluginEventEmitter(EventEmitterBase):
         service_type: str,
         service_config: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """Emit a plugin service created event."""
+        """Emit a plugin service created event.
+
+        Args:
+            plugin_id: Identifier of the plugin that created the service.
+            plugin_name: Name of that plugin.
+            plugin_type: Type of that plugin.
+            service_id: Identifier of the created service.
+            service_name: Name of the created service.
+            service_type: Type of the created service.
+            service_config: Optional configuration of the created service.
+
+        Raises:
+            ValueError: If ``plugin_id``, ``service_id`` or ``service_name`` is
+                ``None``; no event is emitted then.
+        """
+        self._validate_required_fields(
+            plugin_id=plugin_id, service_id=service_id, service_name=service_name
+        )
         event = PluginServiceCreatedEvent(
             plugin_id=plugin_id,
             plugin_name=plugin_name,

@@ -1,9 +1,5 @@
 """Tests for the network resolution interface (context builder)."""
 
-import pytest
-
-pytestmark = [pytest.mark.unit]
-
 
 class _FakeManager:
     """Minimal stand-in for a service manager carrying just the attributes.

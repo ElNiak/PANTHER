@@ -187,6 +187,7 @@ def mock_results_service(monkeypatch):
     mock_svc.get_test_results.return_value = []
     mock_svc.get_service_health.return_value = []
     mock_svc.read_log_lines.return_value = []
+    mock_svc.unread_paths.return_value = []
     monkeypatch.setattr(
         "panther.webapp.pages.dashboard.ResultsService",
         lambda *a, **kw: mock_svc,

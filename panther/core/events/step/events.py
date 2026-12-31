@@ -45,16 +45,6 @@ class StepEvent(BaseEvent):
         self.step_name = step_name
         self.test_case_id = test_case_id
 
-    @property
-    def step_name_property(self) -> str:
-        """Return the step name."""
-        return self.data.get("step_name", "")
-
-    @property
-    def test_case_id_property(self) -> Optional[str]:
-        """Return the test case ID."""
-        return self.data.get("test_case_id")
-
 
 class StepExecutionStartedEvent(StepEvent):
     """Event emitted when step execution starts."""

@@ -13,21 +13,19 @@ Default observer types registered at initialization:
 Module-level convenience functions:
     - ``get_observer_factory()`` -- get/create the global factory singleton
     - ``create_observer(type, **kwargs)`` -- shorthand for factory creation
-    - ``create_default_observers(config)`` -- create a standard observer set
 
 Builder functions:
     - ``create_logger()`` -- Create a ``LoggerObserver`` with color/format config
     - ``create_metrics()`` -- Create a ``MetricsObserver`` with collection intervals
-    - ``create_storage()`` -- Create a ``StorageObserver`` with path/retention config
+    - ``create_storage()`` -- Create a ``StorageObserver`` from the storage config
+      (path, format, size cap, compression, backups)
     - ``create_experiment_observer()`` -- Create an ``ExperimentObserver`` with timing/steps
-    - ``create_default_observer_set()`` -- Create the standard observer set from config dict
 
 Example:
     Programmatic observer creation::
 
         factory = get_observer_factory()
-        factory.register_observer_type("custom", MyCustomObserver)
-        obs = factory.create_observer("custom", auto_register=True, priority=5)
+        obs = factory.create_observer("metrics", auto_register=True, priority=5)
 
     Configuration-driven creation::
 
@@ -39,11 +37,11 @@ import inspect
 import logging
 from typing import Any, Dict, List, Optional, Union
 
-from panther.config.core.models import BaseObserverConfig
 from panther.config.core.models.observer import (
     ExperimentObserverConfig,
     LoggerObserverConfig,
     MetricsObserverConfig,
+    ObserversConfig,
     StorageObserverConfig,
 )
 from panther.core.events.base.event_base import BaseEvent as Event
@@ -62,38 +60,36 @@ from panther.core.observer.management.event_manager import EventManager
 class ObserverFactory:
     """Factory for creating and managing observer instances.
 
-    Provides centralized observer creation with type registration, named
-    instance tracking, configuration management, and optional auto-registration
-    with the ``EventManager``.
+    Provides centralized observer creation from the default observer types,
+    named instance tracking, and optional auto-registration with the
+    ``EventManager``.
 
     Attributes:
         _registered_types: Maps type name strings to observer classes.
         _observer_instances: Maps instance names to live observer instances.
-        _configurations: Default configuration dicts per observer type.
         _event_manager: Optional EventManager for auto-registration.
-        _observer_config: Pydantic-validated ``BaseObserverConfig`` for default values.
+        _observer_config: Pydantic-validated ``ObserversConfig`` for default values
+            (its defaults when no ``GlobalConfig`` was given).
 
     Example:
-        Register a custom type and create an instance::
+        Create a named instance of a default type::
 
             factory = ObserverFactory()
-            factory.register_observer_type("my_type", MyObserver)
-            obs = factory.create_observer("my_type", name="obs1", priority=5)
+            obs = factory.create_observer("metrics", name="obs1", priority=5)
     """
 
     def __init__(
         self,
         event_manager: Optional[EventManager] = None,
-        observer_config: Optional[BaseObserverConfig] = None,
+        observer_config: Optional[ObserversConfig] = None,
     ):
         """Initialize ObserverFactory."""
         self.logger = logging.getLogger(__name__)
         self._registered_types: Dict[str, type[IObserver]] = {}  # Observer class types
         self._observer_instances: Dict[str, IObserver] = {}  # Named observer instances
-        self._configurations: Dict[str, Dict[str, Any]] = {}  # Observer configurations
         self._event_manager = event_manager  # Event manager for registering observers
         self._observer_config = (
-            observer_config or BaseObserverConfig()
+            observer_config or ObserversConfig()
         )  # Global observer configuration
         self._initialize_default_observers()
 
@@ -117,11 +113,6 @@ class ObserverFactory:
         """
         self._event_manager = event_manager
         self.logger.debug("Set event manager for observer factory")
-
-    def register_observer_type(self, name: str, observer_class: type[IObserver]):
-        """Register a custom observer type."""
-        self._registered_types[name] = observer_class
-        self.logger.debug("Registered observer type: %s", name)
 
     def create_observer(
         self,
@@ -153,13 +144,7 @@ class ObserverFactory:
 
         observer_class = self._registered_types[observer_type]
 
-        # Apply any stored configuration for this type
-        config = {}
-        if observer_type in self._configurations:
-            config.update(self._configurations[observer_type])
-
-        # Override with provided kwargs
-        config.update(kwargs)
+        config = dict(kwargs)
 
         # Filter config to only include parameters accepted by the constructor
         sig = inspect.signature(observer_class.__init__)
@@ -180,31 +165,58 @@ class ObserverFactory:
                         "Observer with name '%s' already exists. Replacing with new instance.",
                         name,
                     )
-                    # Unregister the old observer from event manager if it exists
-                    old_observer = self._observer_instances[name]
-                    if (
-                        auto_register
-                        and self._event_manager
-                        and hasattr(self._event_manager, "unregister_observer")
-                    ):
-                        try:
-                            self._event_manager.unregister_observer(old_observer)
-                        except Exception:
-                            pass  # Best effort cleanup
+                    # The old observer leaves the event manager before the
+                    # name points at the new one, so a failed unregister
+                    # keeps the old mapping
+                    if auto_register:
+                        self._unregister_from_event_manager(
+                            self._observer_instances[name]
+                        )
                 self.register_observer(name, observer)
 
             # Auto-register with event manager if requested and event manager is set
-            if auto_register and self._event_manager:
-                self._event_manager.register_observer(observer, event_types, priority)
-                self.logger.debug(
-                    "Auto-registered observer with event manager, priority: %d",
-                    priority,
-                )
+            if auto_register:
+                self._register_with_event_manager(observer, event_types, priority)
 
             return observer
         except (ValueError, TypeError, AttributeError) as e:
             self.logger.error("Failed to create observer %s: %s", observer_type, e)
             raise
+
+    def _unregister_from_event_manager(self, observer: IObserver) -> None:
+        """Unregister an observer from the event manager, if one is set.
+
+        Args:
+            observer: Observer instance to unregister
+        """
+        if self._event_manager and hasattr(self._event_manager, "unregister_observer"):
+            self._event_manager.unregister_observer(observer)
+
+    def _register_with_event_manager(
+        self,
+        observer: IObserver,
+        event_types: Optional[List[Union[str, Event]]],
+        priority: int,
+        old_observer: Optional[IObserver] = None,
+    ) -> None:
+        """Register an observer with the event manager, if one is set.
+
+        Args:
+            observer: Observer instance to register
+            event_types: Event types to subscribe to (None for all events)
+            priority: Priority for the registration
+            old_observer: The observer this one replaces under its name; it is
+                unregistered from the event manager first
+        """
+        if not self._event_manager:
+            return
+        if old_observer is not None:
+            self._unregister_from_event_manager(old_observer)
+        self._event_manager.register_observer(observer, event_types, priority)
+        self.logger.debug(
+            "Auto-registered observer with event manager, priority: %d",
+            priority,
+        )
 
     def register_observer(self, name: str, observer: IObserver) -> None:
         """Register an existing observer instance with a name.
@@ -242,101 +254,15 @@ class ObserverFactory:
         """
         return self._observer_instances.get(name, None)
 
-    def get_all_observers(self) -> Dict[str, IObserver]:
-        """Get all registered observers.
-
-        Returns:
-            Dict[str, IObserver]: Dictionary of named observer instances
-        """
-        return self._observer_instances.copy()
-
-    def get_available_types(self) -> List[str]:
-        """Get list of available observer types."""
-        return list(self._registered_types.keys())
-
-    def configure_observer_type(
-        self, observer_type: str, config: Dict[str, Any]
-    ) -> None:
-        """Configure default parameters for an observer type.
-
-        Args:
-            observer_type: Type of observer to configure
-            config: Configuration parameters to apply
-        """
-        self._configurations[observer_type] = config
-        self.logger.debug("Configured observer type: %s", observer_type)
-
-    def register_with_event_manager(
-        self,
-        observer: IObserver,
-        event_types: Optional[List[Union[str, Event]]] = None,
-        priority: int = 0,
-    ) -> None:
-        """Register an observer with the event manager.
-
-        Args:
-            observer: Observer instance to register
-            event_types: List of event types or None for all events
-            priority: Priority for observer registration
-
-        Raises:
-            RuntimeError: If no event manager is set
-        """
-        if not self._event_manager:
-            raise RuntimeError("No event manager set. Use set_event_manager() first.")
-
-        self._event_manager.register_observer(observer, event_types, priority)
-        self.logger.debug(
-            "Registered observer with event manager, priority: %d", priority
-        )
-
-    def unregister_from_event_manager(self, observer: IObserver) -> None:
-        """Unregister an observer from the event manager.
-
-        Args:
-            observer: Observer instance to unregister
-
-        Raises:
-            RuntimeError: If no event manager is set
-        """
-        if not self._event_manager:
-            raise RuntimeError("No event manager set. Use set_event_manager() first.")
-
-        self._event_manager.unregister_observer(observer)
-        self.logger.debug("Unregistered observer from event manager")
-
-    def set_observer_config(self, observer_config: BaseObserverConfig) -> None:
+    def set_observer_config(self, observer_config: ObserversConfig) -> None:
         """Set the observer configuration for this factory.
 
         Args:
-            observer_config: Observer configuration instance
+            observer_config: Observer configuration instance (a null one sets
+                ObserversConfig's defaults, as the constructor does)
         """
-        self._observer_config = observer_config
+        self._observer_config = observer_config or ObserversConfig()
         self.logger.debug("Set observer configuration for factory")
-
-    def batch_register_with_event_manager(
-        self, observers: list[tuple[IObserver, list[str | Event] | None, int]]
-    ) -> None:
-        """Register multiple observers with the event manager in a single call.
-
-        Args:
-            observers: List of tuples containing (observer, event_types, priority)
-                      where event_types can be None for all events
-
-        Raises:
-            RuntimeError: If no event manager is set
-        """
-        if not self._event_manager:
-            raise RuntimeError("No event manager set. Use set_event_manager() first.")
-
-        registered_count = 0
-        for observer, event_types, priority in observers:
-            self._event_manager.register_observer(observer, event_types, priority)
-            registered_count += 1
-
-        self.logger.debug(
-            "Batch registered %d observers with event manager", registered_count
-        )
 
 
 # Global factory instance
@@ -370,11 +296,6 @@ def create_observer(observer_type: str, **kwargs) -> IObserver:
     return factory.create_observer(observer_type, **kwargs)
 
 
-def create_default_observers(config: Dict[str, Any]) -> List[IObserver]:
-    """Convenience function to create default observers."""
-    return create_default_observer_set(config)
-
-
 # ── Builder Functions ────────────────────────────────────────────────
 
 
@@ -401,12 +322,8 @@ def create_logger(
     """
     factory = get_observer_factory(global_config)
 
-    # Start with default config from observer_config if available
-    logger_config = (
-        factory._observer_config.logger
-        if hasattr(factory, "_observer_config") and factory._observer_config
-        else LoggerObserverConfig()
-    )
+    # The factory's logger section, or its defaults when the section is null
+    logger_config = factory._observer_config.logger or LoggerObserverConfig()
 
     # Use model_dump to get all config fields, then add extra params
     config = logger_config.model_dump(exclude_none=True)
@@ -458,14 +375,10 @@ def create_metrics(
     Returns:
         MetricsObserver: Configured metrics observer
     """
-    factory = get_observer_factory()
+    factory = get_observer_factory(global_config)
 
-    # Start with default config from observer_config if available
-    metrics_config = (
-        factory._observer_config.metrics
-        if hasattr(factory, "_observer_config") and factory._observer_config
-        else MetricsObserverConfig()
-    )
+    # The factory's metrics section, or its defaults when the section is null
+    metrics_config = factory._observer_config.metrics or MetricsObserverConfig()
 
     # Use model_dump to get all config fields, then add extra params
     config = metrics_config.model_dump(exclude_none=True)
@@ -504,6 +417,21 @@ def create_storage(
 ) -> StorageObserver:
     """Create an enhanced storage observer.
 
+    The observer raises a resource exhaustion error below the global
+    configuration's ``fast_fail.disk_space_threshold_gb`` of free disk space;
+    without a global configuration it keeps its own threshold. A newly built
+    observer takes the threshold before it is registered with the event
+    manager. The observer already built for the storage path is handed back
+    instead, and takes the threshold too, while it may already be registered.
+    When registering a newly built observer, or one that was closed when it
+    was handed back, fails or is interrupted, it is unsubscribed, loses its name
+    and is released before the error goes on to the caller. The observer that
+    had the name before gets it back, but not its subscription: it was
+    unsubscribed to make room. One that was in use when it was handed back is
+    not released, but has lost its subscription if it had the same name. It
+    keeps the name asked for, and the observer that had that name before is
+    neither renamed nor subscribed again.
+
     Args:
         name: Optional name to register the observer with
         global_config: Optional global configuration object
@@ -516,14 +444,10 @@ def create_storage(
     Returns:
         StorageObserver: Configured storage observer
     """
-    factory = get_observer_factory()
+    factory = get_observer_factory(global_config)
 
-    # Start with default config from observer_config if available
-    storage_config = (
-        factory._observer_config.storage
-        if hasattr(factory, "_observer_config") and factory._observer_config
-        else StorageObserverConfig()
-    )
+    # The factory's storage section, or its defaults when the section is null
+    storage_config = factory._observer_config.storage or StorageObserverConfig()
 
     # Use model_dump to get all config fields, then override storage_path
     config = storage_config.model_dump(exclude_none=True)
@@ -540,14 +464,78 @@ def create_storage(
     if not auto_register:
         auto_register = storage_config.auto_register
 
-    return factory.create_observer(
+    # The observer takes the threshold before it is registered with the event
+    # manager, so it never checks an event at its previous threshold
+    old_observer = factory.get_observer(name) if name else None
+    observer = factory.create_observer(
         "storage",
         name=name,
-        auto_register=auto_register,
+        auto_register=False,
         event_types=event_types,
         priority=priority,
         **config,
     )
+    try:
+        threshold = getattr(
+            getattr(global_config, "fast_fail", None), "disk_space_threshold_gb", None
+        )
+        if threshold is not None:
+            observer.disk_critical_threshold = threshold
+        if auto_register:
+            factory._register_with_event_manager(
+                observer, event_types, priority, old_observer
+            )
+    except BaseException:
+        # An observer that was in use before belongs to whoever uses it
+        if not observer.in_use_when_handed_out:
+            _undo_create_storage(factory, observer, name, old_observer)
+        raise
+    return observer
+
+
+def _undo_create_storage(
+    factory: ObserverFactory,
+    observer: StorageObserver,
+    name: Optional[str],
+    old_observer: Optional[IObserver],
+) -> None:
+    """Unsubscribe, unname and release an observer whose registration failed.
+
+    A step that fails is logged at WARNING and the next ones still run, so
+    the caller gets the registration's own error. The next ones run also when
+    another interrupt ends a step; that interrupt then goes on to the caller.
+
+    Args:
+        factory: The factory that built the observer
+        observer: The observer built, or one handed back that nobody used
+        name: The name it was registered with, if any
+        old_observer: The observer that had the name before, which gets it
+            back but is not subscribed again; it can be the same observer,
+            which then loses the name
+    """
+
+    def restore_name():
+        if name and old_observer is not None and old_observer is not observer:
+            factory.register_observer(name, old_observer)
+        elif name:
+            factory.unregister_observer(name)
+
+    def run(step):
+        try:
+            step()
+        except Exception as undo_error:
+            factory.logger.warning(
+                "Undoing a storage observer's failed registration raised: %s",
+                undo_error,
+            )
+
+    try:
+        run(lambda: factory._unregister_from_event_manager(observer))
+    finally:
+        try:
+            run(restore_name)
+        finally:
+            run(observer.release)
 
 
 def create_experiment_observer(
@@ -577,12 +565,8 @@ def create_experiment_observer(
     """
     factory = get_observer_factory(global_config)
 
-    # Start with default config from observer_config if available
-    exp_config = (
-        factory._observer_config.experiment
-        if hasattr(factory, "_observer_config") and factory._observer_config
-        else ExperimentObserverConfig()
-    )
+    # The factory's experiment section, or its defaults when the section is null
+    exp_config = factory._observer_config.experiment or ExperimentObserverConfig()
 
     # Use model_dump to get all config fields, then override specifics
     config = exp_config.model_dump(exclude_none=True)
@@ -611,80 +595,14 @@ def create_experiment_observer(
     )
 
 
-def create_default_observer_set(config: Dict[str, Any]) -> List[IObserver]:
-    """Create a default set of observers based on configuration.
-
-    Args:
-        config: Framework configuration dictionary
-
-    Returns:
-        List of configured observer instances
-    """
-    factory = get_observer_factory()
-    observers = []
-
-    # Get global configuration if available
-    global_config = config.get("global_config")
-    output_dir = config.get("paths", {}).get("output_dir", "outputs")
-    test_name = config.get("test_name")
-
-    # Always create enhanced logger
-    logger_config = config.get("observer", {}).get("logger", {})
-    logger_obs = create_logger(
-        name="default_logger",
-        log_level=config.get("logging", {}).get("level", "INFO"),
-        global_config=global_config,
-        **logger_config,
-    )
-    observers.append(logger_obs)
-
-    # Create metrics observer if enabled
-    metrics_config = config.get("observer", {}).get("metrics", {})
-    if metrics_config.get("enabled", False):
-        metrics_obs = create_metrics(
-            name="default_metrics", output_dir=output_dir, **metrics_config
-        )
-        observers.append(metrics_obs)
-
-    # Create storage observer if enabled
-    storage_config = config.get("observer", {}).get("storage", {})
-    if storage_config.get("enabled", False):
-        storage_obs = create_storage(
-            name="default_storage", output_dir=output_dir, **storage_config
-        )
-        observers.append(storage_obs)
-
-    # Always create experiment observer for tracking and coordination
-    experiment_config = config.get("observer", {}).get("experiment", {})
-    experiment_obs = create_experiment_observer(
-        name="default_experiment",
-        test_name=test_name,
-        output_dir=output_dir,
-        global_config=global_config,
-        **experiment_config,
-    )
-    observers.append(experiment_obs)
-
-    # Register with event manager if available
-    if factory._event_manager:
-        for observer in observers:
-            factory._event_manager.register_observer(observer)
-
-    logger = logging.getLogger(__name__)
-    logger.info("Created default observer set with %d observers", len(observers))
-    return observers
-
-
 __all__ = [
     # Core factory
     "ObserverFactory",
     "get_observer_factory",
     "create_observer",
-    "create_default_observers",
     # Builder functions
     "create_logger",
     "create_metrics",
     "create_storage",
     "create_experiment_observer",
-    "create_default_observer_set",
 ]

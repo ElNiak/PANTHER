@@ -1,15 +1,55 @@
 """Base configuration class using pure Pydantic v2."""
 
 import json
+import types
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Type, TypeVar, Union
+from typing import (
+    Annotated,
+    Any,
+    Dict,
+    List,
+    Optional,
+    Set,
+    Type,
+    TypeVar,
+    Union,
+    get_args,
+    get_origin,
+)
 
 import yaml
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationInfo, field_validator
 
-from .utils.merge import deep_merge, dot_notation_update
+from .components.field_coercion import refuse_boolean
+from .utils.merge import deep_merge
+from .utils.sensitive_keys import mask_sensitive, sensitive_placeholder
 
 T = TypeVar("T", bound="BaseConfig")
+
+
+def _is_integer_annotation(annotation: Any) -> bool:
+    """Tell whether a field annotation is int, or int or None.
+
+    Args:
+        annotation: A field's annotation.
+
+    Returns:
+        True for int and for a union whose members other than None are all
+        int, a member wrapped in ``Annotated`` (such as ``PositiveInt`` or
+        ``conint(ge=0)`` in an ``Optional``) being read as the type it
+        wraps; False for bool, float, a union with another type, and
+        anything else.
+    """
+    if annotation is int:
+        return True
+    if get_origin(annotation) in (Union, types.UnionType):
+        members = [
+            get_args(arg)[0] if get_origin(arg) is Annotated else arg
+            for arg in get_args(annotation)
+            if arg is not type(None)
+        ]
+        return bool(members) and all(member is int for member in members)
+    return False
 
 
 class BaseConfig(BaseModel):
@@ -32,11 +72,21 @@ class BaseConfig(BaseModel):
         - ``use_enum_values=True`` — enums serialize as values
         - ``arbitrary_types_allowed=True`` — accepts non-standard types
 
+    An integer field refuses true and false, which would otherwise load as 1
+    and 0.
+
     Methods:
         Serialization: to_dict, to_yaml, to_json, save, load
-        Merging: merge, update_from_dict
-        Field access: get_field, update_field, has_field
-        Introspection: get_schema, validate_config, check_extra_fields, clone
+        Merging: merge
+        Introspection: validate_config, check_extra_fields, clone
+
+    The text of a config (``str``, ``repr``, f-strings, ``%s``) masks the value
+    of every sensitive field and key (``panther.config.core.utils.sensitive_keys``)
+    in its fields and in the mappings, lists, tuples, sets, frozensets and plain
+    pydantic models they hold, at any depth; a config it holds masks its own
+    text. A secret inside a value of another type, such as a command string,
+    is not masked. ``model_dump``, ``to_dict``, ``to_yaml`` and ``to_json`` keep
+    the values.
     """
 
     model_config = ConfigDict(
@@ -45,6 +95,33 @@ class BaseConfig(BaseModel):
         use_enum_values=True,
         arbitrary_types_allowed=True,
     )
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def refuse_boolean_in_integer_fields(cls, value: Any, info: ValidationInfo) -> Any:
+        """Refuse true or false in an integer field, before it is read as 1 or 0.
+
+        Args:
+            value: The configured value, as given.
+            info: The field being validated.
+
+        Returns:
+            The value, unchanged.
+
+        Raises:
+            ValueError: If the field is int, or int or None, and the value is
+                True or False.
+        """
+        field = cls.model_fields.get(info.field_name)
+        if field is not None and _is_integer_annotation(field.annotation):
+            return refuse_boolean(value, info.field_name)
+        return value
+
+    def __repr_args__(self):
+        """Yield the fields pydantic's text shows, sensitive values masked."""
+        for name, value in super().__repr_args__():
+            placeholder = sensitive_placeholder(name) if name is not None else None
+            yield name, placeholder if placeholder else mask_sensitive(value)
 
     def validate_config(self) -> "BaseConfig":
         """Perform full validation with context."""
@@ -62,7 +139,7 @@ class BaseConfig(BaseModel):
             exclude=excluded_fields,
         )
 
-    def to_yaml(self, resolve: bool = True) -> str:
+    def to_yaml(self) -> str:
         """Convert to YAML string."""
         return yaml.dump(self.to_dict(), default_flow_style=False, sort_keys=False)
 
@@ -79,10 +156,6 @@ class BaseConfig(BaseModel):
             other_dict = other
         merged = deep_merge(self_dict, other_dict)
         return self.__class__(**merged)
-
-    def get_schema(self) -> Dict[str, Any]:
-        """Get JSON schema for this configuration."""
-        return self.model_json_schema()
 
     def save(self, path: Union[str, Path], format: Optional[str] = None) -> None:
         """Save configuration to file."""
@@ -111,35 +184,6 @@ class BaseConfig(BaseModel):
         else:
             raise ValueError(f"Unsupported file type: {path.suffix}")
         return cls(**data)
-
-    def update_field(self, field_path: str, value: Any) -> "BaseConfig":
-        """Update a nested field using dot notation."""
-        data = self.to_dict(exclude_none=False)
-        dot_notation_update(data, field_path, value)
-        return self.__class__(**data)
-
-    def get_field(self, field_path: str, default: Any = None) -> Any:
-        """Get a nested field using dot notation."""
-        data = self.to_dict(exclude_none=False)
-        keys = field_path.split(".")
-        current = data
-        for key in keys:
-            if isinstance(current, dict) and key in current:
-                current = current[key]
-            else:
-                return default
-        return current
-
-    def update_from_dict(self, data: Dict[str, Any]) -> "BaseConfig":
-        """Update model from dictionary."""
-        current = self.to_dict(exclude_none=False)
-        merged = deep_merge(current, data)
-        return self.__class__(**merged)
-
-    def has_field(self, field_path: str) -> bool:
-        """Check if a field exists using dot notation."""
-        sentinel = object()
-        return self.get_field(field_path, default=sentinel) is not sentinel
 
     def clone(self) -> "BaseConfig":
         """Create a deep copy of the model."""

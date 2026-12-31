@@ -1,8 +1,16 @@
 # syntax=docker/dockerfile:1
 
 # =============================================================================
-# QUANT Implementation - Modern Multi-Platform BuildKit Dockerfile
-# Cross-platform build with automatic platform detection and security hardening
+# QUANT Implementation - BuildKit Dockerfile
+# quant's server and client run in ntap/quant's latest image itself, pinned by
+# digest (a linux/amd64 Alpine image). Its binaries are linked against musl and
+# against the shared OpenSSL and http-parser libraries that image installs, so
+# they cannot start on PANTHER's Ubuntu base: this image adds, on top of quant's,
+# the tools PANTHER's entrypoint, compose service and packet capture run. The
+# framework's BASE_IMAGE build argument is not used.
+# quant's pinned image is linux/amd64 only: on an arm64 host build it as
+# linux/amd64 (the default when buildx is available); a linux/arm64 target
+# cannot use it.
 # =============================================================================
 
 # BuildKit automatic platform arguments
@@ -18,79 +26,44 @@ ARG BASE_IMAGE_DIGEST=sha256:965fbcae990b0467ed5657caceaec165018ef44a4d2d46c7cde
 
 # Define build arguments for version-specific configurations
 ARG VERSION=master
-ARG DEPENDENCIES="[]"  # JSON-formatted list of dependencies
-ARG USER_N=root  # Define USER_N with default value
-ARG BASE_IMAGE=ntap/quant:latest
+# JSON-formatted list of dependencies
+ARG DEPENDENCIES="[]"
+# Define USER_N with default value
+ARG USER_N=root
 
 # =============================================================================
-# STAGE 1: BUILD - Cross-platform build environment for QUANT
+# FINAL STAGE: quant's image with PANTHER's tools
 # =============================================================================
 
-FROM --platform=$TARGETPLATFORM ${BASE_IMAGE} AS base
+FROM ntap/quant@sha256:f685d872d0937dbc17c152a48829eb9f2bd7c8fad6620d8883d3de654fbde3e3 AS runtime
 
 # Re-declare ARGs after FROM to make them available in this stage
 ARG VERSION
 ARG DEPENDENCIES
-ARG TARGETARCH
-ARG BUILDPLATFORM
-ARG TARGETPLATFORM
 ARG USER_N
 
-ENV DEBIAN_FRONTEND=noninteractive
 ENV VERSION=${VERSION}
 ENV DEPENDENCIES=${DEPENDENCIES}
 
-# Layer 1: Install cross-compilation tools based on target architecture
-RUN --mount=type=cache,target=/var/cache/apt,id=crossbuild-$BUILDPLATFORM,sharing=locked \
-    --mount=type=cache,target=/var/cache/apt,id=crossbuild-$TARGETPLATFORM,sharing=locked \
-    --mount=type=tmpfs,target=/tmp \
-    case "$TARGETARCH" in \
-        arm64) \
-            apt-get update && \
-            apt-get install --no-install-recommends -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu && \
-            rm -rf /var/lib/apt/lists/* ;; \
-        arm) \
-            apt-get update && \
-            apt-get install --no-install-recommends -y gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf && \
-            rm -rf /var/lib/apt/lists/* ;; \
-        amd64) \
-            echo "Native compilation for amd64" ;; \
-        *) \
-            echo "Unsupported target architecture: $TARGETARCH" && exit 1 ;; \
-    esac
+# PANTHER's tools, by Alpine package: bash runs the entrypoint; coreutils gives
+# GNU timeout and date; netcat-openbsd gives nc, which no entrypoint command runs;
+# musl-utils gives ldd (the entrypoint's check of the binary) and getent;
+# iproute2 gives ip; jq; tshark runs the packet capture. The image's busybox
+# gives the other commands (awk, sed, grep, setsid, hostname, ping, nslookup).
+RUN apk add --no-cache bash coreutils iproute2 jq musl-utils netcat-openbsd tshark
 
-# Set cross-compilation environment variables with CMAKE support
-ENV CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
-    CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++ \
-    CC_arm_unknown_linux_gnueabihf=arm-linux-gnueabihf-gcc \
-    CXX_arm_unknown_linux_gnueabihf=arm-linux-gnueabihf-g++ \
-    CMAKE_C_COMPILER_aarch64=aarch64-linux-gnu-gcc \
-    CMAKE_CXX_COMPILER_aarch64=aarch64-linux-gnu-g++
-
-RUN --mount=type=cache,target=/var/cache/apt-${TARGETPLATFORM//\//-},sharing=locked \
-    --mount=type=cache,target=/var/lib/apt-${TARGETPLATFORM//\//-},sharing=locked \
-    apt-get update && \
-    apt-get install --fix-missing --no-install-recommends -y jq
-
-USER ${USER_N}
-
-# Copy binaries from quant image
-FROM --platform=$TARGETPLATFORM ntap/quant:latest as quant
-FROM --platform=$TARGETPLATFORM base AS base-with-binaries
-COPY --from=quant /bin/server /opt/quant/bin/server
-COPY --from=quant /bin/client /opt/quant/bin/client
-
-# =============================================================================
-# FINAL STAGE: Runtime configuration with platform metadata
-# =============================================================================
-
-# Target platform runtime stage
-FROM --platform=$TARGETPLATFORM base-with-binaries AS runtime
+# The binaries at the paths the run commands name; the server's root directory
+# (-d: quant's server exits when it is missing) with the object the Ivy QUIC
+# tester requests (GET /index.html); the log, certificate and ticket
+# directories; and the ~/.bashrc the entrypoint sources before each command.
+RUN mkdir -p /opt/quant/bin /app/logs /opt/certs /opt/ticket /var/www \
+    && ln -sf /bin/server /opt/quant/bin/server \
+    && ln -sf /bin/client /opt/quant/bin/client \
+    && echo "<html><body>quant</body></html>" > /var/www/index.html \
+    && touch /root/.bashrc
 
 # Layer: Runtime configuration
 EXPOSE 4443 8080
-
-RUN mkdir -p /app/logs /opt/certs /opt/ticket
 
 # Platform and build metadata for debugging and compliance
 ARG BUILDPLATFORM
@@ -112,6 +85,8 @@ LABEL build.syntax="docker/dockerfile:1"
 # Health check for runtime validation
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
     CMD test -d /opt || exit 1
+
+USER ${USER_N}
 
 # Set entrypoint (can be overridden)
 ENTRYPOINT [ "/bin/bash", "-l", "-c" ]

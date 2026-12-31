@@ -1,70 +1,11 @@
 """Fixtures and utilities for output collection tests."""
 
-import io
 import shutil
 import tempfile
 from pathlib import Path
 
-import docker
 import pytest
 import yaml
-
-
-@pytest.fixture(scope="session")
-def docker_client():
-    """Docker client for test setup."""
-    try:
-        return docker.from_env()
-    except docker.errors.DockerException:
-        pytest.skip("Docker is not available")
-
-
-@pytest.fixture(scope="session")
-def test_service_images(docker_client):
-    """Build test service Docker images."""
-
-    images = {}
-    test_dir = Path(__file__).parent
-
-    # Build universal test service image
-    dockerfile_content = """
-FROM python:3.10-slim
-
-RUN apt-get update && apt-get install -y \\
-    tshark \\
-    netcat-openbsd \\
-    && rm -rf /var/lib/apt/lists/*
-
-COPY test_services/universal_test_service.py /app/universal_test_service.py
-RUN chmod +x /app/universal_test_service.py
-
-WORKDIR /app
-CMD ["python", "/app/universal_test_service.py"]
-"""
-
-    # Build the image
-    try:
-        image, logs = docker_client.images.build(
-            fileobj=io.BytesIO(dockerfile_content.encode()),
-            tag="panther-test-service:latest",
-            rm=True,
-            path=str(test_dir),
-        )
-
-        images["universal_test_service"] = image
-
-        yield images
-
-    except Exception as e:
-        pytest.skip(f"Could not build test service image: {e}")
-
-    finally:
-        # Cleanup images
-        for image in images.values():
-            try:
-                docker_client.images.remove(image.id, force=True)
-            except:
-                pass
 
 
 @pytest.fixture
@@ -235,42 +176,12 @@ def file_monitor():
 @pytest.fixture
 def cleanup_helper():
     """Helper for cleaning up test resources."""
-
     cleanup_tasks = []
 
     class CleanupHelper:
         def add_cleanup(self, cleanup_func, *args, **kwargs):
             """Add a cleanup task to be executed later."""
             cleanup_tasks.append((cleanup_func, args, kwargs))
-
-        def cleanup_docker_containers(self, pattern: str):
-            """Clean up Docker containers matching pattern."""
-            import subprocess
-
-            try:
-                # Stop containers
-                subprocess.run(
-                    ["docker", "ps", "-q", "-f", f"name={pattern}"],
-                    capture_output=True,
-                    check=False,
-                )
-                # Remove containers
-                subprocess.run(
-                    ["docker", "rm", "-f"] + [], capture_output=True, check=False
-                )
-            except:
-                pass
-
-        def cleanup_docker_images(self, pattern: str):
-            """Clean up Docker images matching pattern."""
-            import subprocess
-
-            try:
-                subprocess.run(
-                    ["docker", "rmi", "-f", pattern], capture_output=True, check=False
-                )
-            except:
-                pass
 
     helper = CleanupHelper()
 

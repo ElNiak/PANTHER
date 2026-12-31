@@ -1,31 +1,32 @@
-import os
+"""Background monitor of a Shadow NS simulation."""
+
 import time
-from enum import Enum
+from pathlib import Path
 from typing import Any, Dict
 
 from ..base_environment_monitor import BaseEnvironmentMonitor, ServiceHealthState
+from ..link_safe_copy import RefusedPlaceError, opener_below
 
-
-class ShadowSimulationState(Enum):
-    """State management for Shadow NS simulation phases"""
-
-    INITIALIZING = "initializing"
-    STARTING_SIMULATION = "starting_simulation"
-    SIMULATION_RUNNING = "simulation_running"
-    MONITORING_HOSTS = "monitoring_hosts"
-    HOSTS_READY = "hosts_ready"
-    FAILED = "failed"
+# The container's states in which no simulation runs any more
+ENDED_STATES = ("exited", "dead", "missing")
 
 
 class ShadowSimulationMonitor(BaseEnvironmentMonitor):
-    """
-    Background Shadow simulation monitor for non-blocking deployments.
+    """Background Shadow simulation monitor for non-blocking deployments.
 
-    Monitors the Shadow simulation process and network health, triggering
-    early experiment termination when simulation fails or critical events occur.
+    The simulation's end is its container's: one that exited 0 ends the test's
+    wait and sends no error, and one that exited with another code, or is gone,
+    counts a failure, which at the threshold ends the test early. The
+    simulator's own ERROR lines raise that count and end nothing by themselves.
     """
 
     def __init__(self, shadow_env, config):
+        """Initialize the monitor for a Shadow NS environment.
+
+        Args:
+            shadow_env: The Shadow NS environment whose simulation is monitored.
+            config: The monitoring configuration.
+        """
         # Initialize base monitor
         super().__init__(shadow_env, config, shadow_env.logger)
 
@@ -40,6 +41,10 @@ class ShadowSimulationMonitor(BaseEnvironmentMonitor):
         # Process monitoring (Shadow specific)
         self.shadow_process = None
         self.shadow_output_file = None
+        # Bytes of the output file already read, so each line is counted once
+        self._output_read = 0
+        # Whether a WARNING said that the output file is not read
+        self._output_refused = False
 
     def start_monitoring(self, shadow_process, output_file=None):
         """Start Shadow simulation monitoring with process and output file."""
@@ -61,58 +66,86 @@ class ShadowSimulationMonitor(BaseEnvironmentMonitor):
                 self._handle_process_termination(exit_code)
                 return
 
-            # Check simulation progress from output
-            if self.shadow_output_file and os.path.exists(self.shadow_output_file):
-                self._check_simulation_progress()
+            # The state comes before the log, so that the log of a simulation
+            # that ended is read to its end
+            state = self.shadow_env.container_state()
+            if self.stop_event.is_set():
+                # Stopped while Docker answered: the environment reads the end
+                return
+            ended = state is not None and state[0] in ENDED_STATES
+            self._check_simulation_progress(ended)
+            if ended:
+                self._handle_end(*state)
 
-            # Check for timeout
-            if self.simulation_start_time:
-                elapsed = time.time() - self.simulation_start_time
-                # Parse duration (e.g., "300s" -> 300)
-                duration_seconds = self._parse_duration(self.expected_duration)
-                if elapsed > duration_seconds * 1.5:  # 50% over expected duration
-                    self.logger.warning(
-                        f"Simulation running longer than expected: {elapsed:.1f}s (expected: {duration_seconds}s)"
-                    )
-                    self.failure_count += 1
-                    if self.failure_count >= self.config.failure_threshold_count:
-                        self._handle_failure("Simulation timeout exceeded")
+    def _check_simulation_progress(self, ended=False):
+        """Check Shadow simulation progress from output logs.
 
-    def _check_simulation_progress(self):
-        """Check Shadow simulation progress from output logs"""
+        The container can put a link in the place of the log or of its folder. The
+        log is then not read, and one WARNING names the link.
+
+        Args:
+            ended: Whether the simulation ended, so that its last line is
+                whole even without a line break.
+        """
+        if not self.shadow_output_file:
+            return
         try:
-            # Read last few lines of output to check for errors
-            with open(self.shadow_output_file, "r") as f:
-                lines = f.readlines()
-                last_lines = lines[-50:] if len(lines) > 50 else lines
+            # The log is in shadow-results, which is in the run's own folder: the
+            # container can replace the first, not the second
+            opener = opener_below(Path(self.shadow_output_file).parents[1])
+            # Read what was written since the last check; a line still being
+            # written waits for the next one
+            with open(self.shadow_output_file, "rb", opener=opener) as f:
+                f.seek(self._output_read)
+                written = f.read()
+            whole = written if ended else written[: written.rfind(b"\n") + 1]
+            self._output_read += len(whole)
 
-                for line in last_lines:
-                    # Check for Shadow error patterns
-                    if "ERROR" in line or "CRITICAL" in line:
-                        self.logger.error(f"Shadow error detected: {line.strip()}")
-                        self.failure_count += 1
-                    elif "simulation complete" in line.lower():
-                        self.simulation_state = ServiceHealthState.COMPLETED
-                        self.logger.info("Shadow simulation completed successfully")
-                        self.monitoring_active = False
-                        return
+            for line in whole.decode(errors="replace").splitlines():
+                # Check for Shadow error patterns
+                if "ERROR" in line or "CRITICAL" in line:
+                    self.logger.error(f"Shadow error detected: {line.strip()}")
+                    self.failure_count += 1
 
                 # Update state based on content
-                if self.simulation_state == ServiceHealthState.STARTING:
-                    for line in last_lines:
-                        if "starting simulation" in line.lower():
-                            self.simulation_state = ServiceHealthState.RUNNING
-                            self.logger.info("Shadow simulation is now running")
-                            break
+                if (
+                    self.simulation_state == ServiceHealthState.STARTING
+                    and "starting simulation" in line.lower()
+                ):
+                    self.simulation_state = ServiceHealthState.RUNNING
+                    self.logger.info("Shadow simulation is now running")
 
+        except FileNotFoundError:
+            return
+        except RefusedPlaceError as e:
+            if not self._output_refused:
+                self._output_refused = True
+                self.logger.warning(
+                    f"{e.reason}: it is left alone, and the errors that the "
+                    "simulator logs are not reported"
+                )
         except Exception as e:
             self.logger.debug(f"Could not read simulation output: {e}")
+
+    def _handle_end(self, status, exit_code):
+        """Handle a container that ended or is gone.
+
+        Args:
+            status: The container's state, one of ``ENDED_STATES``.
+            exit_code: Its exit code, which says nothing of a missing one.
+        """
+        if status == "missing":
+            self.simulation_state = ServiceHealthState.FAILED
+            self._handle_failure("The Shadow container is gone")
+        else:
+            self._handle_process_termination(exit_code)
 
     def _handle_process_termination(self, exit_code):
         """Handle Shadow process termination using base class logic."""
         if exit_code == 0:
             self.simulation_state = ServiceHealthState.COMPLETED
             self.logger.info("Shadow simulation completed successfully")
+            self.shadow_env.end_wait_on_completion("Shadow simulation exited (code 0)")
             self.monitoring_active = False
         else:
             self.simulation_state = ServiceHealthState.FAILED
@@ -121,7 +154,7 @@ class ShadowSimulationMonitor(BaseEnvironmentMonitor):
             self._handle_failure(f"Shadow process exited with code {exit_code}")
 
     def _parse_duration(self, duration_str):
-        """Parse duration string (e.g., '300s') to seconds"""
+        """Parse duration string (e.g., '300s') to seconds."""
         if isinstance(duration_str, (int, float)):
             return float(duration_str)
 

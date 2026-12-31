@@ -1,18 +1,39 @@
 """Configuration loading mixin for ConfigurationManager."""
 
+import logging
+import time
+from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
 
 import yaml
 
+from panther.core.exceptions.experiment_exceptions import ConfigurationError
 from panther.core.utils.logging_mixin import LoggerMixin
 
 if TYPE_CHECKING:
+    from ..components.validators import ValidationResult
     from ..models import ExperimentConfig, GlobalConfig
 
 
 class ConfigLoadingMixin(LoggerMixin):
     """Handles configuration loading from various sources."""
+
+    def __init__(self, *args, **kwargs):
+        """Start with no timed load.
+
+        Args:
+            *args: Passed on to the next class in the MRO.
+            **kwargs: Passed on to the next class in the MRO.
+        """
+        super().__init__(*args, **kwargs)
+        # Seconds each successful load_full_config took, in order
+        self.config_load_durations: List[float] = []
+        # The unknown sections of the file load_experiment_config last warned
+        # about, by its path as given: a load_global_config of the same path
+        # right after it, as panther config validate runs, does not repeat the
+        # warning. Every load empties it
+        self._warned_sections: Dict[Path, List[str]] = {}
 
     def load_and_validate_experiment_config(self) -> "ExperimentConfig":
         """Load and validate experiment configuration.
@@ -21,8 +42,27 @@ class ConfigLoadingMixin(LoggerMixin):
             Validated ExperimentConfig instance
 
         Raises:
-            ValueError: If no experiment file specified
-            ValidationError: If validation fails
+            ValueError: If no experiment file is specified (an empty
+                value); or, as load_experiment_config raises it, if the file
+                is empty or holds only comments, if its top level is not a
+                mapping of sections or has a key that is not text, if YAML
+                refuses it (invalid syntax, an unknown tag, a key that is a
+                list), it is not UTF-8, or it holds a value whose construction
+                raises a ValueError, such as an impossible date, or if the
+                build refuses the configuration
+            TypeError: If experiment_file is neither path text, a Path nor a
+                mapping (an object with keys and item access counts as one)
+            FileNotFoundError: If the experiment file does not exist or is not
+                a file
+            PermissionError: If the experiment file cannot be read for lack of
+                permission
+            RuntimeError: If reading the experiment file fails in any other
+                way, such as an input/output error or a ``!!bool`` tag on text
+                that is no boolean; the error it wraps is its cause
+            ConfigurationError: If the early port check or the business rules
+                find errors; its context carries them
+            ConfigurationException: If a test declares execution environments
+                its network environment cannot apply; it is not a ValueError
         """
         if not hasattr(self, "experiment_file") or not self.experiment_file:
             raise ValueError("No experiment configuration file specified")
@@ -33,141 +73,6 @@ class ConfigLoadingMixin(LoggerMixin):
             auto_fix=getattr(self, "auto_fix_configs", True),
         )
 
-    def load_and_validate_global_config(
-        self,
-        extract_global_only: bool = True,
-        use_model_defaults: bool = True,
-        validate: bool = True,
-    ) -> "GlobalConfig":
-        """Load and validate global configuration from mixed input files.
-
-        Parses input configuration files that contain both global and experiment
-        sections, extracts the global configuration parts, and applies Pydantic
-        model defaults for missing values.
-
-        Args:
-            input_config_path: Path to input config file. If None, looks for standard locations
-            extract_global_only: Whether to extract only global sections from mixed files
-            use_model_defaults: Whether to use Pydantic model defaults for missing keys
-            validate: Whether to validate the configuration
-
-        Returns:
-            Validated GlobalConfig instance with proper defaults
-
-        Raises:
-            FileNotFoundError: If input config file doesn't exist
-            ValueError: If validation fails
-        """
-        from ..models.global_config import GlobalConfig
-
-        # Determine input config path
-        if self.experiment_file is None:
-            # Return default global config using only Pydantic model defaults
-            self.logger.debug(
-                "No input config path specified, using Pydantic model defaults"
-            )
-            return GlobalConfig()
-
-        input_path = Path(self.experiment_file)
-        if not input_path.exists():
-            raise FileNotFoundError(f"Input configuration file not found: {input_path}")
-
-        if not input_path.is_file():
-            error_msg = (
-                f"Path exists but is not a file: {input_path}\n"
-                f"Please specify a valid experiment configuration file, not a directory."
-            )
-            raise FileNotFoundError(error_msg)
-
-        self.logger.info(f"Loading global configuration from {input_path}")
-
-        # Load input configuration file
-        try:
-            with open(input_path, "r") as f:
-                mixed_config = yaml.safe_load(f) or {}
-        except yaml.YAMLError as e:
-            error_msg = (
-                f"Invalid YAML syntax in configuration file: {input_path}\n"
-                f"YAML error: {e}\n"
-                f"Please check the file syntax and format."
-            )
-            raise ValueError(error_msg) from e
-        except Exception as e:
-            error_msg = (
-                f"Unexpected error reading configuration file: {input_path}\n"
-                f"Error: {e}"
-            )
-            raise RuntimeError(error_msg) from e
-
-        # Extract global configuration sections from mixed file using model field names
-        from ..models.global_config import GlobalConfig
-
-        global_sections = {}
-
-        if extract_global_only:
-            # Get field names from GlobalConfig model instead of hardcoding
-            global_field_names = set(GlobalConfig.model_fields.keys())
-            self.logger.debug(f"GlobalConfig model fields: {global_field_names}")
-
-            # Extract only global sections that exist in the model
-            for field_name in global_field_names:
-                if field_name in mixed_config:
-                    global_sections[field_name] = mixed_config[field_name]
-
-            self.logger.debug(
-                f"Extracted global sections: {list(global_sections.keys())}"
-            )
-        else:
-            # Use entire config as global (for pure global config files)
-            global_sections = mixed_config
-
-        # Create GlobalConfig instance using builder to properly handle complex configurations
-        from ..components.builders import GlobalConfigBuilder
-
-        # Prepare config data for builder
-        if use_model_defaults:
-            # Start with empty dict, let builder apply Pydantic defaults
-            config_data = {}
-            self.logger.debug(
-                "Using empty config data, builder will apply Pydantic model defaults"
-            )
-        else:
-            # Use minimal config data
-            config_data = {}
-
-        # Merge extracted global sections into config data
-        if global_sections:
-            config_data.update(global_sections)
-            self.logger.debug(f"Merged extracted global sections into config data")
-
-        # Use builder to properly process global configuration
-        builder = GlobalConfigBuilder()
-        try:
-            resolved_config = builder.build(config_data, resolve_env=True)
-            self.logger.debug(
-                "GlobalConfigBuilder processed configuration successfully"
-            )
-        except Exception as e:
-            self.logger.error(f"GlobalConfigBuilder failed: {e}")
-            if validate:
-                raise ValueError(f"Global configuration building failed: {e}")
-            # Fallback to basic GlobalConfig
-            from ..models.global_config import GlobalConfig
-
-            resolved_config = GlobalConfig()
-
-        # Validate if requested
-        if validate:
-            # Pydantic validation happens automatically during builder.build()
-            self.logger.debug(
-                "Pydantic validation completed successfully during builder processing"
-            )
-
-        # Store as current global config
-        self.current_global_config = resolved_config
-
-        return resolved_config
-
     def load_experiment_config(
         self,
         source: Union[str, Path, Dict[str, Any]],
@@ -177,8 +82,13 @@ class ConfigLoadingMixin(LoggerMixin):
     ) -> "ExperimentConfig":
         """Load experiment configuration from various sources.
 
+        A top-level text key that names no section (no GlobalConfig or
+        ExperimentConfig field) is not refused: one WARNING names every such
+        key and the valid ones, and the load goes on.
+
         Args:
-            source: Configuration source (file path or dict)
+            source: Configuration source (file path or dict). A dict is not
+                modified.
             defaults: Default values to apply
             validate: Whether to validate the configuration
             auto_fix: Whether to auto-fix configuration issues
@@ -187,70 +97,82 @@ class ConfigLoadingMixin(LoggerMixin):
             Loaded ExperimentConfig instance
 
         Raises:
-            FileNotFoundError: If source file doesn't exist
-            ValidationError: If validation fails and auto_fix is False
+            FileNotFoundError: If the source file does not exist or is not a
+                file.
+            PermissionError: If the source file cannot be read for lack of
+                permission.
+            TypeError: If the source is neither path text, a Path nor a
+                mapping (an object with keys and item access counts as one);
+                its message names the source's type.
+            ValueError: If the source file is empty or holds only comments, or
+                its top level is not a mapping of sections or has a key that is
+                not text. Also if YAML refuses it (invalid syntax, an unknown
+                tag, a key that is a list), it is not UTF-8, or it holds a value
+                whose construction raises a ValueError, such as an impossible
+                date; the error met is then its cause. Also
+                if the build refuses the configuration: a test or the
+                experiment fails validation (a pydantic ValidationError is a
+                ValueError), an implementation or protocol has no name, the
+                service's config class refuses its body, its protocol's schema
+                refuses a parameter, or, with auto_fix set, a service has no
+                implementation or protocol, which is this ValueError, not a
+                ConfigurationError. A refused service's message names its test
+                and the service.
+            RuntimeError: If reading the source file fails in any other way,
+                such as an input/output error or a ``!!bool`` tag on text that
+                is no boolean; the error it wraps is its cause.
+            ConfigurationError: If validate is set and the early port check or
+                the business rules find errors. Its message lists them, and its
+                context holds them under "errors" with the failing "stage"
+                ("early_port" or "business_rules").
+            ConfigurationException: If a test declares execution environments
+                its network environment cannot apply, whether or not validate
+                is set. It is not a ValueError.
         """
         self.logger.info(f"Loading experiment configuration from {source}")
+        self._warned_sections = {}
+
+        from ..components.builders import acts_as_mapping
 
         # Load raw configuration
         if isinstance(source, (str, Path)):
             source_path = Path(source)
-            try:
-                if not source_path.exists():
-                    error_msg = (
-                        f"Experiment configuration file not found: {source_path}\n"
-                        f"Current working directory: {Path.cwd()}\n"
-                        f"Resolved path: {source_path.resolve()}"
-                    )
-                    raise FileNotFoundError(error_msg)
-
-                if not source_path.is_file():
-                    error_msg = (
-                        f"Path exists but is not a file: {source_path}\n"
-                        f"Please specify a valid experiment configuration file."
-                    )
-                    raise FileNotFoundError(error_msg)
-
-                with open(source_path, "r") as f:
-                    config_dict = yaml.safe_load(f)
-
-                if config_dict is None:
-                    error_msg = (
-                        f"Configuration file is empty or contains only comments: {source_path}\n"
-                        f"Please ensure the file contains valid YAML configuration."
-                    )
-                    raise ValueError(error_msg)
-
-            except PermissionError as e:
-                error_msg = (
-                    f"Permission denied accessing configuration file: {source_path}\n"
-                    f"Please check file permissions."
-                )
-                raise PermissionError(error_msg) from e
-            except yaml.YAMLError as e:
-                error_msg = (
-                    f"Invalid YAML syntax in configuration file: {source_path}\n"
-                    f"YAML error: {e}\n"
-                    f"Please check the file syntax and format."
-                )
-                raise ValueError(error_msg) from e
-            except Exception as e:
-                error_msg = (
-                    f"Unexpected error reading configuration file: {source_path}\n"
-                    f"Error: {e}"
-                )
-                raise RuntimeError(error_msg) from e
-        else:
+            config_dict = self._read_config_file(
+                source_path,
+                not_found=lambda: (
+                    f"Experiment configuration file not found: {source_path}\n"
+                    "Current working directory: "
+                    f"{self._path_or_unavailable(Path.cwd)}\n"
+                    "Resolved path: "
+                    f"{self._path_or_unavailable(source_path.resolve)}"
+                ),
+                loads_pipes=False,
+            )
+        elif acts_as_mapping(source):
             config_dict = source
+        else:
+            raise TypeError(
+                "Configuration source must be a file path (str or Path) or a "
+                f"mapping, not {type(source).__name__}"
+            )
 
-        # Apply defaults
+        # Apply defaults, to a copy: a dict source is the caller's own
+        given = config_dict
         if defaults:
+            config_dict = dict(given)
             for key, value in defaults.items():
                 if key not in config_dict:
                     config_dict[key] = value
 
-        # Apply environment variables (simplified)
-        # config_dict = self._apply_environment_variables(config_dict)
+        # A source that only acts as a mapping is not checked for unknown sections
+        if isinstance(given, Mapping):
+            self._warn_unknown_sections(config_dict)
+            if isinstance(source, (str, Path)):
+                # Without the defaults' keys, which load_global_config never sees
+                from ..components.validators import find_unknown_sections
+
+                self._warned_sections = {Path(source): find_unknown_sections(given)[0]}
+                self._refuse_keys_that_are_not_text(given, source_path)
 
         # Early port conflict validation before instantiation
         early_validation_result = self._validate_ports_early(config_dict)
@@ -261,12 +183,14 @@ class ConfigLoadingMixin(LoggerMixin):
 
             # Raise exception for early validation failures
             if early_validation_result.errors:
-                error_msg = f"Port validation failed before config instantiation with {len(early_validation_result.errors)} error(s)"
-                raise ValueError(error_msg)
+                raise self._configuration_error(
+                    "Port validation failed before config instantiation",
+                    early_validation_result.errors,
+                    "early_port",
+                )
 
         # Create ExperimentConfig instance using builder to extract plugin configs
         from ..components.builders import ExperimentBuilder
-        from ..models.experiment import ExperimentConfig
 
         # Use builder to properly extract plugin configurations
         builder = ExperimentBuilder(plugin_dir=getattr(self, "panther_dir", None))
@@ -289,69 +213,20 @@ class ConfigLoadingMixin(LoggerMixin):
 
                     # Raise exception if there are errors (not just warnings)
                     if validation_result.errors:
-                        error_msg = f"Configuration validation failed with {len(validation_result.errors)} error(s)"
-                        raise ValueError(error_msg)
+                        raise self._configuration_error(
+                            "Configuration validation failed",
+                            validation_result.errors,
+                            "business_rules",
+                        )
                 else:
                     self.logger.debug(
                         "Business rules validation completed successfully"
                     )
 
-        # Cache the configuration
-        if hasattr(self, "_loaded_experiments"):
-            cache_key = str(source) + str(hash(str(defaults or {})))
-            self._loaded_experiments[cache_key] = experiment_config
-
         # Store as current experiment config
         self.current_experiment_config = experiment_config
 
         return experiment_config
-
-    def load_global_config(
-        self,
-        path: Optional[Union[str, Path]] = None,
-        overrides: Optional[Dict[str, Any]] = None,
-        validate: bool = True,
-    ) -> "GlobalConfig":
-        """Load global configuration.
-
-        Args:
-            path: Path to global config file
-            overrides: Configuration overrides to apply
-            validate: Whether to validate the configuration
-
-        Returns:
-            Loaded GlobalConfig instance
-        """
-        config_dict = {}
-
-        # Load from file if path provided
-        if path:
-            config_path = Path(path)
-            if config_path.exists():
-                with open(config_path, "r") as f:
-                    config_dict = yaml.safe_load(f) or {}
-                self.logger.info(f"Loaded global config from {config_path}")
-
-        # Apply overrides
-        if overrides:
-            config_dict.update(overrides)
-
-        # Create GlobalConfig instance using builder to properly handle complex configurations
-        from ..components.builders import GlobalConfigBuilder
-        from ..models.global_config import GlobalConfig
-
-        # Use builder to properly process global configuration
-        builder = GlobalConfigBuilder()
-        global_config = builder.build(config_dict, resolve_env=True)
-
-        # Validate if requested
-        if validate:
-            self.logger.debug("Global configuration validation completed successfully")
-
-        # Store as current global config
-        self.current_global_config = global_config
-
-        return global_config
 
     def load_full_config(
         self,
@@ -362,11 +237,25 @@ class ConfigLoadingMixin(LoggerMixin):
 
         Pipeline:
         1. Load YAML via yaml.safe_load
-        2. Split into global sections (GlobalConfig fields) vs test sections
+        2. Split into global sections (GlobalConfig fields) vs test sections;
+           a top-level key of the file that names no section is warned
         3. Apply cli_overrides with CLI > YAML > defaults precedence
-        4. Build GlobalConfig via GlobalConfigBuilder
+        4. Build GlobalConfig via GlobalConfigBuilder and check its business
+           rules (errors raise, warnings are logged)
         5. Build ExperimentConfig via ExperimentBuilder
-        6. Return (GlobalConfig, ExperimentConfig)
+        6. Check the experiment's business rules: each error is logged as
+           one warning, and the load goes on
+        7. Return (GlobalConfig, ExperimentConfig)
+
+        Step 6 logs none of the rules' own warnings, and no step checks that
+        the plugins the experiment names exist and are of the right type:
+        panther run checks that after the load. load_experiment_config refuses
+        a broken rule, or a plugin that is missing or of the wrong type, when
+        it validates.
+
+        A successful load appends its duration, in seconds, to
+        config_load_durations; a refused load appends nothing. panther run
+        records these durations on its metrics collector.
 
         Args:
             yaml_path: Path to the experiment YAML file.
@@ -376,19 +265,320 @@ class ConfigLoadingMixin(LoggerMixin):
             Tuple of (GlobalConfig, ExperimentConfig).
 
         Raises:
-            FileNotFoundError: If yaml_path does not exist.
-            ValueError: If validation fails.
+            FileNotFoundError: If yaml_path does not exist or is a directory.
+            PermissionError: If the file cannot be read for lack of
+                permission; the error it wraps is its cause.
+            ValueError: If the file is empty or holds only comments, or its
+                top level is not a mapping of sections or has a key that is not
+                text. Also if YAML refuses it (invalid syntax, an unknown tag, a
+                key that is a list), it is not UTF-8, or it holds a value whose
+                construction raises a ValueError, such as an impossible date;
+                the error met is then its cause. Also if an override sets a
+                value in a global section that is malformed. The message names
+                the file. Also if the global sections or the experiment fail to
+                build, or the global business rules find errors.
+            RuntimeError: If reading the file fails in any other way, such as
+                an input/output error or a ``!!bool`` tag on text that is no
+                boolean; the error it wraps is its cause.
+            ConfigurationException: If a test declares execution environments
+                its network environment cannot apply. It is not a ValueError.
         """
-        from ..components.builders import ExperimentBuilder, GlobalConfigBuilder
+        from ..components.builders import ExperimentBuilder
+
+        self._warned_sections = {}
+        started = time.perf_counter()
+        global_sections, experiment_sections = self._read_split_sections(
+            yaml_path, cli_overrides
+        )
+
+        # 4. Build GlobalConfig
+        global_config = self._build_checked_global_config(global_sections)
+
+        # 5. Build ExperimentConfig
+        experiment_builder = ExperimentBuilder(
+            plugin_dir=getattr(self, "panther_dir", None)
+        )
+        experiment_config = experiment_builder.build(experiment_sections, auto_fix=True)
+
+        # 6. Warn about each business rule the experiment breaks
+        for validator in getattr(self, "validators", []):
+            if hasattr(validator, "validate_experiment"):
+                result = validator.validate_experiment(experiment_config)
+                for error in result.errors:
+                    self.logger.warning(f"{error.field}: {error.message}")
+
+        # Store references
+        self.current_global_config = global_config
+        self.current_experiment_config = experiment_config
+
+        self.config_load_durations.append(time.perf_counter() - started)
+        return global_config, experiment_config
+
+    def load_global_config(
+        self,
+        yaml_path: str,
+        cli_overrides: Optional[Dict[str, Any]] = None,
+    ) -> "GlobalConfig":
+        """Build and check only the global sections of an experiment YAML file.
+
+        Runs steps 1-4 of load_full_config: the experiment sections are split
+        off and not built. So only an override whose top-level key names a
+        global section (a GlobalConfig field, such as ``logging``) takes
+        effect; any other override is applied to the experiment sections and
+        discarded with them.
+
+        A top-level key of the file that names no section is warned, unless
+        this manager's load just before was a load_experiment_config that was
+        given the same path and warned about the same keys. The path is
+        compared as given: a relative and an absolute path of one file differ.
+
+        Args:
+            yaml_path: Path to the experiment YAML file.
+            cli_overrides: Optional dot-notation overrides (CLI > YAML >
+                defaults). Only overrides of global sections take effect.
+
+        Returns:
+            The checked GlobalConfig, also stored as current_global_config.
+
+        Raises:
+            FileNotFoundError: If yaml_path does not exist or is a directory.
+            PermissionError: If the file cannot be read for lack of
+                permission.
+            ValueError: If the file is empty or holds only comments, or its
+                top level is not a mapping of sections or has a key that is not
+                text; an empty mapping gives the defaults. Also if YAML refuses
+                it (invalid syntax, an unknown tag, a key that is a list), it is
+                not UTF-8, or it holds a value whose construction raises a
+                ValueError, such as an impossible date. Also if an override sets
+                a value in a global section that is malformed. The message names
+                the file. Also if the global sections fail to build or their
+                business rules find errors.
+            RuntimeError: If reading the file fails in any other way, such as
+                an input/output error or a ``!!bool`` tag on text that is no
+                boolean; the error it wraps is its cause.
+        """
+        warned_sections, self._warned_sections = self._warned_sections, {}
+        global_sections, _ = self._read_split_sections(
+            yaml_path,
+            cli_overrides,
+            warned=warned_sections.get(Path(yaml_path)),
+        )
+        global_config = self._build_checked_global_config(global_sections)
+        self.current_global_config = global_config
+        return global_config
+
+    @staticmethod
+    def _path_or_unavailable(read_path: Callable[[], Path]) -> str:
+        """Return a path's text for a message, or a stand-in if it is gone.
+
+        Args:
+            read_path: Reads the path. Path.cwd, for one, raises an OSError
+                when the working folder was removed.
+
+        Returns:
+            The path's text, or ``<unavailable>`` if reading it raises an
+            OSError.
+        """
+        try:
+            return str(read_path())
+        except OSError:
+            return "<unavailable>"
+
+    @staticmethod
+    def _read_config_file(
+        source_path: Path, not_found: Callable[[], str], loads_pipes: bool
+    ) -> Mapping:
+        """Read a configuration file's top-level mapping of sections.
+
+        Every loader reads its file here, so one malformed file gives the same
+        error from each. Only the two differences below are the caller's.
+
+        Args:
+            source_path: The configuration file.
+            not_found: Gives the message for a path where nothing exists. An
+                error it raises is reported as a RuntimeError, as when
+                load_experiment_config cannot resolve a path that is a loop
+                of links.
+            loads_pipes: Whether anything but a directory is read, such as a
+                named pipe or a process substitution; otherwise only a file is.
+
+        Returns:
+            The file's top-level mapping.
+
+        Raises:
+            FileNotFoundError: If the path does not exist, or is not a file (a
+                directory, when loads_pipes is set).
+            PermissionError: If the file cannot be read for lack of
+                permission; the error it wraps is its cause.
+            ValueError: If the file is empty or holds only comments, or its
+                top level is not a mapping of sections. Also if YAML refuses it
+                (invalid syntax, an unknown tag, a key that is a list), it is
+                not UTF-8, or it holds a value whose construction raises a
+                ValueError, such as an impossible date; the error met is then
+                its cause. The message names the file.
+            RuntimeError: If reading the file fails in any other way, such as
+                an input/output error or a ``!!bool`` tag on text that is no
+                boolean; the error it wraps is its cause.
+        """
+        load_error: Optional[Exception] = None
+        try:
+            if not source_path.exists():
+                raise FileNotFoundError(not_found())
+
+            if source_path.is_dir() or not (loads_pipes or source_path.is_file()):
+                error_msg = (
+                    f"Path exists but is not a file: {source_path}\n"
+                    f"Please specify a valid experiment configuration file."
+                )
+                raise FileNotFoundError(error_msg)
+
+            with open(source_path, "r", encoding="utf-8") as f:
+                try:
+                    config = yaml.safe_load(f)
+                except (yaml.YAMLError, ValueError) as e:
+                    # Bytes that are not UTF-8 and an impossible date
+                    # are ValueErrors. Caught here, not below: the path
+                    # checks above can raise a ValueError too
+                    load_error = e
+
+        except FileNotFoundError:
+            # A missing file, one removed after the check above, or a path that
+            # is not a file, reaches the caller as the FileNotFoundError the
+            # Raises section names
+            raise
+        except PermissionError as e:
+            error_msg = (
+                f"Permission denied accessing configuration file: {source_path}\n"
+                f"Please check file permissions."
+            )
+            raise PermissionError(error_msg) from e
+        except Exception as e:
+            error_msg = (
+                f"Unexpected error reading configuration file: {source_path}\n"
+                f"Error: {e}"
+            )
+            raise RuntimeError(error_msg) from e
+
+        # Checked after the read, so that these ValueErrors are not wrapped
+        # in the RuntimeError above
+        if load_error is not None:
+            error_msg = (
+                f"Invalid YAML syntax in configuration file: {source_path}\n"
+                f"YAML error: {load_error}\n"
+                f"Please check the file syntax and format."
+            )
+            raise ValueError(error_msg) from load_error
+        if config is None:
+            error_msg = (
+                "Configuration file is empty or contains only comments: "
+                f"{source_path}\n"
+                f"Please ensure the file contains valid YAML configuration."
+            )
+            raise ValueError(error_msg)
+        if not isinstance(config, Mapping):
+            raise ValueError(
+                "Configuration file's top level must be a mapping of "
+                f"sections, not {type(config).__name__}: {source_path}"
+            )
+        return config
+
+    @staticmethod
+    def _warn_unknown_sections(
+        config: Mapping, warned: Optional[List[str]] = None
+    ) -> None:
+        """Warn about the top-level text keys that no config model declares.
+
+        A key that is not text is not reported here: the loaders refuse a
+        file that has one, after this warning, and the experiment build refuses
+        one in a mapping given to load_experiment_config.
+
+        Args:
+            config: The configuration's top-level mapping.
+            warned: The unknown keys already warned about for this file; when
+                they are the ones found, no line is logged.
+        """
+        from ..components.validators import find_unknown_sections
+
+        unknown, warning = find_unknown_sections(config)
+        if unknown and unknown != warned:
+            logging.getLogger("panther.config").warning(warning)
+
+    @staticmethod
+    def _refuse_keys_that_are_not_text(config: Mapping, source_path: Path) -> None:
+        """Refuse a configuration file whose top level has a key that is not text.
+
+        Args:
+            config: The file's top-level mapping.
+            source_path: The file, for the message.
+
+        Raises:
+            ValueError: If a key is not text, such as a number, or the true that
+                YAML reads an unquoted ``yes`` as. The message names each such
+                key and the file.
+        """
+        refused = [
+            f"{key!r} ({type(key).__name__})"
+            for key in config
+            if not isinstance(key, str)
+        ]
+        if refused:
+            raise ValueError(
+                "Configuration file's top-level keys must be text, not "
+                f"{', '.join(refused)}: {source_path}\n"
+                "Please check the section names. YAML reads an unquoted yes or no "
+                "as true or false."
+            )
+
+    @classmethod
+    def _read_split_sections(
+        cls,
+        yaml_path: str,
+        cli_overrides: Optional[Dict[str, Any]],
+        warned: Optional[List[str]] = None,
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """Read an experiment YAML file into its global and experiment sections.
+
+        A top-level text key of the file that names no section is warned and
+        goes to the experiment sections.
+
+        Args:
+            yaml_path: Path to the experiment YAML file.
+            cli_overrides: Optional dot-notation overrides, each applied to the
+                section that owns its top-level key.
+            warned: The file's unknown keys already warned about, if any.
+
+        Returns:
+            Tuple of (global sections, experiment sections).
+
+        Raises:
+            FileNotFoundError: If yaml_path does not exist or is a directory.
+            PermissionError: If the file cannot be read for lack of
+                permission; the error it wraps is its cause.
+            ValueError: If the file is empty or holds only comments, or its
+                top level is not a mapping of sections or has a key that is not
+                text. Also if YAML refuses it (invalid syntax, an unknown tag, a
+                key that is a list), it is not UTF-8, or it holds a value whose
+                construction raises a ValueError, such as an impossible date;
+                the error met is then its cause. Also if an override sets a
+                value in a global section that is malformed. The message names
+                the file.
+            RuntimeError: If reading the file fails in any other way, such as
+                an input/output error or a ``!!bool`` tag on text that is no
+                boolean; the error it wraps is its cause.
+        """
         from ..models.global_config import GlobalConfig
 
         source_path = Path(yaml_path)
-        if not source_path.exists():
-            raise FileNotFoundError(f"Configuration file not found: {source_path}")
 
         # 1. Load raw YAML
-        with open(source_path, "r") as f:
-            raw_config = yaml.safe_load(f) or {}
+        raw_config = cls._read_config_file(
+            source_path,
+            not_found=lambda: f"Configuration file not found: {source_path}",
+            loads_pipes=True,
+        )
+
+        cls._warn_unknown_sections(raw_config, warned)
+        cls._refuse_keys_that_are_not_text(raw_config, source_path)
 
         # 2. Split global vs experiment sections
         global_field_names = set(GlobalConfig.model_fields.keys())
@@ -403,49 +593,96 @@ class ConfigLoadingMixin(LoggerMixin):
 
         # 3. Apply CLI overrides (dot-notation keys)
         if cli_overrides:
+            from ..components.builders import refused_section
             from ..utils.merge import dot_notation_update
 
             for dot_key, value in cli_overrides.items():
                 # Determine which section owns this key
                 top_key = dot_key.split(".")[0]
                 if top_key in global_field_names:
+                    refused = refused_section(global_sections, dot_key)
+                    if refused:
+                        raise ValueError(
+                            f"Configuration file's {refused}, for the override of "
+                            f"'{dot_key}' to apply: {source_path}"
+                        )
                     dot_notation_update(global_sections, dot_key, value)
                 else:
                     dot_notation_update(experiment_sections, dot_key, value)
 
-        # 4. Build GlobalConfig
-        global_builder = GlobalConfigBuilder()
-        global_config = global_builder.build(global_sections, resolve_env=True)
+        return global_sections, experiment_sections
 
-        # 5. Build ExperimentConfig
-        experiment_builder = ExperimentBuilder(
-            plugin_dir=getattr(self, "panther_dir", None)
-        )
-        experiment_config = experiment_builder.build(experiment_sections, auto_fix=True)
+    def _build_checked_global_config(
+        self, global_sections: Dict[str, Any]
+    ) -> "GlobalConfig":
+        """Build the GlobalConfig and check its business rules.
 
-        # Store references
-        self.current_global_config = global_config
-        self.current_experiment_config = experiment_config
+        Warnings are logged; errors are logged and raised.
 
-        return global_config, experiment_config
-
-    def reload_configuration(self) -> "ExperimentConfig":
-        """Reload configuration with hot-reload support.
+        Args:
+            global_sections: The YAML file's global sections.
 
         Returns:
-            Reloaded ExperimentConfig instance
+            The built GlobalConfig.
+
+        Raises:
+            ValueError: If the build fails or the business rules find errors.
         """
-        self.logger.info("Reloading configuration")
+        from ..components.builders import GlobalConfigBuilder
 
-        # Clear caches
-        if hasattr(self, "clear_cache"):
-            self.clear_cache()
+        global_builder = GlobalConfigBuilder()
+        global_config = global_builder.build(global_sections, resolve_env=True)
+        global_result = self.validate_global_config(global_config)
+        for warning in global_result.warnings:
+            self.logger.warning(f"Global configuration warning: {warning}")
+        if global_result.errors:
+            for error in global_result.errors:
+                self.logger.error(f"Global configuration error: {error}")
+            details = "; ".join(str(error) for error in global_result.errors)
+            raise ValueError(
+                f"Global configuration validation failed with "
+                f"{len(global_result.errors)} error(s): {details}"
+            )
+        return global_config
 
-        # Reload experiment config
-        return self.load_and_validate_experiment_config()
+    @staticmethod
+    def _configuration_error(
+        summary: str, errors: List[Any], stage: str
+    ) -> ConfigurationError:
+        """Build the error a failed validation stage raises.
+
+        Args:
+            summary: What failed, without the error count.
+            errors: The stage's validation errors.
+            stage: The stage that found them.
+
+        Returns:
+            A ConfigurationError whose message lists the errors and whose
+            context holds them as strings under "errors", with the stage.
+        """
+        details = [str(error) for error in errors]
+        return ConfigurationError(
+            f"{summary} with {len(details)} error(s): {'; '.join(details)}",
+            context={"errors": details, "stage": stage},
+        )
 
     def _validate_ports_early(self, config_dict: Dict[str, Any]) -> "ValidationResult":
         """Perform early port validation on raw config dict before instantiation.
+
+        Conflicts are keyed only on the mappings the service model accepts:
+        each mapping is read with the model's own reader, and a mapping the
+        model refuses is left to the model, whose message names it. An empty
+        ``tests:`` or ``ports:`` key is read as an empty list. A tests or
+        ports value the model cannot read as a list, and a test, a services
+        block or a service body that is not a mapping, are skipped, and left
+        to the model.
+
+        All of a test's mappings are read before a conflict is reported, so no
+        suggested port is one that a mapping of the test publishes, or one
+        already suggested for it. A refused mapping's port is kept out only when
+        its host side, spaces around it aside, is plain ASCII digits. The raw
+        configuration is read, so a default port the build gives a service later
+        is not known here.
 
         Args:
             config_dict: Raw configuration dictionary
@@ -454,7 +691,9 @@ class ConfigLoadingMixin(LoggerMixin):
             Validation result with port conflict errors
         """
         # Import here to avoid circular imports
-        from ..components.validators import ValidationResult
+        from ..components.builders import acts_as_mapping, reads_as_list
+        from ..components.validators import ValidationResult, suggest_free_port
+        from ..models.service import read_port_mapping
 
         result = ValidationResult()
 
@@ -462,69 +701,75 @@ class ConfigLoadingMixin(LoggerMixin):
         # NOTE: Only validate within-test conflicts, not cross-test conflicts
         # Different tests run in isolation and can use the same ports
 
-        tests = config_dict.get("tests", [])
+        tests = config_dict.get("tests") or []
+        if not reads_as_list(tests):
+            return result
         for test in tests:
+            # ExperimentConfig refuses any other entry, naming its position
+            if not acts_as_mapping(test):
+                continue
             test_name = test.get("name", "unnamed_test")
-            services = test.get("services", {})
+            services = test.get("services")
+            # TestConfig refuses a services block or a service body that is
+            # not a mapping, and its message names it, so only mappings are
+            # read here; a bare 'services:' key (None) holds no ports
+            if not isinstance(services, Mapping):
+                continue
 
-            # Check within-test port conflicts only
-            test_ports = {}
+            # Check within-test port conflicts only, keyed on the host port
+            # and its protocol: Docker Compose publishes one host port on both
+            # UDP and TCP. Every mapping is read once, before a conflict is
+            # reported, so no suggested port is one that a later mapping
+            # publishes.
+            published = []
             test_used_ports = set()
 
             for service_name, service in services.items():
-                ports = service.get("ports", [])
+                if not isinstance(service, Mapping):
+                    continue
+                ports = service.get("ports") or []
+                if not reads_as_list(ports):
+                    continue
                 for port_mapping in ports:
-                    if isinstance(port_mapping, str) and ":" in port_mapping:
-                        host_port = port_mapping.split(":")[0]
-                        test_used_ports.add(int(host_port))
+                    if not isinstance(port_mapping, str):
+                        continue
+                    try:
+                        host_port, _, protocol = read_port_mapping(port_mapping)
+                    except ValueError:
+                        # ServiceConfig.validate_ports refuses this mapping, so
+                        # it publishes no port, and its message names the
+                        # mapping. A host side of plain ASCII digits is still
+                        # kept out of a suggested alternative. A number of more
+                        # than five digits is above every port, and int() may
+                        # refuse one that long.
+                        host_side = port_mapping.partition(":")[0].strip()
+                        digits = host_side.lstrip("0")
+                        if (
+                            host_side.isascii()
+                            and host_side.isdigit()
+                            and len(digits) <= 5
+                        ):
+                            test_used_ports.add(int(digits or "0"))
+                        continue
+                    test_used_ports.add(host_port)
+                    published.append((service_name, host_port, protocol))
 
-                        if host_port in test_ports:
-                            suggested_port = self._suggest_alternative_port_early(
-                                int(host_port), test_used_ports
-                            )
-                            result.add_error(
-                                f"tests.{test_name}.services.{service_name}.ports",
-                                f"Port {host_port} already used by service {test_ports[host_port]} in the same test. "
-                                f"Suggested alternative: {suggested_port}",
-                            )
-                        else:
-                            test_ports[host_port] = service_name
+            test_ports = {}
+            for service_name, host_port, protocol in published:
+                if (host_port, protocol) in test_ports:
+                    suggested_port = suggest_free_port(host_port, test_used_ports)
+                    if suggested_port is None:
+                        suggestion = "No free port is near it"
+                    else:
+                        suggestion = f"Suggested alternative: {suggested_port}"
+                        test_used_ports.add(suggested_port)
+                    first_service = test_ports[host_port, protocol]
+                    result.add_error(
+                        f"tests.{test_name}.services.{service_name}.ports",
+                        f"Port {host_port}/{protocol} already used by service "
+                        f"{first_service} in the same test. {suggestion}",
+                    )
+                else:
+                    test_ports[host_port, protocol] = service_name
 
         return result
-
-    def _suggest_alternative_port_early(
-        self, conflicting_port: int, used_ports: set
-    ) -> int:
-        """Early validation version of port suggestion."""
-        for offset in range(1, 100):
-            candidate = conflicting_port + offset
-            if candidate not in used_ports and candidate <= 65535:
-                return candidate
-        return conflicting_port + 1000
-
-    def _suggest_port_for_service_type_early(
-        self, service_type: str, used_ports: set
-    ) -> int:
-        """Early validation version of service-type-aware port suggestion."""
-        service_port_ranges = {
-            "ivy_server": (4000, 4999),
-            "ivy_client": (7000, 7999),
-            "picoquic_server": (6000, 6999),
-            "picoquic_client": (5000, 5999),
-            "quic": (4400, 4500),
-            "http": (8000, 8999),
-            "https": (8400, 8500),
-        }
-
-        port_range = (50000, 59999)  # Default
-        for service_pattern, range_tuple in service_port_ranges.items():
-            if service_pattern.lower() in service_type.lower():
-                port_range = range_tuple
-                break
-
-        start_port, end_port = port_range
-        for candidate in range(start_port, end_port + 1):
-            if candidate not in used_ports:
-                return candidate
-
-        return start_port

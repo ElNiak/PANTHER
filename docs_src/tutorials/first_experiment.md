@@ -9,23 +9,25 @@ This tutorial walks you through running your first PANTHER experiment using Dock
 ## Prerequisites
 
 - Docker installed and running
-- PANTHER installed (`pip install panther-net`)
+- A clone of the PANTHER repository, which holds the example configurations, with PANTHER installed from it in editable mode: see [Installation](../INSTALL.md), Option B
 
 ## The Experiment Configuration
 
-PANTHER experiments are defined in YAML files. Here's a minimal Docker-based experiment:
+PANTHER experiments are defined in YAML files. Here's a minimal Docker-based experiment, the first test of the Quick Start configuration:
 
 ```yaml
-;--8<-- "experiment-config/base/experiment_config_example_minimal_docker.yaml:1:30"
+--8<-- "experiment-config/protocols/quic/quic_demo_quickstart.yaml:1:38"
 ```
 
 !!! tip "Configuration Structure"
-    Every experiment config has three main sections: `logging`, `tests`, and optional `paths`.
+    `tests` holds the experiment; `logging`, `paths` and `docker` are optional settings.
 
 ## Running the Experiment
 
+From the root of the clone, run this test alone:
+
 ```bash
-panther run --config experiment-config/base/experiment_config_example_minimal_docker.yaml
+panther run --config experiment-config/protocols/quic/quic_demo_quickstart.yaml --test "QUIC Connection (PicoQUIC)"
 ```
 
 ## Understanding the Output
@@ -37,7 +39,10 @@ PANTHER follows a **four-phase execution model**:
 3. **Environment Deployment** -- Builds Docker images, sets up networks
 4. **Test Execution** -- Runs scenarios, collects results
 
-Results are stored in `outputs/<date>/<experiment_id>/`.
+Results are stored in one folder per run, `outputs/<date>_<time>/`.
+
+!!! note "This test ends as failed"
+    Only a tester can confirm a success, and this test has none. PANTHER therefore reports it as failed, with exit code 1, also when the connection worked. To see whether it did, read `logs/client/runtime/stdout.log` in the test's folder.
 
 ## Next Steps
 

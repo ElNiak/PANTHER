@@ -1,12 +1,15 @@
 """Methods for IServiceManager to emit standardized events."""
 
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from panther.core.events.test.events import (
     TestCompletedEvent,
     TestExecutionStartedEvent,
     TestFailedEvent,
 )
+
+if TYPE_CHECKING:
+    from panther.core.events.base.event_base import BaseEvent
 
 
 class ServiceManagerEventMixin:
@@ -22,19 +25,23 @@ class ServiceManagerEventMixin:
         """Get a service identifier using a fallback mechanism.
 
         Attempts to get service name from various attributes with increasing fallbacks:
-        1. self.name
-        2. self.service_name
+        1. self.service_name, the name the test configuration gives the service
+        2. self.name, the plugin name (its class name unless the plugin sets one)
         3. self.implementation_name with prefix if available
         4. Class name as last resort
+
+        The configured name comes first because two services of one plugin class
+        share the plugin name, and their lifecycle events would then carry the
+        same id and be dropped as duplicates.
 
         Returns:
             str: The identified service name or a fallback identifier
         """
-        if hasattr(self, "name") and self.name:
-            return self.name
-
         if hasattr(self, "service_name") and self.service_name:
             return self.service_name
+
+        if hasattr(self, "name") and self.name:
+            return self.name
 
         # Check if we have implementation_name to use
         if hasattr(self, "implementation_name") and self.implementation_name:
@@ -46,6 +53,17 @@ class ServiceManagerEventMixin:
 
         # Last resort - use the class name
         return f"{self.__class__.__name__}"
+
+    def _get_service_id(self) -> str:
+        """Build the service id that this manager's lifecycle events carry.
+
+        Returns:
+            str: ``{service_type}_{implementation}_{service_name}``, with
+            ``"unknown"`` for a missing type or implementation.
+        """
+        service_type = getattr(self, "service_type", "unknown")
+        implementation = getattr(self, "implementation_name", "unknown")
+        return f"{service_type}_{implementation}_{self._get_service_identifier()}"
 
     def notify_service_started(self, details: Dict[str, Any] | None = None):
         """Notify that the service has started using the event emitter.
@@ -92,18 +110,29 @@ class ServiceManagerEventMixin:
     ):
         """Notify that the service has stopped using the event emitter.
 
+        The event carries only the exit code that ``details`` gives, so a stop
+        whose container state was not read reports none. Without a reason in
+        ``details``, the reason is "Stopped at teardown", or "Stop failed
+        (<exception type>)" when the stop failed.
+
         Args:
             success: Whether the service stopped cleanly
-            details: Additional details about the service stop
+            details: Additional details about the service stop: ``exit_code``,
+                ``reason``, ``exception_type`` and ``uptime_seconds`` are read
         """
         if hasattr(self, "event_emitter") and self.event_emitter:
             # Get service identifier with fallback mechanism
             service_name = self._get_service_identifier()
-            service_type = getattr(self, "service_type", "unknown")
-            implementation = getattr(self, "implementation_name", "unknown")
+            service_id = self._get_service_id()
 
-            # Generate a unique service ID
-            service_id = f"{service_type}_{implementation}_{service_name}"
+            details = details or {}
+            exit_code = details.get("exit_code")
+            reason = details.get("reason") or (
+                "Stopped at teardown"
+                if success
+                else f"Stop failed ({details.get('exception_type', 'error')})"
+            )
+            uptime_seconds = details.get("uptime_seconds")
 
             # Try to use EmitterRegistry's state-aware method if available
             if hasattr(self.event_emitter, "emit_service_stopped_with_validation"):
@@ -111,17 +140,9 @@ class ServiceManagerEventMixin:
                     self.event_emitter.emit_service_stopped_with_validation(
                         service_id=service_id,
                         service_name=service_name,
-                        exit_code=0 if success else 1,
-                        reason=(
-                            details.get(
-                                "reason", "Normal termination" if success else "Error"
-                            )
-                            if details
-                            else None
-                        ),
-                        uptime_seconds=(
-                            details.get("uptime_seconds") if details else None
-                        ),
+                        exit_code=exit_code,
+                        reason=reason,
+                        uptime_seconds=uptime_seconds,
                     )
                 )
                 if not success_emitted:
@@ -129,32 +150,18 @@ class ServiceManagerEventMixin:
                     self.event_emitter.service_emitter.emit_service_stopped(
                         service_id=service_id,
                         service_name=service_name,
-                        exit_code=0 if success else 1,
-                        reason=(
-                            details.get(
-                                "reason", "Normal termination" if success else "Error"
-                            )
-                            if details
-                            else None
-                        ),
-                        uptime_seconds=(
-                            details.get("uptime_seconds") if details else None
-                        ),
+                        exit_code=exit_code,
+                        reason=reason,
+                        uptime_seconds=uptime_seconds,
                     )
             else:
                 # Fallback to direct ServiceEventEmitter API
                 self.event_emitter.emit_service_stopped(
                     service_id=service_id,
                     service_name=service_name,
-                    exit_code=0 if success else 1,
-                    reason=(
-                        details.get(
-                            "reason", "Normal termination" if success else "Error"
-                        )
-                        if details
-                        else None
-                    ),
-                    uptime_seconds=details.get("uptime_seconds") if details else None,
+                    exit_code=exit_code,
+                    reason=reason,
+                    uptime_seconds=uptime_seconds,
                 )
 
     def notify_service_error(
@@ -247,10 +254,14 @@ class ServiceManagerEventMixin:
     def notify_service_preparation_started(
         self, details: Optional[Dict[str, Any]] = None
     ):
-        """Notify that service preparation has started, with state validation.
+        """Notify that service preparation has started.
+
+        The event's preparation steps are ``[details["operation"]]`` and its
+        test case is ``details["test_case"]``, when ``details`` gives them.
 
         Args:
-            details: Additional details about the preparation
+            details: Additional details about the preparation, such as
+                ``{"operation": "docker_build", "test_case": <test name>}``
         """
         if hasattr(self, "event_emitter") and self.event_emitter:
             service_name = self._get_service_identifier()
@@ -274,9 +285,13 @@ class ServiceManagerEventMixin:
                         service_name=service_name,
                     )
             else:
+                details = details or {}
+                operation = details.get("operation")
                 self.event_emitter.emit_service_preparation_started(
                     service_id=service_id,
                     service_name=service_name,
+                    preparation_steps=[operation] if operation else None,
+                    test_case=details.get("test_case"),
                 )
 
     def notify_service_deployment_started(
@@ -284,7 +299,7 @@ class ServiceManagerEventMixin:
         environment: str = "default",
         deployment_config: Optional[Dict[str, Any]] = None,
     ):
-        """Notify that service deployment has started, with state validation.
+        """Notify that service deployment has started.
 
         Args:
             environment: Deployment environment name
@@ -296,46 +311,27 @@ class ServiceManagerEventMixin:
             implementation = getattr(self, "implementation_name", "unknown")
             service_id = f"{service_type}_{implementation}_{service_name}"
 
-            if hasattr(
-                self.event_emitter,
-                "emit_service_deployment_started_with_validation",
-            ):
-                success = (
-                    self.event_emitter.emit_service_deployment_started_with_validation(
-                        service_id=service_id,
-                        service_name=service_name,
-                        environment=environment,
-                        deployment_config=deployment_config,
-                    )
-                )
-                if not success:
-                    self.event_emitter.service_emitter.emit_service_deployment_started(
-                        service_id=service_id,
-                        service_name=service_name,
-                        environment=environment,
-                        deployment_config=deployment_config,
-                    )
-            else:
-                self.event_emitter.emit_service_deployment_started(
-                    service_id=service_id,
-                    service_name=service_name,
-                    environment=environment,
-                    deployment_config=deployment_config,
-                )
+            self.event_emitter.emit_service_deployment_started(
+                service_id=service_id,
+                service_name=service_name,
+                environment=environment,
+                deployment_config=deployment_config,
+            )
 
     def notify_service_deployment_completed(
         self,
         environment: str = "default",
         endpoint: Optional[str] = None,
-        ports: Optional[list] = None,
+        ports: Optional[List[str]] = None,
         deployment_details: Optional[Dict[str, Any]] = None,
     ):
-        """Notify that service deployment has completed, with state validation.
+        """Notify that service deployment has completed.
 
         Args:
             environment: Deployment environment name
             endpoint: Service endpoint URL
-            ports: Exposed ports
+            ports: Exposed port mappings, as "host:container" strings whose
+                container port may end in "/udp" or "/tcp"
             deployment_details: Additional deployment details
         """
         if hasattr(self, "event_emitter") and self.event_emitter:
@@ -344,36 +340,14 @@ class ServiceManagerEventMixin:
             implementation = getattr(self, "implementation_name", "unknown")
             service_id = f"{service_type}_{implementation}_{service_name}"
 
-            if hasattr(
-                self.event_emitter,
-                "emit_service_deployment_completed_with_validation",
-            ):
-                success = self.event_emitter.emit_service_deployment_completed_with_validation(
-                    service_id=service_id,
-                    service_name=service_name,
-                    environment=environment,
-                    endpoint=endpoint,
-                    ports=ports,
-                    deployment_details=deployment_details,
-                )
-                if not success:
-                    self.event_emitter.service_emitter.emit_service_deployment_completed(
-                        service_id=service_id,
-                        service_name=service_name,
-                        environment=environment,
-                        endpoint=endpoint,
-                        ports=ports,
-                        deployment_details=deployment_details,
-                    )
-            else:
-                self.event_emitter.emit_service_deployment_completed(
-                    service_id=service_id,
-                    service_name=service_name,
-                    environment=environment,
-                    endpoint=endpoint,
-                    ports=ports,
-                    deployment_details=deployment_details,
-                )
+            self.event_emitter.emit_service_deployment_completed(
+                service_id=service_id,
+                service_name=service_name,
+                environment=environment,
+                endpoint=endpoint,
+                ports=ports,
+                deployment_details=deployment_details,
+            )
 
     def notify_service_ready(self, readiness_checks: Optional[Dict[str, bool]] = None):
         """Notify that the service is ready, with state validation.
@@ -442,9 +416,10 @@ class ServiceManagerEventMixin:
                 self.notify_service_preparation_started(details=details)
                 return
             elif event_name == "service_destroyed":
+                # Carries this manager's own id, as its stopped event does
                 self.event_emitter.emit_service_destroyed(
-                    service_id=service_id,
-                    service_name=service_name,
+                    service_id=self._get_service_id(),
+                    service_name=self._get_service_identifier(),
                     cleanup_details=details,
                 )
                 return
@@ -469,7 +444,10 @@ class ServiceManagerEventMixin:
                     error_type=details.get("error_type") if details else None,
                     failed_step=details.get("failed_step") if details else None,
                 )
-            elif event_name in ["stopping", "stopped"]:
+            elif event_name == "stopping":
+                # stop() reports the stop itself through notify_service_stopped
+                return
+            elif event_name == "stopped":
                 self.event_emitter.emit_service_stopped(
                     service_id=service_id,
                     service_name=service_name,
@@ -598,137 +576,28 @@ class ServiceManagerEventMixin:
                     error_details={"event_name": event_name, **(details or {})},
                 )
 
-    def notify_service_step_progress(
+    def notify_service_deployment_failed(
         self,
-        step_id: str,
-        progress: float,
-        message: Optional[str] = None,
-        details: Optional[Dict[str, Any]] = None,
+        environment: str,
+        error_message: str,
+        error_type: Optional[str] = None,
     ):
-        """Notify progress during a service operation step.
+        """Notify that service deployment has failed.
 
         Args:
-            step_id: Identifier for the step
-            progress: Progress value (0.0 to 1.0)
-            message: Optional progress message
-            details: Additional progress details
+            environment: Deployment environment name
+            error_message: Error message describing the failure
+            error_type: Type or category of the error, such as the exception's
+                class name
         """
         if hasattr(self, "event_emitter") and self.event_emitter:
-            # Get service identifier with fallback mechanism
-            service_name = self._get_service_identifier()
-            service_type = getattr(self, "service_type", "unknown")
-            implementation = getattr(self, "implementation_name", "unknown")
-
-            # Generate a unique service ID
-            service_id = f"{service_type}_{implementation}_{service_name}"
-
-            # Service-specific progress is better represented as deployment or preparation progress
-            if step_id.startswith("deploy"):
-                self.notify_service_deployment_started(
-                    environment=(
-                        details.get("environment", "default") if details else "default"
-                    ),
-                    deployment_config=details,
-                )
-            elif step_id.startswith("prepare"):
-                self.notify_service_preparation_started(details=details)
-            else:
-                # For generic steps, we can emit a service error to track the progress
-                # This is not ideal but maintains compatibility
-                self.event_emitter.emit_service_error(
-                    service_id=service_id,
-                    service_name=service_name,
-                    error_message=f"Progress update: {message or f'Step {step_id} at {progress:.1%}'}",
-                    error_type="progress_update",
-                    error_details={
-                        "step_id": step_id,
-                        "progress": progress,
-                        **(details or {}),
-                    },
-                )
-
-    def notify_service_step_completed(
-        self, step_id: str, success: bool, result: Optional[Dict[str, Any]] = None
-    ):
-        """Notify completion of a service operation step.
-
-        Args:
-            step_id: Identifier for the step
-            success: Whether the step completed successfully
-            result: Result data from the step
-        """
-        if hasattr(self, "event_emitter") and self.event_emitter:
-            # Get service identifier with fallback mechanism
-            service_name = self._get_service_identifier()
-            service_type = getattr(self, "service_type", "unknown")
-            implementation = getattr(self, "implementation_name", "unknown")
-
-            # Generate a unique service ID
-            service_id = f"{service_type}_{implementation}_{service_name}"
-
-            # Map step completions to appropriate service events
-            if step_id.startswith("deploy"):
-                if success:
-                    self.notify_service_deployment_completed(
-                        environment=(
-                            result.get("environment", "default")
-                            if result
-                            else "default"
-                        ),
-                        endpoint=result.get("endpoint") if result else None,
-                        ports=result.get("ports") if result else None,
-                        deployment_details=result,
-                    )
-                else:
-                    self.event_emitter.emit_service_deployment_failed(
-                        service_id=service_id,
-                        service_name=service_name,
-                        environment=(
-                            result.get("environment", "default")
-                            if result
-                            else "default"
-                        ),
-                        error_message=(
-                            result.get("error", "Deployment failed")
-                            if result
-                            else "Deployment failed"
-                        ),
-                        error_type="deployment_error",
-                    )
-            elif step_id.startswith("prepare"):
-                if success:
-                    self.event_emitter.emit_service_preparation_completed(
-                        service_id=service_id,
-                        service_name=service_name,
-                        duration_seconds=result.get("duration") if result else None,
-                        artifacts=result,
-                    )
-                else:
-                    self.event_emitter.emit_service_preparation_failed(
-                        service_id=service_id,
-                        service_name=service_name,
-                        error_message=(
-                            result.get("error", "Preparation failed")
-                            if result
-                            else "Preparation failed"
-                        ),
-                        error_type="preparation_error",
-                        failed_step=step_id,
-                    )
-            else:
-                # For generic steps, emit a service ready event if successful
-                if success:
-                    self.notify_service_ready(
-                        readiness_checks={step_id: True},
-                    )
-                else:
-                    self.event_emitter.emit_service_error(
-                        service_id=service_id,
-                        service_name=service_name,
-                        error_message=f"Step {step_id} failed",
-                        error_type="step_failure",
-                        error_details={"step_id": step_id, "result": result},
-                    )
+            self.event_emitter.emit_service_deployment_failed(
+                service_id=self._get_service_id(),
+                service_name=self._get_service_identifier(),
+                environment=environment,
+                error_message=error_message,
+                error_type=error_type,
+            )
 
     def notify_service_metric(
         self,
@@ -799,13 +668,12 @@ class ServiceManagerEventMixin:
                 )
 
     def emit_test_starting(
-        self, test_id: str, test_type: str, details: Optional[Dict[str, Any]] = None
+        self, test_id: str, details: Optional[Dict[str, Any]] = None
     ) -> None:
         """Emit an event indicating that a test is starting.
 
         Args:
             test_id: Unique identifier for the test
-            test_type: Type of test being started
             details: Additional details about the test
         """
         if not (hasattr(self, "event_emitter") and self.event_emitter):

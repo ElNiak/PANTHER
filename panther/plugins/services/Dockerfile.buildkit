@@ -20,7 +20,7 @@ ARG RUNTIME_MODE=minimal
 # =============================================================================
 
 # Use Ubuntu 20.04 for target platform
-FROM --platform=$TARGETPLATFORM ubuntu:20.04 AS builder
+FROM ubuntu:20.04 AS builder
 
 # Redeclare ARGs after FROM to make them available in this stage
 ARG TARGETPLATFORM
@@ -119,11 +119,16 @@ RUN case "${TARGETARCH:-amd64}" in \
     esac
 
 # Git clone with platform-specific build cache isolation
+# The tag is pinned so that every rebuild gets the same sources; Dockerfile pins the
+# same tag, so change both together. The tag is checked out in the copy only: a
+# cached clone must stay on its branch for checkouts that still pull it.
 RUN --mount=type=cache,target=/tmp/git-cache,id=git-${TARGETPLATFORM},sharing=locked \
     --mount=type=cache,target=/tmp/build-cache,id=build-${TARGETPLATFORM},sharing=private \
-    git clone https://github.com/gperftools/gperftools /tmp/git-cache/gperftools || \
-    (cd /tmp/git-cache/gperftools && git pull) && \
-    cp -r /tmp/git-cache/gperftools /gperftools
+    tag=gperftools-2.19.3 && \
+    (git clone https://github.com/gperftools/gperftools /tmp/git-cache/gperftools || \
+     git -C /tmp/git-cache/gperftools fetch origin tag "$tag") && \
+    cp -r /tmp/git-cache/gperftools /gperftools && \
+    git -C /gperftools checkout "$tag"
 
 WORKDIR /gperftools
 
@@ -184,7 +189,7 @@ RUN whereis libprofiler && whereis libtcmalloc
 # =============================================================================
 
 # Target platform runtime with security hardening
-FROM --platform=$TARGETPLATFORM ubuntu:20.04 AS minimal
+FROM ubuntu:20.04 AS minimal
 
 # Redeclare ARGs after FROM to make them available in this stage
 ARG TARGETPLATFORM

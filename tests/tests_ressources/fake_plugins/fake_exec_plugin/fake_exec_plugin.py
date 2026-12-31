@@ -53,7 +53,6 @@ class GperfCommandBuilder:
         for include in config.includes:
             command.append(f'--include="{include}"')
 
-        # Other flags
         command.extend(config.other_flags)
 
         return " ".join(command)

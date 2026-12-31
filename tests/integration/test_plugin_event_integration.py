@@ -1,16 +1,33 @@
 """Integration tests for plugin system and event system interactions."""
 
-import tempfile
 from pathlib import Path
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock, patch
 
 import pytest
 
-pytestmark = [
-    pytest.mark.integration,
-    pytest.mark.event_system,
-    pytest.mark.plugin_test,
-]
+from panther.core.command_processor import CommandProcessor
+from panther.core.events.experiment.events import ExperimentCompletedEvent
+from panther.core.events.service.emitter import ServiceEventEmitter
+from panther.core.events.step.events import (
+    StepExecutionCompletedEvent,
+    StepExecutionStartedEvent,
+)
+from panther.core.events.test import events as test_events
+from panther.core.observer.impl.command_audit_observer import CommandAuditObserver
+from panther.core.observer.impl.logger_observer import LoggerObserver
+from panther.core.observer.impl.metrics_observer import MetricsObserver
+from panther.core.observer.impl.storage_observer import StorageObserver
+from panther.core.observer.management.event_manager import EventManager
+
+pytestmark = [pytest.mark.event_system, pytest.mark.plugin_test]
+
+
+@pytest.fixture
+def event_manager():
+    """Give the process-wide event manager, new for the test and left by it."""
+    EventManager.reset_instance()
+    yield EventManager()
+    EventManager.reset_instance()
 
 
 class TestPluginEventIntegration:
@@ -94,19 +111,12 @@ class TestImplServiceManager(IServiceManager):
             mock_instance.discover_plugins.assert_called_once()
             assert mock_instance.load_plugin.call_count == len(plugins)
 
-    def test_command_generation_event_flow(
-        self, mock_event_manager, mock_command_processor
-    ):
-        """Test event flow during command generation pipeline."""
-        # Mock command generation with event emission
-        test_config = {
-            "service_name": "test_service",
-            "implementation": {"name": "test_impl", "type": "iut"},
-            "protocol": {"name": "test_protocol"},
-        }
-
-        # Simulate command generation pipeline
-        mock_command_processor.generate_commands.return_value = {
+    def test_command_generation_event_flow(self, event_manager, temp_dir):
+        """The audit keeps, for each phase, the command the processor made."""
+        audit = CommandAuditObserver(output_dir=Path(temp_dir))
+        event_manager.register_observer(audit)
+        emitter = ServiceEventEmitter(event_manager)
+        commands = {
             "pre_compile_cmds": [],
             "compile_cmds": ["gcc -o test test.c"],
             "post_compile_cmds": [],
@@ -116,31 +126,42 @@ class TestImplServiceManager(IServiceManager):
                 "command_args": "--run",
                 "timeout": 60,
                 "working_dir": "/app",
-                "command_env": {},
+                "environment": {},
             },
             "post_run_cmds": ["echo 'Test completed'"],
         }
+        phases = ["compile_cmds", "pre_run_cmds", "post_run_cmds"]
 
-        # Test command generation
-        commands = mock_command_processor.generate_commands(test_config)
+        for phase in phases:
+            emitter.emit_command_generation_started(
+                service_id="svc-1", service_name="test_service", phase=phase
+            )
+        processed = CommandProcessor().process_commands(commands)
+        for phase in phases:
+            for command in processed[phase]:
+                emitter.emit_command_generated(
+                    service_id="svc-1",
+                    service_name="test_service",
+                    phase=phase,
+                    command=command["command"],
+                )
 
-        # Verify command structure
-        assert "run_cmd" in commands
-        assert commands["run_cmd"]["command_binary"] == "test"
-        assert len(commands["compile_cmds"]) == 1
-
-        mock_command_processor.generate_commands.assert_called_once_with(test_config)
+        assert processed["run_cmd"]["command_binary"] == "test"
+        assert {
+            key: [record["command"] for record in records]
+            for key, records in audit.command_history.items()
+        } == {f"test_service_{phase}": commands[phase] for phase in phases}
+        assert audit.generation_in_progress == {}
 
 
 class TestEnvironmentPluginIntegration:
     """Test integration between environment plugins and other system components."""
 
-    @pytest.mark.requires_docker
     def test_docker_compose_service_integration(
         self, mock_event_manager, sample_test_config
     ):
         """Test integration between Docker Compose environment and service plugins."""
-        from panther.plugins.environments.network_environment.docker_compose.docker_compose import (
+        from panther.plugins.environments.network_environment.docker_compose.docker_compose import (  # noqa: E501
             DockerComposeEnvironment,
         )
 
@@ -214,74 +235,52 @@ class TestEnvironmentPluginIntegration:
 class TestEventObserverIntegration:
     """Test integration between event system and observer components."""
 
-    def test_logger_observer_integration(self, mock_event_manager):
-        """Test that logger observer properly processes events."""
-        # Mock logger observer
-        mock_logger_observer = Mock()
-        mock_logger_observer.priority = 100
-        mock_logger_observer.on_event = Mock()
+    def test_logger_observer_integration(self, event_manager, temp_dir):
+        """The logger observer writes an event that the manager delivers."""
+        event_log = Path(temp_dir) / "events.log"
+        observer = LoggerObserver(output_file=str(event_log), log_to_console=False)
+        event_manager.register_observer(observer)
 
-        # Add observer to event manager
-        mock_event_manager.add_observer(mock_logger_observer)
+        event_manager.notify(test_events.TestCreatedEvent("t-1", test_name="handshake"))
 
-        # Create and emit test events
-        mock_event = Mock()
-        mock_event.event_type = "test.event"
-        mock_event.data = {"test": "data"}
+        assert "handshake" in event_log.read_text()
 
-        mock_event_manager.emit_event(mock_event)
+    def test_metrics_observer_integration(self, event_manager, temp_dir):
+        """The metrics observer counts a test's steps and closes its record."""
+        observer = MetricsObserver(
+            publish_metrics=False, collect_system_metrics=False, output_dir=temp_dir
+        )
+        event_manager.register_observer(observer)
 
-        # Verify observer was added and event was emitted
-        mock_event_manager.add_observer.assert_called_with(mock_logger_observer)
-        mock_event_manager.emit_event.assert_called_with(mock_event)
+        event_manager.notify(test_events.TestExecutionStartedEvent("t-1"))
+        event_manager.notify(StepExecutionStartedEvent("s-1", step_name="wait"))
+        event_manager.notify(StepExecutionCompletedEvent("s-1", step_name="wait"))
+        event_manager.notify(
+            test_events.TestCompletedEvent("t-1", test_name="handshake")
+        )
 
-    def test_metrics_observer_integration(self, mock_event_manager):
-        """Test that metrics observer properly collects performance data."""
-        mock_metrics_observer = Mock()
-        mock_metrics_observer.priority = 90
-        mock_metrics_observer.on_event = Mock()
+        assert observer.current_test_metrics is None
+        assert [
+            (done.test_name, done.steps_executed, done.steps_passed, done.steps_failed)
+            for done in observer.completed_test_metrics
+        ] == [("t-1", 1, 1, 0)]
 
-        # Test metrics collection
-        mock_event_manager.add_observer(mock_metrics_observer)
+    def test_storage_observer_integration(self, event_manager, temp_dir):
+        """The storage observer keeps an event that a later query finds."""
+        observer = StorageObserver(
+            str(Path(temp_dir) / "storage"), auto_backup=False, batch_size=1
+        )
+        event_manager.register_observer(observer)
 
-        # Simulate performance events
-        performance_event = Mock()
-        performance_event.event_type = "performance.measurement"
-        performance_event.data = {
-            "component": "command_generation",
-            "duration": 0.025,
-            "memory_usage": 1024,
-        }
+        event_manager.notify(
+            ExperimentCompletedEvent("exp-1", summary={"passed": 3, "failed": 0})
+        )
+        observer.flush_all()
 
-        mock_event_manager.emit_event(performance_event)
-
-        # Verify metrics observer integration
-        mock_event_manager.add_observer.assert_called_with(mock_metrics_observer)
-        mock_event_manager.emit_event.assert_called_with(performance_event)
-
-    def test_storage_observer_integration(self, mock_event_manager, temp_dir):
-        """Test that storage observer properly persists events."""
-        mock_storage_observer = Mock()
-        mock_storage_observer.priority = 80
-        mock_storage_observer.storage_path = temp_dir
-
-        # Test event storage
-        mock_event_manager.add_observer(mock_storage_observer)
-
-        # Create storable event
-        storage_event = Mock()
-        storage_event.event_type = "experiment.completed"
-        storage_event.data = {
-            "experiment_name": "test_experiment",
-            "duration": 120.5,
-            "results": {"success": True},
-        }
-
-        mock_event_manager.emit_event(storage_event)
-
-        # Verify storage integration
-        mock_event_manager.add_observer.assert_called_with(mock_storage_observer)
-        mock_event_manager.emit_event.assert_called_with(storage_event)
+        stored = observer.query_events(event_type="experiment.completed")
+        assert [event["data"]["summary"] for event in stored] == [
+            {"passed": 3, "failed": 0}
+        ]
 
 
 class TestCompleteSystemIntegration:

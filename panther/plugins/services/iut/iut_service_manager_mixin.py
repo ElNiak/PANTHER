@@ -1,4 +1,6 @@
-from typing import Any, Optional
+"""Shared role and initialization helpers for IUT service managers."""
+
+from typing import Any
 
 from panther.plugins.services.iut.implementation_interface import IImplementationManager
 from panther.plugins.services.plugin_directory_mixin import PluginDirectoryMixin
@@ -8,8 +10,7 @@ from panther.plugins.services.service_manager_mixin import ServiceManagerMixin
 class IUTServiceManagerMixin(
     PluginDirectoryMixin, ServiceManagerMixin, IImplementationManager
 ):
-    """
-    Specialized mixin for IUT (Implementation Under Test) service managers.
+    """Specialized mixin for IUT (Implementation Under Test) service managers.
 
     Provides IUT-specific patterns and utilities including role management
     (client/server semantics), protocol version tracking, and a permissive
@@ -18,20 +19,39 @@ class IUTServiceManagerMixin(
     Plugin directory detection, Docker image naming, and Docker attribute
     setup are inherited from PluginDirectoryMixin.
 
-    MRO: IUTServiceManagerMixin -> PluginDirectoryMixin -> ServiceManagerMixin -> LoggerMixin -> IImplementationManager
+    MRO: IUTServiceManagerMixin -> PluginDirectoryMixin -> ServiceManagerMixin
+    -> IImplementationManager -> IServiceManager -> IPlugin -> LoggerMixin
+    -> FeatureLoggerMixin -> ABC -> CommandEventMixin -> object
     """
 
     def __init__(self, *args, **kwargs):
+        """Keep the configured role and start the protocol version at None.
+
+        ``IServiceManager.__init__``, reached through ``super().__init__``,
+        sets the role from the configuration's ``protocol.role``, and this
+        method keeps it: a manager that never calls
+        ``standard_iut_initialization`` reads the role its configuration sets,
+        as one that calls it does. ``IServiceManager.__init__`` never sets the
+        protocol version (it stores the configured version as
+        ``service_version``), so this method starts it at None.
+        ``setup_iut_specific_attributes``, which
+        ``standard_iut_initialization`` calls, sets the role again and sets the
+        protocol version for the first time. A manager that never calls it
+        keeps the version None, so ``protocol_version`` reads "default"
+        whatever the configuration says.
+
+        Args:
+            *args: Positional arguments for the next class in the MRO.
+            **kwargs: Keyword arguments for the next class in the MRO.
+        """
         super().__init__(*args, **kwargs)
 
-        self._role = None
         self._protocol_version = None
 
     def setup_iut_specific_attributes(
         self, protocol: Any, service_config_to_test: Any
     ) -> None:
-        """
-        Set up IUT-specific attributes.
+        """Set up IUT-specific attributes.
 
         Args:
             protocol: Protocol configuration
@@ -59,8 +79,18 @@ class IUTServiceManagerMixin(
 
     @property
     def role(self) -> str:
-        """Get the service role (client/server)."""
-        return self._role or "client"
+        """Get the service role as a lowercase str.
+
+        The configured role may be a ``ProtocolRole`` member or a str; either
+        reads as its lowercase value ("client", "server" or "peer").
+
+        Returns:
+            str: The lowercase role, or "client" when no role is configured.
+        """
+        role = getattr(self, "_role", None)
+        if not role:
+            return "client"
+        return str(getattr(role, "value", role)).lower()
 
     @role.setter
     def role(self, value) -> None:
@@ -74,15 +104,11 @@ class IUTServiceManagerMixin(
 
     def is_client(self) -> bool:
         """Check if this service is a client."""
-        return self.role.lower() == "client"
+        return self.role == "client"
 
     def is_server(self) -> bool:
         """Check if this service is a server."""
-        return self.role.lower() == "server"
-
-    def get_target_service(self) -> Optional[str]:
-        """Get the target service name for client connections."""
-        return getattr(self, "service_targets", None)
+        return self.role == "server"
 
     def standard_iut_initialization(
         self,
@@ -93,10 +119,12 @@ class IUTServiceManagerMixin(
         event_manager: Any = None,
         plugin_dir: Any = None,
     ) -> None:
-        """
-        Template method for standard IUT service initialization.
+        """Template method for standard IUT service initialization.
 
-        This method encapsulates the common 6-line initialization pattern used by all IUT services:
+        This method encapsulates the initialization pattern of the IUT
+        managers that call it (picoquic, frr_bgp and ping_pong; lsquic, mvfst,
+        picoquic_shadow, quant and quic_go carry this mixin without calling it,
+        so they keep the configured role but no protocol version):
         1. Call standardized_initialization from ServiceManagerMixin
         2. Set up IUT-specific attributes
         3. Initialize template renderer
@@ -145,8 +173,7 @@ class IUTServiceManagerMixin(
         self._setup_docker_attributes()
 
     def _setup_template_renderer(self) -> None:
-        """
-        Hook method: Set up the template renderer.
+        """Hook method: Set up the template renderer.
 
         Override this method to customize template renderer setup.
         Default implementation creates a ServiceTemplateRenderer with plugin directory.

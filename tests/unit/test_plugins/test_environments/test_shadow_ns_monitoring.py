@@ -1,11 +1,9 @@
 """Unit tests for Shadow NS ShadowSimulationMonitor."""
 
-import os
 import threading
 import time
-from enum import Enum
 from pathlib import Path
-from unittest.mock import MagicMock, Mock, mock_open, patch
+from unittest.mock import Mock
 
 import pytest
 
@@ -13,12 +11,15 @@ from panther.plugins.environments.config_schema import EnvironmentConfig
 from panther.plugins.environments.network_environment.base_environment_monitor import (
     ServiceHealthState,
 )
+from panther.plugins.environments.network_environment.shadow_ns.config_schema import (
+    GeneralConfig,
+    ShadowNSConfig,
+)
 from panther.plugins.environments.network_environment.shadow_ns.shadow_ns import (
     ShadowNsEnvironment,
 )
-from panther.plugins.environments.network_environment.shadow_ns.shadow_simulation_monitor import (
+from panther.plugins.environments.network_environment.shadow_ns.shadow_simulation_monitor import (  # noqa: E501
     ShadowSimulationMonitor,
-    ShadowSimulationState,
 )
 
 
@@ -33,6 +34,7 @@ class TestShadowSimulationMonitor:
         env.env_name = "test_shadow_env"
         env.simulation_duration = "300s"
         env.request_early_termination = Mock()
+        env.container_state.return_value = ("running", 0)
         return env
 
     @pytest.fixture
@@ -51,7 +53,6 @@ class TestShadowSimulationMonitor:
     def test_monitor_initialization(self, monitor, mock_shadow_env):
         """Test monitor initialization."""
         assert monitor.shadow_env == mock_shadow_env
-        # The actual implementation uses ServiceHealthState.STARTING, not ShadowSimulationState.INITIALIZING
         assert monitor.simulation_state == ServiceHealthState.STARTING
         assert monitor.failure_count == 0
         assert monitor.expected_duration == "300s"
@@ -162,7 +163,7 @@ class TestShadowSimulationMonitor:
         assert monitor.failure_count >= 2  # Both ERROR and CRITICAL lines
 
     def test_simulation_progress_check_completion(self, monitor, tmp_path):
-        """Test detecting simulation completion."""
+        """The container's exit completes the simulation, not a line of its log."""
         # Create temporary log file
         log_file = tmp_path / "shadow.log"
         log_content = """
@@ -174,11 +175,21 @@ class TestShadowSimulationMonitor:
 
         monitor.shadow_output_file = str(log_file)
         monitor.simulation_state = ServiceHealthState.RUNNING
+        monitor.monitoring_active = True
 
-        monitor._check_simulation_progress()
+        monitor._check_health()
+
+        assert monitor.simulation_state == ServiceHealthState.RUNNING
+        assert monitor.monitoring_active is True
+        monitor.shadow_env.end_wait_on_completion.assert_not_called()
+
+        monitor.shadow_env.container_state.return_value = ("exited", 0)
+        monitor._check_health()
 
         assert monitor.simulation_state == ServiceHealthState.COMPLETED
         assert monitor.monitoring_active is False
+        monitor.shadow_env.end_wait_on_completion.assert_called_once()
+        monitor.shadow_env.request_early_termination.assert_not_called()
 
     def test_simulation_progress_state_transition(self, monitor, tmp_path):
         """Test simulation state transitions."""
@@ -198,31 +209,76 @@ class TestShadowSimulationMonitor:
 
         assert monitor.simulation_state == ServiceHealthState.RUNNING
 
-    def test_timeout_detection(self, monitor):
-        """Test simulation timeout detection."""
+    def test_a_simulation_slower_than_its_stop_time_is_no_failure(self, monitor):
+        """Its time is simulated: only a failed exit counts, once a check."""
         # Set simulation start time to past
-        monitor.simulation_start_time = time.time() - 500  # 500 seconds ago
+        monitor.simulation_start_time = time.time() - 5000
         monitor.expected_duration = "300s"  # 5 minutes expected
 
-        # Mock process still running
-        mock_process = Mock()
-        mock_process.poll = Mock(return_value=None)
-        monitor.shadow_process = mock_process
+        for _ in range(3):
+            monitor._check_health()
 
-        # _check_health is the actual method name (not _check_simulation_health)
+        assert monitor.failure_count == 0
+        monitor.shadow_env.request_early_termination.assert_not_called()
+
+        monitor.start_time = time.time()
+        monitor.shadow_env.container_state.return_value = ("exited", 1)
         monitor._check_health()
 
-        # Should increment failure count due to timeout
-        assert monitor.failure_count >= 1
+        assert monitor.failure_count == 1
+        monitor.shadow_env.request_early_termination.assert_not_called()
 
-        # Check multiple times to exceed threshold
-        monitor._check_health()
         monitor._check_health()
 
-        # Should trigger termination
-        monitor.shadow_env.request_early_termination.assert_called()
-        args = monitor.shadow_env.request_early_termination.call_args[0]
-        assert "timeout" in args[0].lower() or "failed" in args[0].lower()
+        assert monitor.failure_count == monitor.config.failure_threshold_count
+        monitor.shadow_env.request_early_termination.assert_called_once()
+
+    def test_a_container_docker_calls_dead_is_an_ended_one(self, monitor):
+        """Docker gives that status to a container it failed to remove."""
+        monitor.shadow_env.container_state.return_value = ("dead", 0)
+
+        monitor._check_health()
+
+        assert monitor.simulation_state == ServiceHealthState.COMPLETED
+
+    def test_a_state_that_cannot_be_read_is_no_end(self, monitor):
+        """A check that Docker does not answer counts nothing and ends nothing."""
+        monitor.shadow_env.container_state.return_value = None
+
+        monitor._check_health()
+
+        assert monitor.failure_count == 0
+        assert monitor.simulation_state == ServiceHealthState.STARTING
+
+    def test_a_missing_container_is_a_failure_once_a_check(self, monitor):
+        """Its simulation can no longer complete, nor its outputs be copied."""
+        monitor.shadow_env.container_state.return_value = ("missing", 0)
+        monitor.start_time = time.time()
+
+        monitor._check_health()
+
+        assert monitor.failure_count == 1
+        assert monitor.simulation_state == ServiceHealthState.FAILED
+        monitor.shadow_env.request_early_termination.assert_not_called()
+
+        monitor._check_health()
+
+        (reason, _details) = monitor.shadow_env.request_early_termination.call_args[0]
+        assert reason.endswith("The Shadow container is gone")
+
+    def test_a_check_that_outlives_the_monitor_counts_nothing(self, monitor):
+        """Docker can answer it once the teardown removed the container."""
+
+        def stopped_meanwhile():
+            monitor.stop_event.set()
+            return "missing", 0
+
+        monitor.shadow_env.container_state.side_effect = stopped_meanwhile
+
+        monitor._check_health()
+
+        assert monitor.failure_count == 0
+        monitor.shadow_env.request_early_termination.assert_not_called()
 
     def test_monitor_thread_exception_handling(self, monitor, mock_config):
         """Test that monitor thread handles exceptions gracefully."""
@@ -292,16 +348,11 @@ class TestShadowNsEnvironmentMonitoring:
     @pytest.fixture
     def env_config(self):
         """Create environment configuration."""
-        config = Mock(spec=EnvironmentConfig)
-        config.type = "shadow_ns"
-        config.enable_background_monitoring = True
-        config.monitoring_interval_seconds = 0.1
-        config.failure_threshold_count = 2
-        config.allow_partial_deployment = False
-        config.critical_services = []
-        # Add Shadow-specific config
-        config.shadow = {"duration": "300s", "topology": "simple"}
-        return config
+        return ShadowNSConfig(
+            monitoring_interval_seconds=1,
+            failure_threshold_count=2,
+            general=GeneralConfig(stop_time="240s"),
+        )
 
     @pytest.fixture
     def shadow_env(self, env_config, mock_event_manager, tmp_path):
@@ -309,7 +360,7 @@ class TestShadowNsEnvironmentMonitoring:
         env = ShadowNsEnvironment(
             env_config_to_test=env_config,
             output_dir=str(tmp_path),
-            env_type="network",
+            env_type="network_environment",
             env_sub_type="shadow_ns",
             event_manager=mock_event_manager,
         )
@@ -381,7 +432,6 @@ class TestShadowNsEnvironmentMonitoring:
         # Mock other teardown operations
         shadow_env._collect_shadow_results = Mock()
         shadow_env.safe_docker_cleanup = Mock()
-        shadow_env._wait_for_simulation_completion = Mock()
         shadow_env._perform_final_output_registration = Mock()
         # Mock network_name attribute used in cleanup
         shadow_env.network_name = "test_network"
@@ -409,9 +459,9 @@ class TestShadowNsEnvironmentMonitoring:
         """Test Shadow-specific configuration parsing."""
         config = shadow_env._get_shadow_config()
 
-        assert config["duration"] == "300s"
+        assert config["duration"] == "240s"
         assert config["topology"] == "simple"
-        assert shadow_env.simulation_duration == "300s"
+        assert shadow_env.simulation_duration == "240s"
         assert shadow_env.network_topology == "simple"
 
     def test_prepare_shadow_services(self, shadow_env):

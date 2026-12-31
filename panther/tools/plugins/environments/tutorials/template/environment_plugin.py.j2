@@ -1,0 +1,245 @@
+{%- set network = kind == "network_environment" -%}
+{%- macro unwritten(method) %}
+        raise NotImplementedError(
+            "{{ class_name }}.{{ method }} is not implemented yet: "
+            "write it in {{ plugin_name }}.py"
+        )
+{%- endmacro -%}
+#!/usr/bin/env python3
+"""
+PANTHER environment plugin {{ plugin_name }}.
+
+Created from PANTHER's environment plugin template. Plugin discovery imports
+this file and registers {{ class_name }} as a plugin of kind
+{{ kind }}.
+A test that names the plugin builds this class: keep the class's name, which
+PANTHER derives from the plugin's. Each method that raises NotImplementedError
+is yours to write.
+"""
+
+from typing import Any, {% if network %}Dict, {% endif %}List, Optional
+
+from panther.config.core.models import EnvironmentConfig, GlobalConfig, TestConfig
+from panther.core.events.base.event_base import BaseEvent
+from panther.core.observer.management.event_manager import EventManager
+from panther.plugins.core.plugin_decorators import register_plugin
+from panther.plugins.core.structures.plugin_type import PluginType
+from panther.plugins.environments.{{ kind }} import (
+    {{ kind }}_interface,
+)
+from panther.plugins.services.services_interface import IServiceManager
+
+
+@register_plugin(
+    PluginType.{{ registry_type }},
+    name="{{ plugin_name }}",
+    description="{{ plugin_name }} environment plugin",
+)
+class {{ class_name }}(
+    {{ kind }}_interface.{{ "INetworkEnvironment" if network else "IExecutionEnvironment" }},
+):
+    """
+    The {{ plugin_name }} environment plugin for PANTHER.
+{% if network %}
+    A test calls initialize, setup_environment, run and teardown_environment, in
+    that order. PANTHER's interface asks for the other methods too: call them
+    from these four as your environment needs.
+{%- else %}
+    The test's network environment calls setup_environment before the services
+    start, when it applies execution environments, as docker_compose does: wrap
+    the services' commands with this environment's tool there. A test calls
+    teardown_environment at its end; PANTHER's default does nothing: override
+    it to release what setup_environment set up. PANTHER's interface asks for
+    the other methods too, but no run calls initialize, update_environment,
+    _do_deploy_services or _do_teardown_environment.
+{%- endif %}
+    """
+
+    def __init__(
+        self,
+        env_config_to_test: EnvironmentConfig,
+        output_dir: str,
+        env_type: str,
+        env_sub_type: str,
+        event_manager: EventManager,
+        target_platform: Optional[str] = None,
+    ):
+        """
+        Initialize the environment plugin.
+
+        Args:
+            env_config_to_test: Configuration of the environment in the test
+            output_dir: Directory the environment's output files go to
+            env_type: Type of the environment ("{{ kind }}")
+            env_sub_type: Name of the environment plugin
+            event_manager: Event manager the environment's events go to
+            target_platform: Docker platform of the images, such as
+                "linux/amd64"
+        """
+        self.target_platform = target_platform
+        super().__init__(
+            env_config_to_test=env_config_to_test,
+            output_dir=output_dir,
+            env_type=env_type,
+            env_sub_type=env_sub_type,
+            event_manager=event_manager,
+        )
+        self.name = "{{ plugin_name }}"
+        self.description = "{{ plugin_name }} environment plugin"
+
+    def handle_event(self, event: BaseEvent) -> None:
+        """
+        Do nothing with an event sent to this plugin.
+
+        Args:
+            event: The event to handle
+        """
+        pass
+
+    def initialize(
+        self,
+        test_config: TestConfig,
+        output_dir: str,
+        event_manager: EventManager,
+        global_config: GlobalConfig,
+    ) -> bool:
+        """
+{%- if network %}
+        Prepare the environment before setup_environment is called.
+
+        Raise an exception to stop the test: PANTHER does not read the returned
+        value.
+{%- else %}
+        Prepare the environment, for PANTHER's interface: no run calls this method.
+
+        What this environment needs first belongs in setup_environment.
+{%- endif %}
+
+        Args:
+            test_config: Test configuration
+            output_dir: Directory the environment's output files go to
+            event_manager: Event manager the environment's events go to
+            global_config: Framework-wide configuration
+
+        Returns:
+            bool: True, which PANTHER does not read
+        """
+        {{- unwritten("initialize") }}
+{% if network %}
+    def setup_environment(
+        self,
+        services_managers: List[IServiceManager],
+        test_config: TestConfig,
+        global_config: GlobalConfig,
+        timestamp: str,
+        plugin_manager: Optional[Any],
+        execution_environment: List[Any],
+    ) -> None:
+        """
+        Set up the network environment for a test.
+
+        PANTHER leaves the execution environments the test declares to this
+        method. First give its arguments by name, all but timestamp, to
+        self.update_environment. Then call self.setup_execution_plugins(timestamp),
+        which sets each one up on the services, or, when this environment cannot
+        apply them, self.refuse_execution_environments(), which stops a test that
+        declares one. Without these calls they are left out in silence.
+
+        Args:
+            services_managers: Service managers of the test
+            test_config: Test configuration
+            global_config: Framework-wide configuration
+            timestamp: Timestamp of the test run, for output file names
+            plugin_manager: Plugin manager
+            execution_environment: Execution environments the test declares
+        """
+        {{- unwritten("setup_environment") }}
+
+    def run(self) -> None:
+        """Start the services and run them until they are done."""
+        {{- unwritten("run") }}
+
+    def teardown_environment(self) -> None:
+        """Stop the services and release the environment's resources."""
+        {{- unwritten("teardown_environment") }}
+
+    def generate_environment_services(
+        self, paths: Dict[str, str], timestamp: str
+    ) -> None:
+        """
+        Write the environment's service configuration files.
+
+        Args:
+            paths: Path mappings between the host and the containers
+            timestamp: Timestamp of the test run, for output file names
+        """
+        {{- unwritten("generate_environment_services") }}
+
+    def prepare_environment(self) -> None:
+        """Create the network and the resources the services need."""
+        {{- unwritten("prepare_environment") }}
+
+    def launch_environment_services(self) -> None:
+        """Launch the services in this environment."""
+        {{- unwritten("launch_environment_services") }}
+
+    def deploy_services(self) -> None:
+        """Run the deployment commands of the launched services."""
+        {{- unwritten("deploy_services") }}
+{% else %}
+    def setup_environment(
+        self,
+        services_managers: List[IServiceManager],
+        test_config: TestConfig,
+        global_config: GlobalConfig,
+        timestamp: str,
+        plugin_manager: Any,
+    ) -> None:
+        """
+        Wrap the commands of the services with this environment's tool.
+
+        Args:
+            services_managers: The service managers to set up; docker_compose
+                calls this method once for each service, with that one
+            test_config: Test configuration
+            global_config: Framework-wide configuration
+            timestamp: Timestamp of the test run, for output file names
+            plugin_manager: Plugin manager
+        """
+        {{- unwritten("setup_environment") }}
+
+    def update_environment(
+        self,
+        execution_environment: List[Any],
+        global_config: GlobalConfig,
+        plugin_manager: Optional[Any],
+        services_managers: List[IServiceManager],
+        test_config: TestConfig,
+    ) -> None:
+        """
+        Apply an updated configuration to the environment.
+
+        Args:
+            execution_environment: Execution environments the test declares
+            global_config: Framework-wide configuration
+            plugin_manager: Plugin manager
+            services_managers: Service managers of the test
+            test_config: Test configuration
+        """
+        {{- unwritten("update_environment") }}
+{% endif %}
+    def _do_deploy_services(self) -> None:
+        """Deploy the services in this environment."""
+        {{- unwritten("_do_deploy_services") }}
+
+    def _do_teardown_environment(self) -> None:
+{%- if network %}
+        """Release what this environment set up."""
+{%- else %}
+        """
+        Release resources, for PANTHER's interface: no run calls this method.
+
+        What setup_environment set up is released in teardown_environment.
+        """
+{%- endif %}
+        {{- unwritten("_do_teardown_environment") }}

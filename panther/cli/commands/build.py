@@ -11,10 +11,12 @@ from pathlib import Path
 
 import click
 
+from panther.builder_metrics.core import MetricsCollector as BuilderMetricsCollector
+from panther.builder_metrics.utils import cleanup_build_artifacts, find_latest_wheel
 from panther.cli.core.base import (
     error_message,
     featured_example,
-    find_project_root,
+    find_panther_checkout,
     handle_errors,
     info_message,
     pass_context_and_setup_logging,
@@ -23,17 +25,33 @@ from panther.cli.core.base import (
     success_message,
     warning_message,
 )
+from panther.tools.build_paths import CLEAN_DIRS
 
 
 def _clean_build_artifacts(project_root: Path) -> int:
-    """Clean build artifacts."""
+    """Clean build artifacts, printing how much each build directory held.
+
+    Each directory's size is measured before it is removed. The freed total
+    covers those directories only; egg-info, ``__pycache__`` and ``.pyc``
+    files are removed without being measured.
+
+    Args:
+        project_root: Root of the project to clean.
+
+    Returns:
+        0, the step's exit code.
+    """
     info_message("Cleaning build artifacts...")
-    dirs_to_clean = ["build", "dist", "docs", "site", "htmlcov"]
-    for dir_name in dirs_to_clean:
+    sizes_mb = cleanup_build_artifacts(project_root)
+    freed_mb = 0.0
+    for dir_name in CLEAN_DIRS:
         dir_path = project_root / dir_name
         if dir_path.exists():
-            click.echo(f"Removing {dir_path}")
+            size_mb = sizes_mb[f"{dir_name}_size_mb"]
+            freed_mb += size_mb
+            click.echo(f"Removing {dir_path} ({size_mb:.2f} MB)")
             shutil.rmtree(dir_path, onerror=rmtree_onerror)
+    click.echo(f"Freed {freed_mb:.2f} MB from the build directories.")
 
     for egg_info in project_root.glob("*.egg-info"):
         click.echo(f"Removing {egg_info}")
@@ -89,13 +107,50 @@ def _uninstall_package(project_root: Path) -> int:
     )
 
 
+def _record_wheel_size(project_root: Path) -> None:
+    """Record the built wheel's size as a ``builder`` metrics record.
+
+    The newest ``panther_net-*.whl`` in ``dist/`` is measured and its size is
+    written as ``artifact.dist_mb`` to the builder metrics store, which is
+    ``.panther-metrics/`` in the current working directory. Nothing is written
+    when ``dist/`` holds no such wheel. A store that cannot be written costs
+    the record, not the build: it is reported as a warning.
+
+    Args:
+        project_root: Root of the project whose ``dist/`` holds the wheel.
+    """
+    wheel = find_latest_wheel(project_root / "dist", "panther-net")
+    if wheel is None:
+        warning_message("No wheel found in dist/ to measure")
+        return
+    wheel_path, size_mb = wheel
+    try:
+        collector = BuilderMetricsCollector()
+        collector.record("artifact.dist_mb", size_mb, tags={"wheel": wheel_path.name})
+        collector.flush("builder")
+    except OSError as e:
+        warning_message(f"Could not record the wheel size: {e}")
+        return
+    info_message(f"Wheel {wheel_path.name}: {size_mb:.2f} MB")
+
+
 def _build_wheel(project_root: Path) -> int:
-    """Build the wheel package."""
+    """Build the wheel package and record its size once the build succeeds.
+
+    Args:
+        project_root: Root of the project to build.
+
+    Returns:
+        The build command's exit code.
+    """
     info_message("Building wheel...")
-    return run_command(
+    result = run_command(
         [sys.executable, "-m", "build", "--wheel", "--no-isolation"],
         cwd=project_root,
     )
+    if result == 0:
+        _record_wheel_size(project_root)
+    return result
 
 
 def _install_wheel(project_root: Path) -> int:
@@ -186,7 +241,8 @@ def build():
     """Build, install, and test the PANTHER package.
 
     Provides commands for building wheel packages, installing in development
-    mode, running tests, and cleaning build artifacts.
+    mode, running tests, and cleaning build artifacts. All of them work only
+    in PANTHER's own source folder or below it, and stop anywhere else.
     """
     pass
 
@@ -199,7 +255,7 @@ def package(ctx):
 
     Cleans artifacts, installs dependencies, builds a wheel, and installs it.
     """
-    root = find_project_root()
+    root = find_panther_checkout()
     result = _run_steps(
         lambda: _clean_build_artifacts(root),
         lambda: _install_dependencies(root),
@@ -216,16 +272,18 @@ def package(ctx):
 @handle_errors
 @pass_context_and_setup_logging
 def dev(ctx):
-    r"""Install PANTHER in development (editable) mode.
+    """Install PANTHER in development (editable) mode.
 
     Cleans artifacts, installs dependencies, performs an editable install,
     and installs the panther_ivy submodule if present.
 
     \b
     Example:
-      panther build dev
-    """
-    root = find_project_root()
+
+    \b
+        panther build dev
+    """  # noqa: D301
+    root = find_panther_checkout()
     result = _run_steps(
         lambda: _clean_build_artifacts(root),
         lambda: _install_dependencies(root),
@@ -246,7 +304,7 @@ def test(ctx):
 
     Builds a wheel package, installs it, then runs pytest with coverage.
     """
-    root = find_project_root()
+    root = find_panther_checkout()
     result = _run_steps(
         lambda: _clean_build_artifacts(root),
         lambda: _install_dependencies(root),
@@ -269,7 +327,7 @@ def install(ctx):
     Installs build dependencies, performs editable install, and installs
     the panther_ivy submodule if present.
     """
-    root = find_project_root()
+    root = find_panther_checkout()
     result = _run_steps(
         lambda: _install_dependencies(root),
         lambda: _install_editable(root),
@@ -286,9 +344,9 @@ def install(ctx):
 def clean(ctx):
     """Clean all build artifacts.
 
-    Removes build/, dist/, docs/, site/, htmlcov/, egg-info, __pycache__,
+    Removes build/, dist/, docs_build/, site/, htmlcov/, egg-info, __pycache__,
     and .pyc files.
     """
-    root = find_project_root()
+    root = find_panther_checkout()
     result = _clean_build_artifacts(root)
     sys.exit(result)

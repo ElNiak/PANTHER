@@ -1,13 +1,9 @@
-"""Iterative execution environment for repeated test runs.
+"""Execution environment that repeats a service's command in its container.
 
-Re-runs each test scenario a configurable number of times
-to collect statistical data (mean, variance, percentiles)
-for performance and reliability metrics.
-
-Key features:
-    - Configurable iteration count
-    - Warm-up iterations excluded from results
-    - Automatic statistical aggregation
+A wrapper script runs the command a configurable number of times within one run
+of the test, and can write a summary: how many iterations ran and failed, and
+their minimum, mean and maximum duration. To replay the whole test, each time
+with new services, set the test's own ``iterations`` instead.
 
 See `IterationsConfig` for all configuration options.
 """

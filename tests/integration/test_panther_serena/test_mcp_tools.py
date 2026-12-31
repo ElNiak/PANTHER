@@ -6,10 +6,7 @@ Serena tools with correct parameter schemas.
 
 import pytest
 
-pytestmark = [
-    pytest.mark.integration,
-    pytest.mark.requires_mcp,
-]
+pytestmark = [pytest.mark.requires_mcp]
 
 
 class TestIvyToolsExist:

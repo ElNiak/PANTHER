@@ -12,7 +12,7 @@
 #include <pthread.h>
 #include <sys/time.h>
 #include "miniP.h"
-#include "delay_fail.h"
+#include "delay.h"
 
 int pthread_create(pthread_t *restrict thread,
                           const pthread_attr_t *restrict attr,
@@ -59,7 +59,7 @@ int main(int argc, char* argv[])
 {
     char *ip = NULL;
     int port = 0;
-    char opt;
+    int opt;
     while ((opt = getopt(argc, argv, "i:p:")) != -1) {
         switch (opt) {
         case 'i': ip = optarg; break;

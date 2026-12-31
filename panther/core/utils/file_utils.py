@@ -1,9 +1,9 @@
-"""File utilities for safe YAML/JSON/text I/O and configuration loading."""
+"""File utilities for safe YAML/JSON/text I/O and configuration file listing."""
 
 import json
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Union
 
 import yaml
 
@@ -14,6 +14,28 @@ class FileOperationError(Exception):
     """Exception raised when file operations fail."""
 
     pass
+
+
+def spell_as_listed(name: str, names: Iterable[str]) -> str:
+    """Spell a name as a list of folders or files does, whatever its letter case.
+
+    macOS opens the folder ``quic`` as ``QUIC`` too, and Linux does not. A name that
+    a user types finds the same folder on both when it is looked for in a listing.
+
+    Args:
+        name: The name as it was typed.
+        names: The names that exist.
+
+    Returns:
+        ``name`` itself when it is listed, else the one listed name that differs
+        from it in letter case alone. When there is no such name, or more than
+        one, it is ``name`` too: a guess could take the wrong folder.
+    """
+    names = set(names)
+    if name in names:
+        return name
+    alike = [one for one in names if one.lower() == name.lower()]
+    return alike[0] if len(alike) == 1 else name
 
 
 class FileUtils:
@@ -104,7 +126,10 @@ class FileUtils:
 
     @staticmethod
     def write_json_file(
-        file_path: Union[str, Path], data: Dict[str, Any], indent: int = 2
+        file_path: Union[str, Path],
+        data: Dict[str, Any],
+        indent: int = 2,
+        default: Optional[Callable[[Any], Any]] = None,
     ) -> None:
         """Write data to a JSON file safely.
 
@@ -112,6 +137,8 @@ class FileUtils:
             file_path: Path to write the JSON file
             data: Data to write
             indent: JSON indentation level
+            default: Called for each object json cannot serialise, as
+                ``json.dump``'s ``default``; None raises for such objects
 
         Raises:
             FileOperationError: If file cannot be written
@@ -123,36 +150,10 @@ class FileUtils:
             file_path.parent.mkdir(parents=True, exist_ok=True)
 
             with open(file_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=indent, ensure_ascii=False)
+                json.dump(data, f, indent=indent, ensure_ascii=False, default=default)
         except Exception as e:
             raise FileOperationError(
                 f"Failed to write JSON file {file_path}: {e}"
-            ) from e
-
-    @staticmethod
-    def read_text_file(file_path: Union[str, Path]) -> str:
-        """Read a text file safely.
-
-        Args:
-            file_path: Path to the text file
-
-        Returns:
-            str: File content
-
-        Raises:
-            FileOperationError: If file cannot be read
-        """
-        file_path = Path(file_path)
-
-        if not file_path.exists():
-            raise FileOperationError(f"Text file not found: {file_path}")
-
-        try:
-            with open(file_path, encoding="utf-8") as f:
-                return f.read()
-        except Exception as e:
-            raise FileOperationError(
-                f"Failed to read text file {file_path}: {e}"
             ) from e
 
     @staticmethod
@@ -178,78 +179,6 @@ class FileUtils:
             raise FileOperationError(
                 f"Failed to write text file {file_path}: {e}"
             ) from e
-
-    @staticmethod
-    def find_files_by_pattern(directory: Union[str, Path], pattern: str) -> List[Path]:
-        """Find files matching a pattern in a directory.
-
-        Args:
-            directory: Directory to search in
-            pattern: Glob pattern to match (e.g., "*.yaml", "config_*")
-
-        Returns:
-            list: List of matching file paths
-
-        Raises:
-            FileOperationError: If directory doesn't exist
-        """
-        directory = Path(directory)
-
-        if not directory.exists():
-            raise FileOperationError(f"Directory not found: {directory}")
-
-        if not directory.is_dir():
-            raise FileOperationError(f"Path is not a directory: {directory}")
-
-        try:
-            return list(directory.glob(pattern))
-        except Exception as e:
-            raise FileOperationError(
-                f"Failed to search directory {directory}: {e}"
-            ) from e
-
-    @staticmethod
-    def ensure_directory_exists(directory: Union[str, Path]) -> Path:
-        """Ensure a directory exists, creating it if necessary.
-
-        Args:
-            directory: Directory path
-
-        Returns:
-            Path: The directory path
-
-        Raises:
-            FileOperationError: If directory cannot be created
-        """
-        directory = Path(directory)
-
-        try:
-            directory.mkdir(parents=True, exist_ok=True)
-            return directory
-        except Exception as e:
-            raise FileOperationError(
-                f"Failed to create directory {directory}: {e}"
-            ) from e
-
-    @staticmethod
-    def file_exists_and_readable(file_path: Union[str, Path]) -> bool:
-        """Check if a file exists and is readable.
-
-        Args:
-            file_path: Path to check
-
-        Returns:
-            bool: True if file exists and is readable
-        """
-        try:
-            file_path = Path(file_path)
-            return (
-                file_path.exists()
-                and file_path.is_file()
-                and file_path.stat().st_size >= 0
-            )
-        except Exception:
-            return False
 
     @staticmethod
     def find_project_root(
@@ -330,7 +259,7 @@ class FileUtils:
             max_bytes: Maximum bytes to read (default 10 MB)
 
         Returns:
-            File content (possibly truncated)
+            File content (possibly truncated), without a leading byte-order mark
 
         Raises:
             FileOperationError: If file cannot be read
@@ -340,9 +269,9 @@ class FileUtils:
             raise FileOperationError(f"Text file not found: {file_path}")
         try:
             if file_path.stat().st_size > max_bytes:
-                with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+                with open(file_path, "r", encoding="utf-8-sig", errors="replace") as f:
                     return f.read(max_bytes)
-            return file_path.read_text(encoding="utf-8", errors="replace")
+            return file_path.read_text(encoding="utf-8-sig", errors="replace")
         except Exception as e:
             raise FileOperationError(
                 f"Failed to read text file {file_path}: {e}"
@@ -350,67 +279,7 @@ class FileUtils:
 
 
 class ConfigurationLoader:
-    """Utility class for loading configuration files with common patterns."""
-
-    @staticmethod
-    def load_config_with_defaults(
-        config_path: Union[str, Path], defaults: Optional[Dict[str, Any]] = None
-    ) -> Dict[str, Any]:
-        """Load configuration file with default values.
-
-        Args:
-            config_path: Path to configuration file
-            defaults: Default configuration values
-
-        Returns:
-            dict: Merged configuration
-        """
-        defaults = defaults or {}
-
-        if not FileUtils.file_exists_and_readable(config_path):
-            logger.warning(
-                f"Configuration file not found: {config_path}, using defaults"
-            )
-            return defaults.copy()
-
-        try:
-            config = FileUtils.read_yaml_file(config_path)
-            # Merge with defaults (config takes precedence)
-            merged_config = defaults.copy()
-            merged_config.update(config)
-            return merged_config
-        except FileOperationError as e:
-            logger.error(f"Failed to load configuration: {e}")
-            return defaults.copy()
-
-    @staticmethod
-    def load_configs_from_directory(
-        directory: Union[str, Path], pattern: str = "*.y*ml"
-    ) -> Dict[str, Dict[str, Any]]:
-        """Load all configuration files from a directory.
-
-        Args:
-            directory: Directory containing configuration files
-            pattern: File pattern to match
-
-        Returns:
-            dict: Dictionary mapping filenames to configuration data
-        """
-        configs = {}
-
-        try:
-            config_files = FileUtils.find_files_by_pattern(directory, pattern)
-            for config_file in config_files:
-                try:
-                    config_data = FileUtils.read_yaml_file(config_file)
-                    configs[config_file.stem] = config_data
-                except FileOperationError as e:
-                    logger.error(f"Failed to load config from {config_file}: {e}")
-
-        except FileOperationError as e:
-            logger.error(f"Failed to search config directory {directory}: {e}")
-
-        return configs
+    """Utility class for listing configuration files and summarizing each one."""
 
     @staticmethod
     def list_configs_recursive(root: Union[str, Path]) -> List[Dict[str, Any]]:
