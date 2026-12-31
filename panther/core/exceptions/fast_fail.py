@@ -125,8 +125,9 @@ class DockerComposeException(PantherException):
         context = {
             "command": command,
             "returncode": returncode,
-            "stdout": stdout[:500] if stdout else "",  # Truncate for logging
-            "stderr": stderr[:500] if stderr else "",
+            # Keep the end of the output, where Docker prints the error
+            "stdout": stdout[-500:] if stdout else "",
+            "stderr": stderr[-500:] if stderr else "",
         }
         super().__init__(
             message, ErrorSeverity.CRITICAL, ErrorCategory.DOCKER_RUNTIME, context
@@ -150,12 +151,28 @@ class NetworkSetupException(PantherException):
 class PortConflictException(PantherException):
     """Port binding conflict detected."""
 
-    def __init__(self, message: str, port: int, service: str):
-        """Initialize port conflict exception."""
-        context = {
+    def __init__(
+        self,
+        message: str,
+        port: int,
+        service: str,
+        protocol: Optional[str] = None,
+    ):
+        """Initialize port conflict exception.
+
+        Args:
+            message: The error's message.
+            port: The host port in conflict.
+            service: The service that needs the port.
+            protocol: The protocol the port is published on, ``"udp"`` or
+                ``"tcp"``. The context holds it only when it is given.
+        """
+        context: Dict[str, Any] = {
             "port": port,
             "service": service,
         }
+        if protocol is not None:
+            context["protocol"] = protocol
         super().__init__(
             message, ErrorSeverity.HIGH, ErrorCategory.NETWORK_SETUP, context
         )
@@ -230,15 +247,6 @@ class TimeoutCascadeException(PantherException):
         super().__init__(message, ErrorSeverity.HIGH, ErrorCategory.CASCADE, context)
 
 
-class AuthenticationException(PantherException):
-    """Authentication or authorization failure."""
-
-    def __init__(self, message: str, auth_type: str, service: str):
-        """Initialize authentication exception."""
-        context = {"auth_type": auth_type, "service": service}
-        super().__init__(message, ErrorSeverity.HIGH, ErrorCategory.SECURITY, context)
-
-
 class CriticalAssertionException(PantherException):
     """Critical test assertion failure."""
 
@@ -286,6 +294,29 @@ class ErrorCascadeException(PantherException):
         super().__init__(message, ErrorSeverity.HIGH, ErrorCategory.CASCADE, context)
 
 
+def _without_traceback(error: PantherException) -> PantherException:
+    """Return a copy of an error that keeps none of the frames it passed through.
+
+    A raised error's traceback keeps every frame it passed through, with all
+    their locals, and the errors it was raised from or during keep theirs: a
+    failed build's frame holds the build's whole output. The copy has the
+    error's class, arguments and attributes (its severity, category, context
+    and timestamp), and no traceback, cause or context. It is made without
+    calling the class's ``__init__``, whose arguments differ by class, and
+    without printing the error.
+
+    Args:
+        error: The error to copy.
+
+    Returns:
+        PantherException: The copy, of the error's own class.
+    """
+    kept = type(error).__new__(type(error))
+    kept.args = error.args
+    kept.__dict__.update(error.__dict__)
+    return kept
+
+
 class FastFailHandler:
     """Enhanced handler for fast-fail behavior in PANTHER with cascade detection."""
 
@@ -320,10 +351,24 @@ class FastFailHandler:
             raise_on_critical: Whether to re-raise critical errors
 
         Returns:
-            bool: True if execution should continue, False otherwise
+            bool: True if execution should continue, False otherwise. With
+                fast-fail off, when it returns, it is True (Raises names when
+                it does not). An error that triggers a cascade is named
+                without raising, whatever part of it cannot be printed.
+                A CRITICAL trigger is kept as ``critical_error``; with
+                fast-fail on it is raised itself if raise_on_critical is True,
+                and otherwise this returns False. Any other trigger is replaced
+                by the cascade, which with fast-fail on makes this return False.
+                ``critical_error`` and ``error_history`` keep a copy of each
+                error without its traceback, cause or context
+                (``_without_traceback``); what is raised is the error itself.
 
         Raises:
-            PantherException: If error is critical and raise_on_critical is True
+            PantherException: If fast-fail is on, error is critical and
+                raise_on_critical is True
+            Exception: Whatever printing the error raises, when it triggers no
+                cascade and its message or context cannot be printed, or when it
+                is not a PantherException and its message cannot be printed.
         """
         self.error_count += 1
 
@@ -333,16 +378,23 @@ class FastFailHandler:
                 str(error), ErrorSeverity.MEDIUM, ErrorCategory.COMMAND_EXECUTION
             )
 
+        # Kept without its traceback: the handler outlives the frames the
+        # error passed through. The error itself is what is raised below
+        kept = _without_traceback(error)
+
         # Add to error history
-        self.error_history.append((datetime.now(), error))
+        self.error_history.append((datetime.now(), kept))
 
         # Trim old entries from history (keep last 100)
         if len(self.error_history) > 100:
             self.error_history = self.error_history[-100:]
 
         # Check for cascade
+        error_text: Optional[str] = None
         cascade_error = self.detect_cascade(error)
         if cascade_error:
+            error_text = self._name_trigger(error)
+            cascade_error.context["triggered_by"] = error_text
             # Log cascade detection
             self.logger.critical(
                 f"ERROR CASCADE DETECTED: {self._format_error(cascade_error)}"
@@ -350,17 +402,27 @@ class FastFailHandler:
             # Upgrade severity if cascade detected
             if error.severity != ErrorSeverity.CRITICAL:
                 error = cascade_error
+                error_text = None
+
+        # A CRITICAL trigger keeps the cascade's name for it; any other error
+        # is formatted here
+        if error_text is None:
+            error_text = self._format_error(error)
 
         # Log the error with appropriate level
         if error.severity == ErrorSeverity.CRITICAL:
-            self.logger.critical(self._format_error(error))
-            self.critical_error = error
+            self.logger.critical(error_text)
+            # A trigger the cascade did not replace is the one kept in the
+            # history
+            self.critical_error = (
+                _without_traceback(error) if error is cascade_error else kept
+            )
         elif error.severity == ErrorSeverity.HIGH:
-            self.logger.error(self._format_error(error))
+            self.logger.error(error_text)
         elif error.severity == ErrorSeverity.MEDIUM:
-            self.logger.warning(self._format_error(error))
+            self.logger.warning(error_text)
         else:
-            self.logger.info(self._format_error(error))
+            self.logger.info(error_text)
 
         # Determine action
         if not self.enabled:
@@ -372,6 +434,33 @@ class FastFailHandler:
             return False
 
         return error.severity.value < ErrorSeverity.HIGH.value
+
+    def _recent_errors(self, category: ErrorCategory) -> List[PantherException]:
+        """Return the errors of one category that count towards a cascade now.
+
+        Every cascade reading counts these: the detection, the summary and
+        the risk. They are looked for among the last errors of any category:
+        the last 10, and further back while fewer than twice the largest
+        threshold are passed, so that a few other errors among them hide no
+        cascade. Only those younger than ``cascade_time_window`` count.
+
+        Args:
+            category: The error category to look for.
+
+        Returns:
+            The errors, oldest first.
+        """
+        current_time = datetime.now()
+        thresholds = list(self.cascade_thresholds.values())
+        newest_first = [
+            e
+            for position, (t, e) in enumerate(self.error_history[::-1])
+            # Each threshold is only compared: NaN or an infinity raises nothing
+            if (position < 10 or any(position < 2 * n for n in thresholds))
+            and e.category == category
+            and (current_time - t).total_seconds() < self.cascade_time_window
+        ]
+        return newest_first[::-1]
 
     def detect_cascade(
         self, error: PantherException
@@ -385,13 +474,7 @@ class FastFailHandler:
             ErrorCascadeException if cascade detected, None otherwise
         """
         # Check recent errors of same category
-        current_time = datetime.now()
-        recent_errors = [
-            e
-            for t, e in self.error_history[-10:]
-            if e.category == error.category
-            and (current_time - t).total_seconds() < self.cascade_time_window
-        ]
+        recent_errors = self._recent_errors(error.category)
 
         threshold = self.cascade_thresholds.get(error.category, 5)
         if len(recent_errors) >= threshold:
@@ -479,9 +562,7 @@ class FastFailHandler:
 
         # Check for cascades in each category
         for category in ErrorCategory:
-            recent_category_errors = [
-                (t, e) for t, e in self.error_history[-20:] if e.category == category
-            ]
+            recent_category_errors = self._recent_errors(category)
 
             if len(recent_category_errors) >= self.cascade_thresholds.get(category, 5):
                 summary["cascades_detected"].append(
@@ -518,17 +599,45 @@ class FastFailHandler:
         Returns:
             float: Risk score between 0.0 and 1.0
         """
-        recent_errors = [
-            e
-            for t, e in self.error_history[-20:]
-            if e.category == category
-            and (datetime.now() - t).total_seconds() < self.cascade_time_window
-        ]
+        recent_errors = self._recent_errors(category)
 
         threshold = self.cascade_thresholds.get(category, 5)
         risk = len(recent_errors) / threshold
 
         return min(1.0, risk)
+
+    def _name_trigger(self, error: PantherException) -> str:
+        """Name the error that triggered a cascade, without raising.
+
+        The name is the error's formatted text. If that text cannot be built
+        (a context value that cannot be printed), the name is the error's class
+        and message; if the message cannot be printed either, the class alone.
+        Each fallback logs a WARNING with the traceback.
+
+        Args:
+            error: The error that triggered the cascade.
+
+        Returns:
+            str: The name of the error, for the cascade's lines.
+        """
+        try:
+            return self._format_error(error)
+        except Exception:
+            self.logger.warning(
+                "Could not format the error that triggered the cascade; "
+                "naming it by class and message only",
+                exc_info=True,
+            )
+        try:
+            message = str(error)
+        except Exception:
+            self.logger.warning(
+                "Could not print the message of the error that triggered the "
+                "cascade; naming it by class only",
+                exc_info=True,
+            )
+            return f"{type(error).__name__} (message cannot be printed)"
+        return f"{type(error).__name__}: {message}"
 
     def _format_error(self, error: PantherException) -> str:
         """Format error for logging."""

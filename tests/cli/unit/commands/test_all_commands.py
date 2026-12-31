@@ -4,7 +4,6 @@ Comprehensive tests for create, tutorial, admin, check, metrics, and tools comma
 """
 
 from pathlib import Path
-from unittest.mock import Mock, patch
 
 import pytest
 
@@ -288,7 +287,7 @@ class TestMetricsCommand:
         """Test listing metrics with real data."""
         import json
 
-        exp_dir = temp_dir / "exp1" / "metrics"
+        exp_dir = temp_dir / "2025-01-15_10-00-00_exp1" / "metrics"
         exp_dir.mkdir(parents=True)
         metrics_data = {
             "timing_metrics": {"test_dur": 1.5},
@@ -357,7 +356,7 @@ class TestMetricsCommand:
         """Test export with real experiment data."""
         import json
 
-        exp_dir = temp_dir / "exp1" / "metrics"
+        exp_dir = temp_dir / "2025-01-15_10-00-00_exp1" / "metrics"
         exp_dir.mkdir(parents=True)
         metrics_data = {
             "export_metadata": {"timestamp": "2025-01-15T10:00:00"},
@@ -396,7 +395,7 @@ class TestMetricsCommand:
         """Test listing metrics with filter pattern."""
         import json
 
-        exp_dir = temp_dir / "exp1" / "metrics"
+        exp_dir = temp_dir / "2025-01-15_10-00-00_exp1" / "metrics"
         exp_dir.mkdir(parents=True)
         metrics_data = {
             "timing_metrics": {"cpu_duration": 1.5, "mem_duration": 2.0},
@@ -444,7 +443,7 @@ class TestMetricsCommand:
         import json
 
         # Create experiment directory with valid metrics data
-        exp_dir = temp_dir / "exp1"
+        exp_dir = temp_dir / "2025-01-15_10-00-00_exp1"
         metrics_dir = exp_dir / "metrics"
         metrics_dir.mkdir(parents=True)
         metrics_data = {
@@ -485,7 +484,7 @@ class TestMetricsCommand:
         """Test show command displays a specific metric when data is present."""
         import json
 
-        exp_dir = temp_dir / "exp1" / "metrics"
+        exp_dir = temp_dir / "2025-01-15_10-00-00_exp1" / "metrics"
         exp_dir.mkdir(parents=True)
         metrics_data = {
             "timing_metrics": {"test_dur": {"total": 5.0}},
@@ -515,7 +514,7 @@ class TestMetricsCommand:
         """Test summary command outputs expected sections with rich fixture data."""
         import json
 
-        exp_dir = temp_dir / "exp1" / "metrics"
+        exp_dir = temp_dir / "2025-01-15_10-00-00_exp1" / "metrics"
         exp_dir.mkdir(parents=True)
         metrics_data = {
             "export_metadata": {
@@ -601,9 +600,8 @@ class TestMetricsCommand:
     def test_metrics_list_filter_no_match(self, cli_runner, temp_dir):
         """Test listing metrics with a filter that matches nothing."""
         import json
-        import os
 
-        exp_dir = temp_dir / "exp_filter" / "metrics"
+        exp_dir = temp_dir / "2025-01-15_10-00-00_exp_filter" / "metrics"
         exp_dir.mkdir(parents=True)
         metrics_data = {
             "timing_metrics": {"cpu_duration": 1.5, "mem_duration": 2.0},
@@ -633,8 +631,6 @@ class TestMetricsCommand:
 
     def test_metrics_with_experiment_dir_no_metrics(self, cli_runner, temp_dir):
         """Test metrics list with --experiment-dir pointing to a bare directory (no metrics/)."""
-        import os
-
         exp_dir = temp_dir / "bare_experiment"
         exp_dir.mkdir(parents=True)
 
@@ -647,13 +643,12 @@ class TestMetricsCommand:
     def test_metrics_list_multiple_experiments_selects_latest(
         self, cli_runner, temp_dir
     ):
-        """Test that metrics list auto-selects the latest experiment by mtime."""
+        """Test that metrics list auto-selects the experiment started last."""
         import json
         import os
-        import time
 
         # Create older experiment
-        older_dir = temp_dir / "older_experiment"
+        older_dir = temp_dir / "2025-01-15_10-00-00_older_experiment"
         older_metrics = older_dir / "metrics"
         older_metrics.mkdir(parents=True)
         older_data = {
@@ -667,7 +662,7 @@ class TestMetricsCommand:
             json.dump(older_data, f)
 
         # Create newer experiment
-        newer_dir = temp_dir / "newer_experiment"
+        newer_dir = temp_dir / "2025-01-16_10-00-00_newer_experiment"
         newer_metrics = newer_dir / "metrics"
         newer_metrics.mkdir(parents=True)
         newer_data = {
@@ -680,9 +675,9 @@ class TestMetricsCommand:
         with open(newer_metrics / "metrics.json", "w") as f:
             json.dump(newer_data, f)
 
-        # Set explicit mtimes to avoid flakiness: older = 1000, newer = 2000
-        os.utime(str(older_dir), (1000, 1000))
-        os.utime(str(newer_dir), (2000, 2000))
+        # The older one was modified last: the name's start time decides
+        os.utime(str(older_dir), (2000, 2000))
+        os.utime(str(newer_dir), (1000, 1000))
 
         result = cli_runner.invoke(
             cli, ["metrics", "list", "--output-dir", str(temp_dir)]
@@ -785,7 +780,6 @@ class TestCommandInteractions:
 
     def test_tools_install_then_status(self, cli_runner):
         """Test installing tools then checking status."""
-        # Install tools
         result1 = cli_runner.invoke(cli, ["tools", "install-dev"])
         assert result1.exit_code is not None
 
@@ -839,7 +833,6 @@ class TestCommandArgumentValidation:
 
     def test_metrics_argument_validation(self, cli_runner):
         """Test metrics command argument validation."""
-        # Invalid export format
         result = cli_runner.invoke(cli, ["metrics", "export", "--format", "invalid"])
         assert result.exit_code != 0
         assert (

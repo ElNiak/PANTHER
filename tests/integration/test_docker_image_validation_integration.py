@@ -46,7 +46,7 @@ except ImportError:
             return False  # Default to not found
 
 
-pytestmark = [pytest.mark.integration, pytest.mark.docker_validation]
+pytestmark = [pytest.mark.docker_validation]
 
 
 class TestLocalhostEnvironmentImageValidation:

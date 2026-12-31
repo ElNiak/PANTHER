@@ -1,5 +1,4 @@
-"""
-Resource Monitor Module
+"""Resource Monitor Module.
 
 This module provides system resource monitoring capabilities during
 experiment execution, tracking CPU, memory, disk I/O, and network usage.
@@ -9,7 +8,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Union
+from typing import Callable, List, Optional
 
 import psutil
 
@@ -34,8 +33,7 @@ class ResourceSnapshot:
 
 
 class ResourceMonitor:
-    """
-    System resource monitoring for PANTHER experiments.
+    """System resource monitoring for PANTHER experiments.
 
     Continuously monitors CPU, memory, disk, and network usage,
     recording metrics at regular intervals during experiment execution.
@@ -47,8 +45,7 @@ class ResourceMonitor:
         interval: float = 5.0,
         detailed_monitoring: bool = True,
     ):
-        """
-        Initialize the resource monitor.
+        """Initialize the resource monitor.
 
         Args:
             metrics_collector: MetricsCollector instance to record metrics
@@ -60,8 +57,19 @@ class ResourceMonitor:
         self.detailed_monitoring = detailed_monitoring
         self.logger = logging.getLogger(self.__class__.__name__)
 
+        # Each start makes a stop event of its own, which its thread reads, so
+        # a thread that outlives a stop stays stopped when monitoring starts
+        # again. The lock covers a start's and a stop's look at the flag and
+        # their change of the flag and the event, so calls from two threads at
+        # once cannot leave a thread whose event no stop would set. It is
+        # re-entrant, since a signal handler may stop monitoring on the thread
+        # that is inside a start; any other stop waits for the thread and reads
+        # the counters only after it has released the lock
+        self._monitoring_lock = threading.RLock()
         self.monitoring = False
+        self._monitoring_stopped = threading.Event()
         self.monitor_thread: Optional[threading.Thread] = None
+        self.phase: Optional[Phase] = None
         self.initial_disk_io: Optional[dict] = None
         self.initial_network_io: Optional[dict] = None
 
@@ -113,46 +121,99 @@ class ResourceMonitor:
             self.logger.error("Failed to record baseline metrics: %s", e)
 
     def start(self, phase: Optional[Phase] = None) -> None:
-        """
-        Start resource monitoring.
+        """Start resource monitoring.
 
         Args:
-            phase: Current experiment phase
+            phase: Current experiment phase, also used for the final snapshot
+                that stop() records.
+
+        Raises:
+            RuntimeError: If the thread cannot be started; monitoring is then
+                off, and a later call starts it.
         """
-        if self.monitoring:
+        with self._monitoring_lock:
+            already_active = self.monitoring
+            if not already_active:
+                stopped = threading.Event()
+                self._monitoring_stopped = stopped
+                self.monitoring = True
+                self.phase = phase
+                self.monitor_thread = threading.Thread(
+                    target=self._monitor_loop,
+                    args=(phase, stopped),
+                    daemon=True,
+                    name="ResourceMonitor",
+                )
+                try:
+                    self.monitor_thread.start()
+                except Exception:
+                    # No thread runs: left on, the flag would make every later
+                    # start return at once
+                    self.monitoring = False
+                    raise
+
+        if already_active:
             self.logger.warning("Resource monitoring already active")
             return
-
-        self.monitoring = True
-        self.monitor_thread = threading.Thread(
-            target=self._monitor_loop,
-            args=(phase,),
-            daemon=True,
-            name="ResourceMonitor",
-        )
-        self.monitor_thread.start()
 
         self.logger.info("Resource monitoring started")
 
     def stop(self) -> None:
-        """Stop resource monitoring."""
-        if not self.monitoring:
-            return
+        """Stop resource monitoring and record one final resource snapshot.
 
-        self.monitoring = False
-        if self.monitor_thread and self.monitor_thread.is_alive():
-            self.monitor_thread.join(timeout=self.interval + 1)
+        The snapshot is taken after the monitoring thread has joined, so the
+        ``*_total`` disk and network gauges cover the whole monitored run. A
+        repeated call records nothing.
+        """
+        finish = self.begin_stop()
+        finish()
 
-        self.logger.info("Resource monitoring stopped")
+    def begin_stop(self) -> Callable[[], None]:
+        """Tell the monitoring thread to end, without waiting for it.
+
+        A caller that holds a lock of its own calls this under it, and the
+        returned function once it has released it. A start that comes in between
+        makes a thread of its own, which this stop neither ends nor waits for.
+
+        Returns:
+            The rest of the stop: it waits for the thread, at most the interval
+            plus one second, records the final snapshot under the phase of the
+            start it stops, and logs that monitoring stopped. When monitoring
+            was off, it does nothing.
+        """
+        with self._monitoring_lock:
+            was_active = self.monitoring
+            thread = self.monitor_thread
+            phase = self.phase
+            if was_active:
+                self.monitoring = False
+                self._monitoring_stopped.set()
+
+        def finish() -> None:
+            if not was_active:
+                return
+            if thread and thread.is_alive():
+                thread.join(timeout=self.interval + 1)
+            self._record_snapshot_metrics(self.get_current_snapshot(), phase)
+            self.logger.info("Resource monitoring stopped")
+
+        return finish
 
     # The start_monitoring and stop_monitoring methods have been merged with start() and stop()
     # to avoid duplication and prevent runtime errors
 
-    def _monitor_loop(self, phase: Optional[Phase]) -> None:
-        """Main monitoring loop running in separate thread."""
+    def _monitor_loop(self, phase: Optional[Phase], stopped: threading.Event) -> None:
+        """Main monitoring loop running in separate thread.
+
+        Args:
+            phase: The phase its metrics are recorded under.
+            stopped: The stop event of the start that made this loop; the loop
+                ends once it is set, even if monitoring has started again
+                meanwhile.
+        """
         self.logger.debug("Resource monitoring loop started")
 
-        while self.monitoring:
+        while not stopped.is_set():
             try:
                 snapshot = self._take_snapshot()
                 self._record_snapshot_metrics(snapshot, phase)
@@ -165,7 +226,7 @@ class ResourceMonitor:
 
             # Sleep in small increments to allow quick shutdown
             sleep_time = 0
-            while sleep_time < self.interval and self.monitoring:
+            while sleep_time < self.interval and not stopped.is_set():
                 time.sleep(0.1)
                 sleep_time += 0.1
 
@@ -206,7 +267,6 @@ class ResourceMonitor:
                 network_io.bytes_recv - self.initial_network_io.get("bytes_recv", 0)
             ) / (1024 * 1024)
 
-        # Process count
         process_count = len(psutil.pids())
 
         # Load average (Unix-like systems only)
@@ -314,7 +374,6 @@ class ResourceMonitor:
             component="resource_monitor",
         )
 
-        # Load average
         for i, load in enumerate(snapshot.load_average):
             self.metrics_collector.record_metric(
                 name=f"load_average_{i+1}min",
@@ -388,35 +447,3 @@ class ResourceMonitor:
     def get_current_snapshot(self) -> ResourceSnapshot:
         """Get current resource snapshot without recording metrics."""
         return self._take_snapshot()
-
-    def record_custom_resource_metric(
-        self,
-        name: str,
-        value: float,
-        unit: str = "",
-        phase: Optional[Phase] = None,
-        test_case: Optional[str] = None,
-    ) -> None:
-        """
-        Record a custom resource-related metric.
-
-        Args:
-            name: Metric name
-            value: Metric value
-            unit: Unit of measurement
-            phase: Current experiment phase
-            test_case: Test case name (if applicable)
-        """
-        metadata = {}
-        if unit:
-            metadata["unit"] = unit
-
-        self.metrics_collector.record_metric(
-            name=name,
-            metric_type=MetricType.RESOURCE,
-            value=value,
-            phase=phase,
-            test_case=test_case,
-            component="resource_monitor",
-            metadata=metadata,
-        )

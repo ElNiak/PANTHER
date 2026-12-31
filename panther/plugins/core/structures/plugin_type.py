@@ -1,3 +1,5 @@
+"""The types a PANTHER plugin can have."""
+
 from enum import Enum
 
 

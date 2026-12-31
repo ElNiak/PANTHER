@@ -12,8 +12,11 @@ benefits:
 2. **Caching and state management** -- ``ExperimentService`` is a
    singleton with state that persists across page navigations.
    ``PluginService`` and ``ResultsService`` maintain in-memory caches
-   that benefit multiple calls within a single page load (services are
-   instantiated per page, so caches do not persist across navigations).
+   that benefit multiple calls within a single page load.  The pages
+   build them per render, so those caches do not persist across
+   navigations, but the topology service's shared ``PluginService``
+   keeps its plugin list for the whole process, and the statuses
+   ``ResultsService`` works out from runs' logs are kept as long.
    ``ConfigService`` is stateless.
 3. **Error boundaries** -- Services catch exceptions from core
    components and translate them into user-friendly messages or
@@ -25,9 +28,9 @@ Service inventory
 +--------------------+--------------------------------+------------------------------------+
 | Service            | Core component wrapped         | Key additions                      |
 +====================+================================+====================================+
-| ``ConfigService``  | ``ConfigurationLoader``,       | YAML generation, deep-merge of     |
-|                    | ``deep_merge``                 | form data, field-level validation,  |
-|                    |                                | config file save/load              |
+| ``ConfigService``  | ``ConfigurationLoader``,       | Deep-merge of form data,           |
+|                    | ``deep_merge``                 | field-level validation, config     |
+|                    |                                | file save/load                     |
 +--------------------+--------------------------------+------------------------------------+
 | ``ExperimentService``| ``ExperimentManager``        | Background-thread execution,       |
 |                    | (the central orchestrator)     | stop/cancel support, in-memory log |

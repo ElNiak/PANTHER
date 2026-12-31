@@ -10,7 +10,6 @@ Key capabilities:
     - Smart dollar-sign escaping that preserves ``$VAR`` in assignments,
       exports, and command substitutions while escaping in other contexts.
     - Serialization via ``to_dict()`` / ``from_dict()`` for config round-tripping.
-    - Immutable-copy builders ``with_timeout`` and ``with_environment``.
     - Integration with ``CommandValidator`` for security checks on creation.
 
 Example:
@@ -26,10 +25,11 @@ Example:
         cmd3 = ShellCommand.from_dict(d)
 """
 
+import logging
 import re
 import shlex
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple
 
 # Lazy import to avoid circular dependency - moved inside function
 from panther.core.command_processor.models.constants import (
@@ -42,7 +42,10 @@ from panther.core.command_processor.utils.shell_utils import (
     normalize_command_ending,
     parse_command_with_redirections,
     split_complex_command,
+    starts_function_definition,
+    without_background_sign,
 )
+from panther.core.command_processor.utils.summarizer import masked_commands
 from panther.core.utils.logging_mixin import LoggerMixin
 
 
@@ -67,7 +70,14 @@ class CommandMetadata:
         tags: Categorization tags.
         is_multiline: Whether command spans multiple lines.
         is_function_definition: Whether command defines a shell function.
-        is_function_call: Whether command is a simple function call.
+        is_function_call: Whether command is one word, with or without a ``&``
+            after it, which may name a shell function or a program. For a
+            critical one the Docker Compose entrypoint calls the function when
+            it has one of that name, else runs the program. Any other one runs
+            in a bash of its own.
+        runs_in_background: Whether command ends in a ``&`` that runs it in the
+            background, and not in one of an argument, a comment or a
+            here-document. The parsed fields, such as the arguments, leave it out.
         has_control_operators: Whether command uses ``&&``, ``||``, ``|``, etc.
         control_operators: List of detected control operators.
         is_variable_assignment: Whether command assigns variables.
@@ -92,6 +102,7 @@ class CommandMetadata:
     is_multiline: bool = False
     is_function_definition: bool = False
     is_function_call: bool = False
+    runs_in_background: bool = False
     has_control_operators: bool = False
     control_operators: List[str] = field(default_factory=list)
     is_variable_assignment: bool = False
@@ -102,6 +113,26 @@ class CommandMetadata:
     has_comment: bool = False
     comment_text: str = ""
     is_empty: bool = False
+
+
+class CommandRefusedError(ValueError):
+    """The command check refuses a command.
+
+    The text gives the reasons and not the command, which may hold a secret.
+
+    Attributes:
+        command: The refused command, its secrets readable.
+    """
+
+    def __init__(self, message: str, command: str = ""):
+        """Keep the command beside the text.
+
+        Args:
+            message: The check's reasons.
+            command: The refused command.
+        """
+        super().__init__(message)
+        self.command = command
 
 
 class ShellCommand(LoggerMixin):
@@ -128,8 +159,7 @@ class ShellCommand(LoggerMixin):
         validate: bool = True,
         **kwargs,
     ):
-        """
-        Initialize a ShellCommand.
+        """Initialize a ShellCommand.
 
         Args:
             command: The shell command string
@@ -139,7 +169,7 @@ class ShellCommand(LoggerMixin):
                      (e.g., is_critical, description, timeout, etc.)
 
         Raises:
-            ValueError: If validation is enabled and command is invalid
+            CommandRefusedError: If validation is enabled and command is invalid
         """
         self.raw_command = command.strip()
         self.metadata = metadata or CommandMetadata()
@@ -147,7 +177,12 @@ class ShellCommand(LoggerMixin):
         # Elegantly apply all kwargs to metadata attributes if they exist
         for key, value in kwargs.items():
             if hasattr(self.metadata, key):
-                self.logger.debug(f"Setting ShellCommand metadata '{key}' to '{value}'")
+                if self.logger.isEnabledFor(logging.DEBUG):
+                    self.logger.debug(
+                        "Setting ShellCommand metadata '%s' to '%s'",
+                        key,
+                        masked_commands(value),
+                    )
                 setattr(self.metadata, key, value)
             else:
                 self.logger.debug(
@@ -172,26 +207,38 @@ class ShellCommand(LoggerMixin):
         ):
             self._detect_command_type()
 
-        self.logger.debug(
-            "Parsed command: %s, Executable: %s, Arguments: %s, Redirections: %s",
-            self.command,
-            self.executable,
-            self.arguments,
-            self.redirections,
-        )
+        if self.logger.isEnabledFor(logging.DEBUG):
+            shown = masked_commands(
+                {
+                    "command": self.command,
+                    "executable": self.executable,
+                    "arguments": self.arguments,
+                    "redirections": self.redirections,
+                }
+            )
+            self.logger.debug(
+                "Parsed command: %s, Executable: %s, Arguments: %s, Redirections: %s",
+                shown["command"],
+                shown["executable"],
+                shown["arguments"],
+                shown["redirections"],
+            )
         # Validate if requested
         if validate:
             self._validate()
 
     def _parse_command_structure(self) -> None:
         """Parse the command to extract its components."""
+        foreground = without_background_sign(self.command)
+        self.metadata.runs_in_background = foreground != self.command
+
         # Extract base command and redirections
         self.base_command, self.redirections = parse_command_with_redirections(
-            self.command
+            foreground
         )
 
         # Split into individual commands if complex
-        self.command_parts = split_complex_command(self.command)
+        self.command_parts = split_complex_command(foreground)
 
         # Identify the primary executable
         if self.base_command:
@@ -251,11 +298,16 @@ class ShellCommand(LoggerMixin):
 
         first_word = cmd_parts[0]
 
-        # Check for function definition
-        if "() {" in command_str and "}" in command_str:
+        # Check for function definition, from a header on the first line only
+        opens_function = starts_function_definition(command_str)
+        if opens_function and "}" in command_str:
             self.metadata.is_function_definition = True
             self.metadata.is_multiline = True
-        elif command_str.strip().startswith("function ") and "{" in command_str:
+        elif (
+            opens_function
+            and command_str.strip().startswith("function ")
+            and "{" in command_str
+        ):
             self.metadata.is_function_definition = True
             self.metadata.is_multiline = True
 
@@ -275,12 +327,17 @@ class ShellCommand(LoggerMixin):
         ):
             self.metadata.is_variable_assignment = True
 
-        # Check for simple function call
+        # Check for one word: a function call, or a program without arguments
         if (
             not self.metadata.is_function_definition
             and not self.metadata.has_control_operators
             and len(cmd_parts) == 1
             and "(" not in command_str
+        ):
+            self.metadata.is_function_call = True
+        # The same word run in the background
+        elif self.metadata.runs_in_background and re.fullmatch(
+            r"[\w.:+-]+", without_background_sign(command_str)
         ):
             self.metadata.is_function_call = True
 
@@ -293,8 +350,7 @@ class ShellCommand(LoggerMixin):
             self.metadata.has_nested_quotes = True
 
     def _is_variable_assignment(self, command_str: str, cmd_parts: List[str]) -> bool:
-        """
-        Enhanced variable assignment detection.
+        """Enhanced variable assignment detection.
 
         Detects:
         - Simple assignments: VAR=value
@@ -333,7 +389,11 @@ class ShellCommand(LoggerMixin):
         return False
 
     def _validate(self) -> None:
-        """Validate the command for security and correctness."""
+        """Validate the command for security and correctness.
+
+        Raises:
+            CommandRefusedError: The command check refuses the command.
+        """
         # Lazy import to avoid circular dependency
         from panther.core.command_processor.core.validator import CommandValidator
 
@@ -343,7 +403,7 @@ class ShellCommand(LoggerMixin):
         if not result.is_valid:
             error_msg = "Command validation failed:\n"
             error_msg += "\n".join(f"  - {error}" for error in result.errors)
-            raise ValueError(error_msg)
+            raise CommandRefusedError(error_msg, self.raw_command)
 
         # Store warnings for later reference
         self.validation_warnings = result.warnings
@@ -354,8 +414,7 @@ class ShellCommand(LoggerMixin):
         return self.get_shell_safe_command()
 
     def get_shell_safe_command(self, escape_variables: bool = True) -> str:
-        """
-        Get a shell-safe version of the command.
+        """Get a shell-safe version of the command.
 
         Args:
             escape_variables: Whether to escape shell variables ($).
@@ -412,8 +471,7 @@ class ShellCommand(LoggerMixin):
             return escape_shell_command(self.command)
 
     def get_executable_path(self) -> Optional[str]:
-        """
-        Get the path to the main executable.
+        """Get the path to the main executable.
 
         Returns:
             Path to executable or None if not applicable
@@ -421,8 +479,7 @@ class ShellCommand(LoggerMixin):
         return self.executable
 
     def get_arguments(self) -> List[str]:
-        """
-        Get command arguments.
+        """Get command arguments.
 
         Returns:
             List of command arguments
@@ -430,8 +487,7 @@ class ShellCommand(LoggerMixin):
         return self.arguments.copy()
 
     def get_redirections(self) -> List[Tuple[str, str]]:
-        """
-        Get command redirections.
+        """Get command redirections.
 
         Returns:
             List of (operator, target) tuples
@@ -442,48 +498,13 @@ class ShellCommand(LoggerMixin):
         """Check if command has redirections."""
         return bool(self.redirections)
 
-    def is_complex(self) -> bool:
-        """Check if this is a complex command with multiple parts."""
-        return len(self.command_parts) > 1
-
     def is_critical(self) -> bool:
         """Check if this command is critical for execution."""
         return self.metadata.is_critical
 
-    def with_timeout(self, timeout: int) -> "ShellCommand":
-        """
-        Create a new command with a timeout.
-
-        Args:
-            timeout: Timeout in seconds
-
-        Returns:
-            New ShellCommand instance with timeout
-        """
-        new_metadata = CommandMetadata(**self.metadata.__dict__)
-        new_metadata.timeout = timeout
-        return ShellCommand(self.raw_command, new_metadata, validate=False)
-
-    def with_environment(self, env: Dict[str, str]) -> "ShellCommand":
-        """
-        Create a new command with additional environment variables.
-
-        Args:
-            env: Environment variables to add/override
-
-        Returns:
-            New ShellCommand instance with updated environment
-        """
-        new_env = self.metadata.environment.copy()
-        new_env.update(env)
-
-        new_metadata = CommandMetadata(**self.metadata.__dict__)
-        new_metadata.environment = new_env
-        return ShellCommand(self.raw_command, new_metadata, validate=False)
-
     def to_dict(self) -> Dict[str, Any]:
-        """
-        Convert command to dictionary representation.
+        """Convert command to dictionary representation.
+
         # TODO: improve maintenance by using asdict from dataclasses
 
         Returns:
@@ -507,6 +528,9 @@ class ShellCommand(LoggerMixin):
                 "is_multiline": self.metadata.is_multiline,
                 "is_function_definition": self.metadata.is_function_definition,
                 "is_function_call": self.metadata.is_function_call,
+                # From the command as it is now: the entrypoint cuts the sign off
+                "runs_in_background": without_background_sign(self.command)
+                != self.command,
                 "has_control_operators": self.metadata.has_control_operators,
                 "control_operators": self.metadata.control_operators,
                 "is_variable_assignment": self.metadata.is_variable_assignment,
@@ -522,8 +546,7 @@ class ShellCommand(LoggerMixin):
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ShellCommand":
-        """
-        Create ShellCommand from dictionary.
+        """Create ShellCommand from dictionary.
 
         Args:
             data: Dictionary with command data
@@ -543,8 +566,8 @@ class ShellCommand(LoggerMixin):
     def from_string(
         cls, command_str: str, is_critical: bool = True, **kwargs
     ) -> "ShellCommand":
-        """
-        Create ShellCommand from a simple string.
+        """Create ShellCommand from a simple string.
+
         Automatically extracts working directory from commands starting with 'cd && '.
 
         Args:

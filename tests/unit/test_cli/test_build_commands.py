@@ -16,8 +16,6 @@ import panther_builder
 from panther.cli.commands import build
 from panther.tools import build_paths
 
-pytestmark = pytest.mark.unit
-
 
 def _seed_corpus_and_generated_output(root: Path) -> None:
     """Write one tracked-corpus file and one generated file under ``root``.

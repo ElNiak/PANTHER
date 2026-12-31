@@ -1,5 +1,4 @@
-"""
-Docker Integration Examples using pytest-docker.
+"""Docker Integration Examples using pytest-docker.
 
 This file demonstrates how to use pytest-docker for PANTHER testing.
 Includes examples of common Docker testing patterns.
@@ -66,7 +65,6 @@ class TestDockerBasicOperations:
 
     def test_docker_image_operations(self, docker_client):
         """Test Docker image operations."""
-        # List images
         images = docker_client.images.list()
         logging.info(f"Available images: {len(images)}")
 
@@ -84,7 +82,6 @@ class TestDockerBasicOperations:
         container = None
 
         try:
-            # Create container
             container = docker_client.containers.create(
                 "alpine:latest",
                 command='echo "PANTHER test container"',
@@ -92,7 +89,6 @@ class TestDockerBasicOperations:
                 remove=True,  # Auto-remove when stopped
             )
 
-            # Start container
             container.start()
 
             # Wait for completion
@@ -180,7 +176,6 @@ class TestDockerResourceManagement:
 
     def test_network_operations(self, docker_client):
         """Test Docker network operations."""
-        # List networks
         networks = docker_client.networks.list()
         network_names = [net.name for net in networks]
 
@@ -208,7 +203,6 @@ class TestDockerResourceManagement:
 
     def test_volume_operations(self, docker_client):
         """Test Docker volume operations."""
-        # List volumes
         volumes = docker_client.volumes.list()
         logging.info(f"Available volumes: {len(volumes)}")
 
@@ -341,20 +335,21 @@ class TestDockerPerformanceIntegration:
 
 # Usage Examples in Documentation
 """
-To run these Docker integration tests:
+To run these Docker integration tests, in one process because they wait for each
+other anyway:
 
 1. All Docker tests:
-   pytest tests/integration/test_docker_examples.py -m requires_docker
+   pytest -n0 tests/integration/test_docker_examples.py -m requires_docker
 
 2. Just basic operations:
-   pytest tests/integration/test_docker_examples.py::TestDockerBasicOperations
+   pytest -n0 tests/integration/test_docker_examples.py::TestDockerBasicOperations
 
 3. Skip slow tests:
-   pytest tests/integration/test_docker_examples.py -m "requires_docker and not slow"
+   pytest -n0 tests/integration/test_docker_examples.py -m "requires_docker and not slow"
 
 4. With verbose Docker output:
-   pytest tests/integration/test_docker_examples.py -v -s
+   pytest -n0 tests/integration/test_docker_examples.py -v -s
 
 5. Run only if Docker is available:
-   pytest tests/integration/test_docker_examples.py -m docker_integration
+   pytest -n0 tests/integration/test_docker_examples.py -m docker_integration
 """

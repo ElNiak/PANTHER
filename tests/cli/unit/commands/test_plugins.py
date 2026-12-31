@@ -212,7 +212,6 @@ class TestPluginsIntegration:
 
     def test_plugins_workflow(self, cli_runner):
         """Test complete plugins workflow."""
-        # List plugins
         result1 = cli_runner.invoke(cli, ["plugins", "list"])
         assert result1.exit_code is not None
 
@@ -220,7 +219,6 @@ class TestPluginsIntegration:
         result2 = cli_runner.invoke(cli, ["plugins", "status"])
         assert result2.exit_code is not None
 
-        # Validate plugins
         result3 = cli_runner.invoke(cli, ["plugins", "validate"])
         assert result3.exit_code is not None
 

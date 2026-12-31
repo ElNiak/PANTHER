@@ -227,7 +227,7 @@ class ServiceEventEmitter(EventEmitterBase):
         service_name: str,
         environment: str,
         endpoint: Optional[str] = None,
-        ports: Optional[List[int]] = None,
+        ports: Optional[List[str]] = None,
         deployment_details: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Emit a service deployment completed event.
@@ -237,7 +237,8 @@ class ServiceEventEmitter(EventEmitterBase):
             service_name: Human-readable service name
             environment: Target environment for deployment
             endpoint: Service endpoint if available
-            ports: Service ports if available
+            ports: Service port mappings, as "host:container" strings whose
+                container port may end in "/udp" or "/tcp", if available
             deployment_details: Additional deployment details
         """
         event = ServiceDeploymentCompletedEvent(
@@ -590,8 +591,9 @@ class ServiceEventEmitter(EventEmitterBase):
             service_id: Unique service identifier
             service_name: Human-readable service name
             phase: Command generation phase (pre_compile, compile, etc.)
-            implementation: Implementation name
-            protocol: Protocol name
+            implementation: Implementation name, stored as the event's
+                ``implementation``
+            protocol: Protocol name, stored as the event's ``protocol``
             config: Configuration for command generation
         """
         event = CommandGenerationStartedEvent(
@@ -599,6 +601,8 @@ class ServiceEventEmitter(EventEmitterBase):
             service_name=service_name,
             phase=phase,
             config=config,
+            implementation=implementation,
+            protocol=protocol,
         )
         self.event_manager.notify(event)
 
@@ -608,8 +612,11 @@ class ServiceEventEmitter(EventEmitterBase):
         service_name: str,
         phase: str,
         command: str,
+        *,
         implementation: Optional[str] = None,
         protocol: Optional[str] = None,
+        command_type: Optional[str] = None,
+        test_name: Optional[str] = None,
     ) -> None:
         """Emit command generated event.
 
@@ -618,14 +625,23 @@ class ServiceEventEmitter(EventEmitterBase):
             service_name: Human-readable service name
             phase: Command generation phase
             command: Generated command
-            implementation: Implementation name
-            protocol: Protocol name
+            implementation: Implementation name, stored as the event's
+                ``implementation``
+            protocol: Protocol name, stored as the event's ``protocol``
+            command_type: Kind of the generated command, stored as the event's
+                ``command_type``
+            test_name: Name of the test the service runs in, stored as the
+                event's ``test_name``
         """
         event = CommandGeneratedEvent(
             service_id=service_id,
             service_name=service_name,
             phase=phase,
             command=command,
+            command_type=command_type,
+            implementation=implementation,
+            protocol=protocol,
+            test_name=test_name,
         )
         self.event_manager.notify(event)
 
@@ -643,14 +659,17 @@ class ServiceEventEmitter(EventEmitterBase):
             service_id: Unique service identifier
             service_name: Human-readable service name
             dockerfile_path: Path to Dockerfile
-            implementation: Implementation name
-            image_name: Docker image name being built
+            implementation: Implementation name, stored as the event's
+                ``implementation``
+            image_name: Docker image name being built, None in the event when
+                not given
         """
         event = DockerBuildStartedEvent(
             service_id=service_id,
             service_name=service_name,
             dockerfile_path=dockerfile_path,
-            image_name=image_name or "",
+            image_name=image_name,
+            implementation=implementation,
         )
         self.event_manager.notify(event)
 
@@ -705,15 +724,3 @@ class ServiceEventEmitter(EventEmitterBase):
             build_duration=build_duration,
         )
         self.event_manager.notify(event)
-
-    def emit_service_teardown_started(self, service_event, **kwargs):
-        """Emit service teardown started event."""
-        # For backward compatibility, handle both old and new style calls
-        if hasattr(service_event, "test_name"):
-            # New style with ServiceEvent object
-            self.emit_service_event(
-                "service_teardown_started", service_event.test_name, **kwargs
-            )
-        else:
-            # Old style with direct parameters
-            self.emit_service_event("service_teardown_started", service_event, **kwargs)

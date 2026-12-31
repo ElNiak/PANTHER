@@ -18,15 +18,17 @@ ARG BASE_IMAGE_DIGEST=sha256:965fbcae990b0467ed5657caceaec165018ef44a4d2d46c7cde
 
 # Define build arguments for version-specific configurations
 ARG VERSION=master
-ARG DEPENDENCIES="[]"  # JSON-formatted list of dependencies
-ARG USER_N=root  # Define USER_N with default value
+# JSON-formatted list of dependencies
+ARG DEPENDENCIES="[]"
+# Define USER_N with default value
+ARG USER_N=root
 ARG BASE_IMAGE=panther_base_service:latest
 
 # =============================================================================
 # STAGE 1: BUILD - Cross-platform build environment for QUINN
 # =============================================================================
 
-FROM --platform=$TARGETPLATFORM ${BASE_IMAGE} AS base
+FROM ${BASE_IMAGE} AS base
 
 # Re-declare ARGs after FROM to make them available in this stage
 ARG VERSION
@@ -66,17 +68,58 @@ ENV CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
     CMAKE_C_COMPILER_aarch64=aarch64-linux-gnu-gcc \
     CMAKE_CXX_COMPILER_aarch64=aarch64-linux-gnu-g++
 
+# quinn's build fetches no CMake of its own: the base image installs cmake
+# and build-essential from the distribution, for the target architecture.
+
+# Layer 2: Rust toolchain
+RUN curl https://sh.rustup.rs -sSf | sh -s -- -y
+ENV PATH="/root/.cargo/bin:${PATH}"
+
+# Layer 3: quinn at the pinned commit, with PANTHER's example client
+WORKDIR /opt
+# The repository quinn is cloned from. PANTHER passes SOURCE_REPOSITORY
+# only when a repository is named (a service's source_repository or a
+# SOURCE_REPOSITORY build argument); otherwise this default applies.
+# The files PANTHER lays over the clone below (file_to_change/) replace a fork's own copies.
+ARG SOURCE_REPOSITORY=https://github.com/quinn-rs/quinn.git
+RUN git clone -- "${SOURCE_REPOSITORY}" quinn && \
+    cd /opt/quinn && \
+    git checkout bb02a12a8435a7732a1d762783eeacbb7e50418e && \
+    git submodule update --init --recursive
+
+# The pinned example client verifies the server certificate and has no
+# option to skip the check; this copy of it adds --insecure, which the
+# version config's client block passes.
+COPY file_to_change/bb02a12a/client.rs /opt/quinn/quinn/examples/client.rs
+
+# The exact library versions this commit is built with; --locked stops the
+# build when the list does not fit the commit. rustls is held back at 0.23.12,
+# a version that uses the same rustls-webpki (0.102) as
+# rustls-platform-verifier 0.3.4: the verifier compiles only when rustls turns
+# on that library's std feature
+COPY file_to_change/bb02a12a/Cargo.lock /opt/quinn/Cargo.lock
+
+# server and client, the examples the run commands name, are written to
+# /opt/quinn/target/debug/examples/. A failed build fails the image; a failed
+# test does not
+WORKDIR /opt/quinn
+RUN cargo build --locked --examples
+RUN cargo test || true
+
 # =============================================================================
 # FINAL STAGE: Runtime configuration with platform metadata
 # =============================================================================
 
 # Target platform runtime stage
-FROM --platform=$TARGETPLATFORM base AS runtime
+FROM base AS runtime
 
 # Layer: Runtime configuration
 EXPOSE 4443 8080
 
-RUN mkdir -p /app/logs /opt/certs /opt/ticket
+# /var/www is the directory the server serves, with the object quinn's client
+# requests (GET /index.html)
+RUN mkdir -p /app/logs /opt/certs /opt/ticket /var/www && \
+    echo "<html><body>quinn</body></html>" > /var/www/index.html
 
 # Platform and build metadata for debugging and compliance
 ARG BUILDPLATFORM

@@ -5,6 +5,7 @@ Modern CLI implementation with enhanced user experience,
 improved error handling, and maintainability.
 """
 
+import os
 import sys
 from pathlib import Path
 
@@ -12,7 +13,8 @@ import click
 from termcolor import colored
 
 from panther import __version__
-from panther.cli.core.base import PantherGroup, setup_logging
+from panther.cli.commands.web import WEB_RELOAD_CHILD_ENV
+from panther.cli.core.base import PantherGroup, error_on_stderr, setup_logging
 
 
 @click.group(cls=PantherGroup)
@@ -25,7 +27,7 @@ from panther.cli.core.base import PantherGroup, setup_logging
 @click.version_option(version=__version__, prog_name="panther")
 @click.pass_context
 def cli(ctx, debug, verbose):
-    r"""PANTHER - Protocol Analysis and Testing Harness for Extensible Research.
+    """PANTHER - Protocol Analysis and Testing Harness for Extensible Research.
 
     Modern CLI for network protocol testing, formal verification, and automated
     analysis of protocol implementations across multiple environments.
@@ -37,7 +39,7 @@ def cli(ctx, debug, verbose):
     🌐 Network simulation and testing
     📊 Comprehensive metrics and reporting
     🔧 Extensible plugin architecture
-    """
+    """  # noqa: D301
     # Ensure context object exists
     ctx.ensure_object(dict)
     ctx.obj["debug"] = debug
@@ -46,10 +48,11 @@ def cli(ctx, debug, verbose):
     # Setup logging based on flags
     setup_logging(debug, verbose)
 
+    # On stderr: a subcommand's machine-readable result keeps stdout to itself
     if debug:
-        click.echo(colored("🐛 Debug mode enabled", "yellow"))
+        click.echo(colored("🐛 Debug mode enabled", "yellow"), err=True)
     if verbose:
-        click.echo(colored("🔍 Verbose mode enabled", "blue"))
+        click.echo(colored("🔍 Verbose mode enabled", "blue"), err=True)
 
 
 @cli.command()
@@ -58,17 +61,19 @@ def cli(ctx, debug, verbose):
 )
 @click.argument("shell", type=click.Choice(["bash", "zsh", "fish"]), required=False)
 def completion(output, shell):
-    r"""Setup shell completion for PANTHER CLI.
+    """Setup shell completion for PANTHER CLI.
 
     Enables tab completion for commands, options, and arguments in your shell.
     Supports bash, zsh, and fish shells.
 
     \b
     Examples:
-      panther completion bash              # Show bash completion script
-      panther completion bash > ~/.panther-complete.bash
-      echo 'source ~/.panther-complete.bash' >> ~/.bashrc
-    """
+
+    \b
+        panther completion bash              # Show bash completion script
+        panther completion bash > ~/.panther-complete.bash
+        echo 'source ~/.panther-complete.bash' >> ~/.bashrc
+    """  # noqa: D301
     if not shell:
         # Auto-detect shell
         shell_path = (
@@ -220,7 +225,8 @@ def main():
         if debug_mode:
             import logging
 
-            logging.error(f"❌ Fatal error: {e}", exc_info=True)
+            with error_on_stderr():
+                logging.error(f"❌ Fatal error: {e}", exc_info=True)
         else:
             click.echo(colored(f"❌ Fatal error: {e}", "red"), err=True)
         return 1
@@ -228,6 +234,20 @@ def main():
 
 # Register commands when module is imported
 register_commands()
+
+# The reload child of ``panther web --reload`` imports the console script as
+# ``__mp_main__``, so the script's own ``__main__`` guard never runs main().
+# Running it here lets ``web`` call ui.run() in the child, which records the run
+# configuration NiceGUI's startup checks for and returns at once outside the
+# main process; the pages are registered by create_app's @ui.page decorators
+# (panther/webapp/app.py). No sys.exit: the child goes on to serve.
+# Supported through the ``panther`` console script only: under
+# ``python -m panther.cli.core.main`` the child runs the CLI twice (as
+# ``__mp_main__`` and as this module), and ``python -m panther`` not at all.
+if os.environ.get(WEB_RELOAD_CHILD_ENV):
+    # main()'s status is dropped: if the CLI fails here, NiceGUI then reports
+    # only 'You must call ui.run() to start the server'.
+    main()
 
 if __name__ == "__main__":
     sys.exit(main() or 0)

@@ -6,7 +6,6 @@ import pytest
 from pydantic import BaseModel, Field
 
 
-@pytest.mark.unit
 class TestPluginFormInfo:
     def test_get_plugin_form_info_unknown_returns_none(self):
         from panther.webapp.components.forms.plugin_forms import get_plugin_form_info
@@ -63,7 +62,6 @@ class TestPluginFormInfo:
         assert "on" in choices["status"]
 
 
-@pytest.mark.unit
 class TestListPlugins:
     def test_list_available_plugins_returns_list(self):
         from panther.webapp.components.forms.plugin_forms import list_available_plugins

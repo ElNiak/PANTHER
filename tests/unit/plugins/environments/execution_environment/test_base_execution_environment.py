@@ -1,12 +1,11 @@
-"""
-Unit tests for BaseExecutionEnvironment class.
+"""Unit tests for BaseExecutionEnvironment class.
 
 Tests the base functionality and mixin integration for execution environments.
 """
 
 import logging
 from typing import List
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -389,7 +388,9 @@ class TestBaseExecutionEnvironmentSetup:
         service1 = Mock(spec=IServiceManager)
         service1.service_name = "service1"
         service2 = Mock(spec=IServiceManager)
-        service2.__class__.__name__ = "Service2Manager"
+        # A class of its own: a mock with a spec reports the spec's class,
+        # and renaming that would rename IServiceManager itself.
+        service2.__class__ = type("Service2Manager", (), {})
 
         services_managers = [service1, service2]
 
@@ -529,7 +530,6 @@ class TestConcreteImplementationRequirements:
         command = env.to_command()
         assert command == "test_command"
 
-        # Test plugin-specific setup
         env._setup_plugin_specific_environment([], "test_timestamp")
         assert env.plugin_setup_called is True
         assert env.plugin_setup_services_count == 0

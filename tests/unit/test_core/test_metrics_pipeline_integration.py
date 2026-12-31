@@ -11,8 +11,6 @@ from panther.core.metrics.enums import MetricType, Phase
 from panther.core.metrics.metrics_collector import MetricsCollector
 from panther.core.metrics.metrics_exporter import MetricsExporter
 
-pytestmark = [pytest.mark.unit]
-
 
 @pytest.fixture
 def pipeline_collector(tmp_path):

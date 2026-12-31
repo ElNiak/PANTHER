@@ -1,16 +1,12 @@
-from typing import Any, Dict, Optional, Union
-
-"""
-Logging Mixin
+"""Logging mixin.
 
 This module provides a reusable logging mixin for classes across PANTHER.
 """
 
 import logging
+from typing import Any, Dict, Optional
 
-from .config_summarizer import ConfigSummarizer
 from .feature_logger_mixin import FeatureLoggerMixin
-from .logger_factory import LoggerFactory
 
 # Add TRACE level
 TRACE = 5
@@ -18,8 +14,7 @@ logging.addLevelName(TRACE, "TRACE")
 
 
 class LoggerMixin(FeatureLoggerMixin):
-    """
-    Enhanced logging mixin that combines traditional logging with feature-aware capabilities.
+    """Logging mixin that combines standard logging with feature-aware levels.
 
     This mixin automatically creates a logger based on the class name
     and provides common logging patterns used throughout PANTHER, now with
@@ -27,6 +22,7 @@ class LoggerMixin(FeatureLoggerMixin):
     """
 
     def __init__(self, *args, **kwargs):
+        """Initialize the mixin and its feature-aware logger."""
         super().__init__(*args, **kwargs)
         self._logger: Optional[logging.Logger] = None
         self._log_context = {}
@@ -35,8 +31,7 @@ class LoggerMixin(FeatureLoggerMixin):
 
     @property
     def logger(self) -> logging.Logger:
-        """
-        Get or create a logger for this class.
+        """Get or create a logger for this class.
 
         Returns:
             logging.Logger: Logger instance named after the class
@@ -55,8 +50,7 @@ class LoggerMixin(FeatureLoggerMixin):
         return self._logger
 
     def log_initialization(self, entity_name: str, additional_info: str = "") -> None:
-        """
-        Log initialization of an entity with consistent format.
+        """Log initialization of an entity with consistent format.
 
         Args:
             entity_name: Name of the entity being initialized
@@ -67,46 +61,8 @@ class LoggerMixin(FeatureLoggerMixin):
             message += f" - {additional_info}"
         self.logger.debug(message)
 
-    def log_config_loaded(self, config: dict, entity_name: str = "") -> None:
-        """
-        Log configuration loading with smart summarization.
-
-        Args:
-            config: Configuration dictionary that was loaded
-            entity_name: Optional entity name for context
-        """
-        entity_part = f" for '{entity_name}'" if entity_name else ""
-
-        # Use ConfigSummarizer for smart logging
-        summary = ConfigSummarizer.summarize(config)
-        self.logger.debug(
-            f"Loaded {self.__class__.__name__} configuration{entity_part}: {summary}"
-        )
-
-        # Log full config at TRACE level
-        if self.logger.isEnabledFor(TRACE):
-            full_config = ConfigSummarizer.get_full_config(config)
-            self.logger.trace(f"Full configuration{entity_part}:\n{full_config}")
-
-    def log_config(self, config: Dict[str, Any], level: int = logging.DEBUG) -> None:
-        """
-        Smart config logging with summarization.
-
-        Args:
-            config: Configuration dictionary to log
-            level: Log level for the summary
-        """
-        summary = ConfigSummarizer.summarize(config)
-        self.logger.log(level, summary)
-
-        # Log full config at TRACE level
-        if self.logger.isEnabledFor(TRACE):
-            sanitized = ConfigSummarizer.get_full_config(config)
-            self.logger.trace(f"Full configuration:\n{sanitized}")
-
     def log_with_context(self, level: int, msg: str, **context) -> None:
-        """
-        Log with additional context that can be filtered.
+        """Log with additional context that can be filtered.
 
         Args:
             level: Logging level
@@ -118,8 +74,7 @@ class LoggerMixin(FeatureLoggerMixin):
             self.logger.log(level, f"{msg} [{context_str}]")
 
     def _should_log_with_context(self, level: int, context: Dict[str, Any]) -> bool:
-        """
-        Determine if message should be logged based on context.
+        """Determine if message should be logged based on context.
 
         Args:
             level: Logging level
@@ -152,8 +107,7 @@ class LoggerMixin(FeatureLoggerMixin):
         return True
 
     def log_operation_start(self, operation: str, **kwargs) -> None:
-        """
-        Log the start of an operation.
+        """Log the start of an operation.
 
         Args:
             operation: Name of the operation starting
@@ -174,8 +128,7 @@ class LoggerMixin(FeatureLoggerMixin):
             self.logger.debug(f"Full context for {operation}: {kwargs}")
 
     def log_operation_complete(self, operation: str, **kwargs) -> None:
-        """
-        Log the completion of an operation.
+        """Log the completion of an operation.
 
         Args:
             operation: Name of the operation completed
@@ -196,8 +149,7 @@ class LoggerMixin(FeatureLoggerMixin):
             self.logger.debug(f"Full context for completed {operation}: {kwargs}")
 
     def log_operation_failed(self, operation: str, error: Exception, **kwargs) -> None:
-        """
-        Log the failure of an operation.
+        """Log the failure of an operation.
 
         Args:
             operation: Name of the operation that failed

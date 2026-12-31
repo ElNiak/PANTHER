@@ -6,11 +6,9 @@ single configuration concern. The canonical composition order used by
 ``panther.config.core.manager.ConfigurationManager`` is::
 
     class ConfigurationManager(
-        ConfigLoadingMixin,          # 1. Core file/dict/env loading
-        EnvironmentHandlingMixin,    # 2. ${VAR} interpolation & env mappings
-        ValidationOperationsMixin,   # 3. Multi-stage validation pipeline
-        CachingMixin,                # 4. In-memory caching & cache stats
-        ErrorHandlerMixin,           # 5. Error handling (from panther.core)
+        ConfigLoadingMixin,          # 1. Core file/dict loading
+        ValidationOperationsMixin,   # 2. Multi-stage validation pipeline
+        ErrorHandlerMixin,           # 3. Error handling (from panther.core)
     ):
         ...
 
@@ -21,40 +19,28 @@ MRO (Method Resolution Order) notes
 
     The ordering above is significant:
 
-    * ``ConfigLoadingMixin`` must precede ``EnvironmentHandlingMixin`` so that
-      raw YAML loading is available before environment interpolation runs.
-    * ``ValidationOperationsMixin`` comes after loading/environment mixins so
-      that validation operates on fully resolved configs.
-    * ``CachingMixin`` defines ``__init__`` that initialises cache state.
+    * ``ValidationOperationsMixin`` comes after the loading mixin so that
+      validation operates on fully loaded configs.
     * ``ErrorHandlerMixin`` is last because it provides a catch-all error
       boundary used by all other mixins.
 
 Mixin responsibilities
     ``ConfigLoadingMixin``
-        Loading from YAML files, JSON, dictionaries, and OmegaConf DictConfig.
-        Hot-reload support and format detection.
-
-    ``EnvironmentHandlingMixin``
-        Resolving ``${VAR}`` / ``${VAR:default}`` placeholders. Mapping
-        well-known ``PANTHER_*`` environment variables to config paths.
+        Loading from YAML files and dictionaries, with early port-conflict
+        checks. ``load_full_config`` splits one YAML file into the global and
+        experiment configs, and ``load_global_config`` builds only the global
+        one; ``GlobalConfigBuilder`` applies the ``PANTHER_*`` environment
+        variables to the global part.
 
     ``ValidationOperationsMixin``
         Schema validation via Pydantic, business-rule validation, auto-fix
         suggestions, and validation result reporting.
-
-    ``CachingMixin``
-        In-memory caches for loaded experiments, validation results, plugin
-        schemas, and version data. Tracks cache hit/miss counts.
 """
 
-from .caching import CachingMixin
 from .config_loading import ConfigLoadingMixin
-from .environment_handling import EnvironmentHandlingMixin
 from .validation_ops import ValidationOperationsMixin
 
 __all__ = [
-    "CachingMixin",
     "ConfigLoadingMixin",
-    "EnvironmentHandlingMixin",
     "ValidationOperationsMixin",
 ]

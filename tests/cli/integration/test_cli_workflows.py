@@ -4,9 +4,6 @@ Tests complete workflows that span multiple commands and verify
 end-to-end functionality of the CLI implementation.
 """
 
-from pathlib import Path
-
-import pytest
 import yaml
 
 from panther.cli.core.main import cli
@@ -92,6 +89,35 @@ class TestConfigWorkflows:
 
         # Each template should be unique
         assert len(set(configs)) == len(configs)
+
+    def test_minimal_template_pairs_its_server_with_a_client(
+        self, cli_runner, temp_dir
+    ):
+        """The minimal template's second service is a client of its server.
+
+        ``config validate`` refuses fewer than two services but does not require
+        a client among them, so a second server in its place would pass too.
+        """
+        config_file = temp_dir / "minimal_config.yaml"
+        result = cli_runner.invoke(
+            cli,
+            [
+                "config",
+                "generate",
+                "--template",
+                "minimal",
+                "--output",
+                str(config_file),
+            ],
+        )
+        assert result.exit_code == 0
+
+        services = yaml.safe_load(config_file.read_text())["tests"][0]["services"]
+        assert set(services) == {"server", "client"}
+        assert services["client"] == {
+            "implementation": {"name": "picoquic", "type": "iut"},
+            "protocol": {"name": "quic", "role": "client", "target": "server"},
+        }
 
 
 class TestRunWorkflows:
@@ -217,7 +243,6 @@ class TestAdminWorkflows:
         result1 = cli_runner.invoke(cli, ["admin", "status"])
         assert result1.exit_code is not None
 
-        # Dry-run cleanup
         result2 = cli_runner.invoke(cli, ["admin", "docker", "--cleanup", "--dry-run"])
         assert result2.exit_code is not None
 
@@ -227,7 +252,6 @@ class TestTutorialWorkflows:
 
     def test_tutorial_discovery_workflow(self, cli_runner):
         """Test discovering available tutorials."""
-        # List tutorials
         result1 = cli_runner.invoke(cli, ["tutorial", "list"])
         assert result1.exit_code is not None
 
@@ -291,7 +315,6 @@ class TestToolsWorkflows:
 
     def test_tools_installation_workflow(self, cli_runner):
         """Test tools installation workflow."""
-        # Install development tools
         result1 = cli_runner.invoke(cli, ["tools", "install-dev"])
         assert result1.exit_code is not None
 
@@ -310,7 +333,6 @@ class TestCheckWorkflows:
 
     def test_comprehensive_check_workflow(self, cli_runner):
         """Test running all code quality checks."""
-        # Run all checks
         result1 = cli_runner.invoke(cli, ["check", "--all"])
         assert result1.exit_code is not None
 

@@ -579,10 +579,3 @@ class EnhancedResultEvent(TestEvent):
     def get_result_data(self) -> Any:
         """Get the result data."""
         return self.data.get("result_data")
-
-    def add_tag(self, tag: str) -> None:
-        """Add a tag to the event if it doesn't already exist."""
-        if tag not in self.tags:
-            self.tags.append(tag)
-            # Also update the data dict
-            self.data["tags"] = self.tags

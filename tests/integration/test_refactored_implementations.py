@@ -4,13 +4,14 @@ This test suite verifies that all refactored QUIC service managers:
 1. Can be instantiated correctly
 2. Generate valid commands
 3. Work with the base class infrastructure
-4. Maintain backward compatibility
+4. Report their supported features and post-run commands
 """
 
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
 
+from panther.plugins.services.base.rust_quic_base import RustQUICServiceManager
 from panther.plugins.services.iut.quic.aioquic.aioquic import AioquicServiceManager
 from panther.plugins.services.iut.quic.lsquic.lsquic import LsquicServiceManager
 from panther.plugins.services.iut.quic.mvfst.mvfst import MvfstServiceManager
@@ -82,7 +83,6 @@ class TestRefactoredImplementations:
 
         service_manager = impl_class(config=config, event_emitter=mock_event_emitter)
 
-        # Generate server command
         command = service_manager.generate_run_command(
             role="server", host="0.0.0.0", port=4443
         )
@@ -131,7 +131,6 @@ class TestRefactoredImplementations:
         # Test required abstract methods are implemented
         assert callable(getattr(service_manager, "_get_implementation_name", None))
         assert callable(getattr(service_manager, "_get_binary_name", None))
-        assert callable(getattr(service_manager, "generate_deployment_commands", None))
         assert callable(getattr(service_manager, "_do_prepare", None))
 
         # Test implementation name matches expected
@@ -194,13 +193,7 @@ class TestRefactoredImplementations:
             # Check that Rust-specific methods are available
             # (They should inherit from RustQUICServiceManager)
             assert hasattr(service_manager, "_get_implementation_name")
-
-            # Test Rust-specific compile command if available
-            if hasattr(service_manager, "generate_compile_command"):
-                compile_cmd = service_manager.generate_compile_command()
-                assert isinstance(compile_cmd, str)
-                # Should contain cargo build command
-                assert "cargo build" in compile_cmd
+            assert isinstance(service_manager, RustQUICServiceManager)
 
     def test_python_implementations_inheritance(self, mock_event_emitter):
         """Test that Python implementations properly inherit from PythonQUICServiceManager."""
@@ -281,31 +274,6 @@ class TestRefactoredImplementations:
                 pytest.fail(
                     f"Implementation {impl_name} failed with minimal config: {e}"
                 )
-
-
-class TestBackwardCompatibility:
-    """Test backward compatibility of refactored implementations."""
-
-    @pytest.mark.parametrize(
-        "impl_name,impl_class", TestRefactoredImplementations.implementations
-    )
-    def test_deployment_commands_compatibility(self, impl_name, impl_class):
-        """Test that deployment commands work for backward compatibility."""
-        mock_event_emitter = Mock()
-
-        config = {
-            "implementation": {"name": impl_name, "type": "iut"},
-            "protocol": {"name": "quic", "version": "rfc9000", "role": "server"},
-        }
-
-        service_manager = impl_class(config=config, event_emitter=mock_event_emitter)
-
-        # Test deployment commands method exists
-        assert hasattr(service_manager, "generate_deployment_commands")
-
-        deployment_cmd = service_manager.generate_deployment_commands()
-        assert isinstance(deployment_cmd, str)
-        assert len(deployment_cmd) > 0
 
 
 if __name__ == "__main__":

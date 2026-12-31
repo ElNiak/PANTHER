@@ -20,7 +20,6 @@ Exception Hierarchy::
     │   ├── CertificateException
     │   ├── ConfigurationException                (field-level)
     │   ├── TimeoutCascadeException
-    │   ├── AuthenticationException
     │   ├── CriticalAssertionException
     │   ├── DependencyException
     │   ├── ErrorCascadeException

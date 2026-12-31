@@ -1,21 +1,16 @@
-"""
-Integration tests for Shadow NS network resolution.
+"""Integration tests for Shadow NS network resolution.
 
 Tests the complete Shadow NS environment integration with network-aware
 command resolution using role-based IP assignment.
 """
 
-from pathlib import Path
-from typing import Dict, List
-from unittest.mock import Mock, patch
-
-import pytest
+from unittest.mock import Mock
 
 from panther.config.core.models.network_resolution import (
     NetworkResolutionContext,
     NetworkServiceInfo,
 )
-from panther.plugins.environments.network_environment.shadow_ns.shadow_network_resolver import (
+from panther.plugins.environments.network_environment.shadow_ns.shadow_network_resolver import (  # noqa: E501
     ShadowNetworkResolver,
 )
 from panther.plugins.environments.network_environment.shadow_ns.shadow_ns import (
@@ -67,8 +62,8 @@ class TestShadowNetworkResolutionIntegration:
         # Test commands with placeholders
         commands = {
             "run_cmds": [
-                "ivy_server --server_addr=@{ivy_server:ip:decimal} --server_port=@{ivy_server:port:string}",
-                "ivy_client --target_ip=@{ivy_server:ip:dotted} --target_port=@{ivy_server:port:string}",
+                "ivy_server --server_addr=@{ivy_server:ip:decimal} --server_port=@{ivy_server:port:string}",  # noqa: E501
+                "ivy_client --target_ip=@{ivy_server:ip:dotted} --target_port=@{ivy_server:port:string}",  # noqa: E501
             ]
         }
 
@@ -112,9 +107,9 @@ class TestShadowNetworkResolutionIntegration:
         resolved_cmd = resolved_commands["main"][0]
         assert "echo 11.0.0.1 11.0.0.2" == resolved_cmd
 
-    def test_resolve_network_placeholders_no_role_defaults_server(self):
-        """Test that services without role default to server."""
-        # Mock service without role
+    def test_resolve_network_placeholders_no_role_reads_client(self):
+        """A service whose role is None reads as client, as the role property does."""
+        # Mock service whose role is None
         mock_service = Mock()
         mock_service.service_name = "unknown_service"
         mock_service.role = None
@@ -127,14 +122,14 @@ class TestShadowNetworkResolutionIntegration:
             commands, mock_service
         )
 
-        # Should default to server IP
+        # Should read as the client IP
         resolved_cmd = resolved_commands["setup"][0]
-        assert "connect 11.0.0.1" == resolved_cmd
+        assert "connect 11.0.0.2" == resolved_cmd
 
     def test_resolve_placeholders_in_command_multiple_placeholders(self):
         """Test resolving multiple placeholders in single command."""
         # Set up context
-        context = NetworkResolutionContext("shadow_ns")
+        context = NetworkResolutionContext(environment_type="shadow_ns")
 
         # Add service info
         server_info = NetworkServiceInfo(
@@ -145,7 +140,7 @@ class TestShadowNetworkResolutionIntegration:
         )
         context.add_service(server_info)
 
-        command = "start --ip=@{ivy_server:ip:dotted} --port=@{ivy_server:port:string} --name=@{ivy_server:service_name:string}"
+        command = "start --ip=@{ivy_server:ip:dotted} --port=@{ivy_server:port:string} --name=@{ivy_server:service_name:string}"  # noqa: E501
 
         resolved_command = self.environment._resolve_placeholders_in_command(
             command, context
@@ -156,7 +151,7 @@ class TestShadowNetworkResolutionIntegration:
 
     def test_resolve_placeholders_in_command_no_placeholders(self):
         """Test command without placeholders passes through unchanged."""
-        context = NetworkResolutionContext("shadow_ns")
+        context = NetworkResolutionContext(environment_type="shadow_ns")
         command = "echo 'Hello World'"
 
         resolved_command = self.environment._resolve_placeholders_in_command(
@@ -167,7 +162,7 @@ class TestShadowNetworkResolutionIntegration:
 
     def test_resolve_placeholders_in_command_exception_handling(self):
         """Test exception handling during placeholder resolution."""
-        context = NetworkResolutionContext("shadow_ns")
+        context = NetworkResolutionContext(environment_type="shadow_ns")
 
         # Command with invalid placeholder
         command = "invalid @{nonexistent:invalid:format}"
@@ -198,7 +193,6 @@ class TestShadowNetworkResolutionIntegration:
 
     def test_network_resolver_service_role_registration(self):
         """Test that service roles are properly registered with resolver."""
-        # Mock services
         mock_server = Mock()
         mock_server.service_name = "test_server"
         mock_server.role = Mock()
@@ -219,13 +213,12 @@ class TestShadowNetworkResolutionIntegration:
         )
 
         # Check that roles were registered
-        registered_roles = self.environment.network_resolver.get_service_roles()
+        registered_roles = self.environment.network_resolver.service_roles
         assert registered_roles["test_server"] == "server"
         assert registered_roles["test_client"] == "client"
 
     def test_shadow_ip_assignment_consistency(self):
         """Test that Shadow NS IP assignment is consistent across resolutions."""
-        # Mock services
         mock_server = Mock()
         mock_server.service_name = "consistent_server"
         mock_server.role = Mock()

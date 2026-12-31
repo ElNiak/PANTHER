@@ -163,5 +163,5 @@ class PluginManifest:
                     return False
 
             return True
-        except Exception:
+        except (version.InvalidVersion, TypeError):
             return False

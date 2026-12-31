@@ -1,0 +1,87 @@
+logging:
+  level: DEBUG
+
+docker:
+  force_build_docker_image: false
+
+# The iterations environment wraps every service of the test in a script that
+# runs the service's command `iterations` times, one after the other, sleeping
+# `delay_between_iterations` seconds between two runs. The services' containers
+# run their iterations independently of each other. The Ivy tester's first
+# iteration gets the seed that is set or that PANTHER picked, and each later one
+# the next number, so its iterations draw different values. To replay the whole
+# test instead, each time with new services, set `iterations` on the test itself.
+#
+# A service's `timeout` is ONE budget for the whole script, not one per
+# iteration: it must cover every iteration and the delays between them, or the
+# later iterations never run. Each service's budget here is made of four terms:
+#   - the server readiness wait, up to 60 seconds: for a server-role service
+#     the entrypoint starts the timed command, then checks port ${PORT:-4443}
+#     up to 120 times, 0.5 s apart, for a TCP socket listening on it or an
+#     unconnected UDP socket bound to it, on an address other than loopback
+#     (/proc/net/tcp, /proc/net/tcp6, /proc/net/udp, /proc/net/udp6), before
+#     it signals the client. Either one found ends the wait early; otherwise
+#     it runs its full length. The wait runs while the server's budget is
+#     already running, and the budget counts its full 60 seconds. When the
+#     wait runs out with neither found and the server process gone, no
+#     signal is written. The client never runs this check: it waits for the
+#     server's signal before its own timed command starts;
+#   - every iteration, at an assumed per-iteration duration of 60 seconds;
+#   - the delays between iterations, delay_between_iterations each;
+#   - headroom for process start, the wrapper's own commands and exit,
+#     30 seconds.
+# The client's budget simply matches the server's. Under Docker Compose the run
+# ends when the Ivy tester exits, which can cut the client's later iterations
+# short whatever its timeout. The client's iterations summary then shows the
+# shortfall: the iterations it started and completed before the cut, and
+# cut_short: 1 when one was running. Both services get the same budget, so
+# each service's timeout is
+#   readiness wait + iterations x 60
+#     + (iterations - 1) x delay_between_iterations + headroom
+#   = 60 + 3 x 60 + 2 x 5 + 30 = 280 seconds.
+# Raise the timeouts with the iterations, the delay or a longer run.
+tests:
+  - name: "Iterations Test - IvyServer Client Communication"
+    description: "Test iterations execution environment wrapping"
+    network_environment:
+      type: docker_compose
+    execution_environment:
+      - type: iterations
+        iterations: 3
+        parallel: false
+        aggregate_results: true
+        delay_between_iterations: 5
+    services:
+      ivy_server:
+        name: ivy_server
+        timeout: 280
+        implementation:
+          name: panther_ivy
+          type: TESTERS
+          test: quic_client_test_max
+        protocol:
+          name: quic
+          version: rfc9000
+          role: server
+        ports:
+          - "4443:4443"
+        generate_new_certificates: true
+
+      picoquic_client:
+        name: picoquic_client
+        timeout: 280
+        implementation:
+          name: picoquic
+          type: IUT
+        protocol:
+          name: quic
+          version: rfc9000
+          role: client
+          target: ivy_server
+        generate_new_certificates: true
+    steps:
+      # The wait step must outlast the tester's whole run (its service
+      # timeout) plus its in-container compile; under Docker Compose it ends
+      # as soon as the tester container exits. The 260 s beyond the 280 s run
+      # for the tester's compile is not measured.
+      wait: 540

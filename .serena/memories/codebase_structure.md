@@ -52,7 +52,7 @@ panther/
 │   │   └── management/          # Event manager
 │   ├── docker_builder/          # Docker orchestration
 │   │   ├── docker_builder.py    # Main builder
-│   │   ├── caching/             # Build caching
+│   │   ├── caching/             # Image list and image cache
 │   │   ├── plugin_mixin/        # Service manager mixin
 │   │   └── utils/               # Utilities
 │   ├── command_processor/       # Command generation

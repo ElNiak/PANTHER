@@ -2,9 +2,12 @@
 
 from typing import List, Optional
 
-from pydantic import Field, validator
+from pydantic import Field, field_validator
 
-from panther.config.core.models.environment import ExecutionEnvironmentConfig
+from panther.config.core.models.environment import (
+    ExecutionEnvironmentConfig,
+    base_output_format_counts_as_unset,
+)
 
 
 class HelgrindConfig(ExecutionEnvironmentConfig):
@@ -14,6 +17,10 @@ class HelgrindConfig(ExecutionEnvironmentConfig):
     data races, lock-order violations (potential deadlocks), and misuse of the
     POSIX threads API. Use when debugging concurrency issues in multithreaded
     services (e.g., Picoquic server with multiple connections).
+
+    The service runs under Valgrind within its run timeout (60 s by default),
+    typically many times slower than natively: raise the service's timeout for
+    a Valgrind run.
 
     Both Helgrind and Memcheck are Valgrind tools but serve different purposes:
     Memcheck finds memory errors; Helgrind finds threading errors. They share
@@ -27,12 +34,11 @@ class HelgrindConfig(ExecutionEnvironmentConfig):
         - Strace: Syscall tracing for I/O and synchronization analysis.
 
     Inherited fields from ``ExecutionEnvironmentConfig``:
-        - ``enabled``: Whether the plugin is enabled (default: True).
-        - ``collect_metrics``: Whether to collect metrics (default: True).
+        - ``enabled``: false leaves this entry out of its test at load (default: True).
 
     Example YAML::
 
-        execution_environments:
+        execution_environment:
           - type: helgrind
             history_level: full
             track_lockorders: true
@@ -56,7 +62,15 @@ class HelgrindConfig(ExecutionEnvironmentConfig):
         description=(
             "Output format for Helgrind reports. Options: 'text' "
             "(human-readable), 'xml' (machine-parseable). "
-            "Default: 'text'."
+            "Default: 'text'. With 'xml' Valgrind writes one file for "
+            "each process of the program, '<log>.<process number>.xml', and "
+            "the summary reads them all. It names a process that did not "
+            "finish, or that another program replaced, as in a system() "
+            "call, and does not call such a run clean. Valgrind ends a "
+            "process that a fork makes when it cannot create this file, for "
+            "example after the program has given up the right to write in "
+            "/app/logs. The summary then names that process, and does not "
+            "call the run clean either."
         ),
     )
 
@@ -121,17 +135,6 @@ class HelgrindConfig(ExecutionEnvironmentConfig):
         ),
     )
 
-    # -- Performance options --
-
-    cache_size: int = Field(
-        default=32,
-        description=(
-            "Size of the internal cache in MB. Larger values may "
-            "improve performance for programs with many memory "
-            "accesses. Default: 32."
-        ),
-    )
-
     # -- Filtering options --
 
     suppression_file: Optional[str] = Field(
@@ -193,6 +196,23 @@ class HelgrindConfig(ExecutionEnvironmentConfig):
         ),
     )
 
+    # -- Post-run analysis --
+
+    generate_detailed_analysis: bool = Field(
+        default=False,
+        description=(
+            "Add a post-run step that writes the detailed Helgrind report "
+            "(helgrind_detailed). Read from the text log, each error once: "
+            "each data race with the 10 lines after its first, each lock-order "
+            "error with the 15 lines after its first, and each thread API error "
+            "with the 5 lines after its first; this last section is cut at 50 "
+            "lines, its '--' separators between errors included; when that leaves "
+            "out a part of an error, it says so. With "
+            "output_format 'xml', read from the XML report: each data race, "
+            "lock-order and thread API error in whole. Default: False."
+        ),
+    )
+
     # -- Environment-specific fields --
 
     type: str = Field(default="helgrind", description="Execution environment type")
@@ -207,7 +227,14 @@ class HelgrindConfig(ExecutionEnvironmentConfig):
         ),
     )
 
-    @validator("output_format")
+    @field_validator("output_format", mode="before")
+    @classmethod
+    def saved_output_format(cls, v):
+        """Count the old saved default as not set."""
+        return base_output_format_counts_as_unset(cls, v)
+
+    @field_validator("output_format")
+    @classmethod
     def validate_output_format(cls, v):
         """Validate output format."""
         valid_formats = ["text", "xml"]
@@ -215,7 +242,8 @@ class HelgrindConfig(ExecutionEnvironmentConfig):
             raise ValueError(f"Output format must be one of {valid_formats}")
         return v
 
-    @validator("history_level")
+    @field_validator("history_level")
+    @classmethod
     def validate_history_level(cls, v):
         """Validate history level."""
         valid_levels = ["none", "approx", "full"]
@@ -223,7 +251,8 @@ class HelgrindConfig(ExecutionEnvironmentConfig):
             raise ValueError(f"History level must be one of {valid_levels}")
         return v
 
-    @validator("verbosity")
+    @field_validator("verbosity")
+    @classmethod
     def validate_verbosity(cls, v):
         """Validate verbosity level."""
         if not 0 <= v <= 3:

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# filepath: /Users/elniak/Documents/Project/PANTHER/tests/plugins/test_picoquic_service_manager.py
 
 import logging
 import os
@@ -35,21 +34,6 @@ class TestPicoquicServiceManager(unittest.TestCase):
 
         # Verify service_protocol is set correctly
         self.assertEqual(manager.service_protocol, "quic")
-
-    def test_get_service_name_method(self):
-        """Test that get_service_name method returns the correct value."""
-        # Get the actual method from the class
-        get_service_name_method = PicoquicServiceManager.get_service_name
-
-        # Create a mock instance with service_name already set
-        manager = MagicMock(spec=PicoquicServiceManager)
-        manager.service_name = "test_service"
-
-        # Call the actual method on our mock instance
-        result = get_service_name_method(manager)
-
-        # Verify get_service_name returns the correct value
-        self.assertEqual(result, "test_service")
 
 
 if __name__ == "__main__":

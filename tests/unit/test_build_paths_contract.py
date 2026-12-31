@@ -1,8 +1,9 @@
 """Where mkdocs reads from and writes to, and what may not put it back.
 
 The documentation pipeline writes its generated tree to ``docs_build/`` and
-``docs/`` is a tracked corpus, so ``mkdocs.yml`` has to say so: mkdocs' own
-default for ``docs_dir`` is ``docs``, which is precisely the corpus.
+``docs/`` is a corpus of plans, specs and reviews that no build can reproduce, so
+``mkdocs.yml`` has to say so: mkdocs' own default for ``docs_dir`` is ``docs``,
+which is precisely the corpus.
 
 Nothing downstream catches a mistake here. mkdocs' guard
 (``SiteDir.post_validation``, ``mkdocs/config/config_options.py:781``) rejects
@@ -44,15 +45,12 @@ try:  # Python 3.11 and later
 except ModuleNotFoundError:  # Python 3.10, where pytest itself pins tomli
     import tomli as tomllib
 
-import pytest
 import yaml
 
 import panther_builder
 from panther.cli.commands import docs
 from panther.cli.commands.build import clean
 from panther.tools import build_paths
-
-pytestmark = pytest.mark.unit
 
 REPO_ROOT = Path(panther_builder.__file__).resolve().parent
 
@@ -63,10 +61,18 @@ REPO_ROOT = Path(panther_builder.__file__).resolve().parent
 # assertions, not a second spelling of a shared value.
 CORPUS_DIR = "docs"
 
-# Names a plan or spec could plausibly carry. They are asserted on instead of
-# only the files that happen to exist today, because "no tracked name collides
-# with an ignore rule" is a property of the names people have reached for so
-# far and not of the rules.
+# The two folders of the corpus that stay out of git and on disk, each with the
+# ignore rule that names it. The names listed after them have to stay visible to
+# git.
+LOCAL_CORPUS_RULES = {
+    f"{CORPUS_DIR}/superpowers/plans/example.md": f"{CORPUS_DIR}/superpowers/",
+    f"{CORPUS_DIR}/reviews/example.md": f"{CORPUS_DIR}/reviews/",
+}
+
+# Names a note outside those two folders could plausibly carry. They are
+# asserted on instead of only the files that happen to exist today, because "no
+# tracked name collides with an ignore rule" is a property of the names people
+# have reached for so far and not of the rules.
 #
 # The tuple carries one entry per rule that had to be anchored to the
 # repository root, and the entry has to be a name the *unanchored* form would
@@ -77,14 +83,14 @@ CORPUS_DIR = "docs"
 # which ``coordination.md`` cannot exercise, so a file beneath one is listed as
 # well. Anything removed from here silently un-pins a rule.
 PLAUSIBLE_CORPUS_PATHS = (
-    f"{CORPUS_DIR}/superpowers/plans/2026-09-15-REVIEW.md",
+    f"{CORPUS_DIR}/plans/2026-09-15-REVIEW.md",
     f"{CORPUS_DIR}/research/2026-09-15-Threat_Report.md",
-    f"{CORPUS_DIR}/superpowers/plans/AUDIT-sp6.md",
+    f"{CORPUS_DIR}/plans/AUDIT-sp6.md",
     f"{CORPUS_DIR}/coordination.md",
-    f"{CORPUS_DIR}/superpowers/memory/notes.md",
+    f"{CORPUS_DIR}/memory/notes.md",
     f"{CORPUS_DIR}/build/notes.md",
     f"{CORPUS_DIR}/research/2026-09-15-notes.txt",
-    f"{CORPUS_DIR}/superpowers/plans/REVIEW.md",
+    f"{CORPUS_DIR}/plans/REVIEW.md",
     f"{CORPUS_DIR}/CROSS_REVIEW.md",
     f"{CORPUS_DIR}/ONBOARDING.md",
     f"{CORPUS_DIR}/coordination/notes.md",
@@ -411,23 +417,36 @@ def _declared_norecursedirs(path: Path) -> list[str] | None:
 
 
 def test_corpus_is_not_gitignored():
-    """No ignore rule may cover the tracked corpus.
+    """No ignore rule may cover the corpus directory or a file tracked in it.
 
     A single ``docs/`` rule used to, and it cost on both sides of the line:
     every plan and spec needed ``git add -f`` to commit, and any corpus file
     not yet committed was invisible to ``git status`` and destroyed outright
-    by ``git clean -fdx``.
+    by ``git clean -fdx``. The two folders kept out of git on purpose are the
+    next test's subject; a file tracked in one of them fails here.
     """
     # A synthetic path stands alongside the real ones so this can never pass
     # vacuously: on a checkout whose corpus is still empty — production
     # tracks nothing under it — the measured list alone would test nothing.
-    representative = f"{CORPUS_DIR}/superpowers/plans/2026-01-01-example.md"
+    representative = f"{CORPUS_DIR}/research/2026-01-01-example.md"
     ignored = _ignored_paths(representative, *_tracked_corpus_paths())
 
     assert not ignored, (
         "ignore rules match corpus files, which therefore need 'git add -f' "
         f"to commit and are deleted by 'git clean -fdx':\n{_format_ignored(ignored)}"
     )
+
+
+def test_the_local_corpus_folders_are_gitignored_by_name():
+    """The plans, specs and reviews stay out of git, each by its own rule.
+
+    The rule is compared as well as the verdict: a wider one, such as
+    ``docs/``, would ignore these two folders too, and the rest with them.
+    """
+    ignored = _ignored_paths(*LOCAL_CORPUS_RULES)
+
+    patterns = {path: rule.split(":", 2)[2] for path, rule in ignored.items()}
+    assert patterns == LOCAL_CORPUS_RULES
 
 
 def test_plausible_corpus_filenames_are_not_gitignored():
@@ -539,15 +558,12 @@ def test_pytest_does_not_recurse_into_generated_docs():
     A docs build leaves behind a copy of every Markdown file the project can
     produce, and collection walks whatever it finds on every run afterwards.
 
-    The root ``pytest.ini`` is asserted on by name because it is the only
-    configuration that can govern this at all: a root-level ``docs_build/`` is
+    The root ``pytest.ini`` is asserted on by name because it is the
+    configuration that governs this: a root-level ``docs_build/`` is
     reachable only from a run whose rootdir is the repository root, and such a
-    run reads that file. The same entry in ``tests/pytest.ini`` is inert —
-    its rootdir is ``tests/``, so collection never walks up to a sibling of
-    it — exactly as that file's long-standing ``docs`` entry is inert. The
-    loop then covers every other configuration that limits the walk, so a
-    file added later cannot quietly reintroduce one that descends into the
-    generated tree.
+    run reads that file. The loop then covers every other configuration that
+    limits the walk, so a file added later cannot quietly reintroduce one that
+    descends into the generated tree.
     """
     declaring = {
         path: patterns

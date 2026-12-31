@@ -21,10 +21,9 @@ Example:
 
         e1 = BaseEvent("test.started", EventType.TEST, "t1", {"k": "v"})
         e2 = BaseEvent("test.started", EventType.TEST, "t1", {"k": "v"})
-        assert e1.is_duplicate_of(e2)  # same content --> same UUID
+        assert e1.id == e2.id  # same content --> same UUID
 """
 
-import hashlib
 import uuid
 from abc import ABC
 from datetime import datetime
@@ -125,24 +124,23 @@ class BaseEvent(ABC):
         timestamps so identical logical events always match.
 
     Attributes:
-        id: Unique identifier -- UUID4 (legacy) or content-based UUID5.
+        id: Content-based UUID5 derived from ``content_signature``.
         name: Event name/identifier (e.g. ``"execution_started"``).
         entity_type: `EventType` enum member for domain partitioning.
         entity_id: Unique identifier of the entity this event relates to.
         timestamp: Event creation timestamp (``datetime.now()``).
         data: Additional event payload (mutable via ``add_data()``).
-        content_signature: Deterministic signature for duplicate detection,
-            or ``None`` when ``use_content_uuid=False``.
+        content_signature: Deterministic signature for duplicate detection.
 
     Example:
         Create an event and check deduplication::
 
             e1 = BaseEvent("test.started", EventType.TEST, "t1", {"k": "v"})
             e2 = BaseEvent("test.started", EventType.TEST, "t1", {"k": "v"})
-            assert e1.is_duplicate_of(e2)
+            assert e1.id == e2.id
 
             e1.add_data("extra", 42)   # mutates data, regenerates UUID
-            assert not e1.is_duplicate_of(e2)
+            assert e1.id != e2.id
     """
 
     def __init__(
@@ -151,7 +149,6 @@ class BaseEvent(ABC):
         entity_type: EventType,
         entity_id: str,
         data: Optional[Dict[str, Any]] = None,
-        use_content_uuid: bool = True,
     ):
         """Initialize a base event.
 
@@ -160,7 +157,6 @@ class BaseEvent(ABC):
             entity_type: Type of entity this event relates to
             entity_id: Unique identifier of the entity
             data: Additional event data
-            use_content_uuid: If True, generate deterministic UUID for duplicate detection
         """
         self.name = name
         self.entity_type = entity_type
@@ -169,20 +165,15 @@ class BaseEvent(ABC):
         self.data = data or {}
 
         # Generate UUID based on content for duplicate detection
-        if use_content_uuid:
-            # Create signature from event content (excluding timestamp)
-            signature = create_event_signature(
-                name=self.name,
-                entity_type=self.entity_type.value,
-                entity_id=self.entity_id,
-                data=self.data,
-            )
-            self.id = create_content_based_uuid(signature)
-            self.content_signature = signature
-        else:
-            # Fall back to random UUID (legacy behavior)
-            self.id = str(uuid.uuid4())
-            self.content_signature = None
+        # Create signature from event content (excluding timestamp)
+        signature = create_event_signature(
+            name=self.name,
+            entity_type=self.entity_type.value,
+            entity_id=self.entity_id,
+            data=self.data,
+        )
+        self.id = create_content_based_uuid(signature)
+        self.content_signature = signature
 
     def get_type(self) -> str:
         """Get the event type identifier string.
@@ -193,23 +184,10 @@ class BaseEvent(ABC):
         """
         return f"{self.entity_type.value}.{self.name}"
 
-    def get_entity_id(self) -> str:
-        """Get the entity identifier this event relates to."""
-        return self.entity_id
-
-    def get_timestamp(self) -> datetime:
-        """Get the event timestamp."""
-        return self.timestamp
-
-    def get_data(self) -> Dict[str, Any]:
-        """Get the event data."""
-        return self.data.copy()
-
     def add_data(self, key: str, value: Any) -> None:
         """Add additional data to the event.
 
-        Mutates ``self.data`` in place and regenerates the content-based UUID
-        (if content-based deduplication is enabled).
+        Mutates ``self.data`` in place and regenerates the content-based UUID.
 
         Args:
             key: Data key to add.
@@ -217,44 +195,15 @@ class BaseEvent(ABC):
         """
         self.data[key] = value
 
-        # If using content-based UUID, regenerate it after data changes
-        if hasattr(self, "content_signature") and self.content_signature is not None:
-            signature = create_event_signature(
-                name=self.name,
-                entity_type=self.entity_type.value,
-                entity_id=self.entity_id,
-                data=self.data,
-            )
-            self.id = create_content_based_uuid(signature)
-            self.content_signature = signature
-
-    def is_duplicate_of(self, other_event: "BaseEvent") -> bool:
-        """Check if this event is a duplicate of another event.
-
-        Args:
-            other_event: Another BaseEvent to compare with
-
-        Returns:
-            bool: True if events have the same content signature
-        """
-        if not isinstance(other_event, BaseEvent):
-            return False
-
-        # If both events use content-based UUIDs, compare them
-        if (
-            hasattr(self, "content_signature")
-            and self.content_signature
-            and hasattr(other_event, "content_signature")
-            and other_event.content_signature
-        ):
-            return self.content_signature == other_event.content_signature
-
-        # If both have same UUID (content-based), they're duplicates
-        return self.id == other_event.id
-
-    def get_content_signature(self) -> Optional[str]:
-        """Get the content signature for duplicate detection."""
-        return getattr(self, "content_signature", None)
+        # Regenerate the content-based UUID after data changes
+        signature = create_event_signature(
+            name=self.name,
+            entity_type=self.entity_type.value,
+            entity_id=self.entity_id,
+            data=self.data,
+        )
+        self.id = create_content_based_uuid(signature)
+        self.content_signature = signature
 
     def __str__(self) -> str:
         """Return human-readable string representation."""

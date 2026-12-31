@@ -3,6 +3,8 @@
 
 Ensures that module-level docstrings exist in __init__.py files
 across the panther package. Used in CI to maintain documentation quality.
+It scans the working tree, so untracked and ignored __init__.py files under
+the package count.
 """
 
 import ast
@@ -36,6 +38,8 @@ def check_docstring_coverage(package_dir: str = "panther", threshold: float = 0.
             docstring = ast.get_docstring(tree)
             if not docstring or len(docstring.strip()) < 10:
                 missing.append(str(init_file))
+        # Python < 3.12 raises ValueError on a NUL byte: the run ends in a
+        # traceback and fails.
         except (SyntaxError, UnicodeDecodeError):
             missing.append(str(init_file))
 

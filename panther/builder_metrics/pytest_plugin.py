@@ -102,7 +102,7 @@ class PantherMetricsPlugin:
             if coverage_file.exists():
                 try:
                     return self._parse_coverage_xml(coverage_file)
-                except Exception:
+                except OSError:
                     continue
 
         # Try to get from pytest-cov plugin if available

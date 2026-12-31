@@ -26,7 +26,7 @@ from panther.config.core.models.service import (
 from panther.plugins.services.base.python_quic_base import PythonQUICServiceManager
 from panther.plugins.services.base.quic_service_base import BaseQUICServiceManager
 
-pytestmark = [pytest.mark.unit, pytest.mark.python_quic]
+pytestmark = [pytest.mark.python_quic]
 
 
 # ---------------------------------------------------------------------------
@@ -86,19 +86,10 @@ class ConcretePythonQUIC(PythonQUICServiceManager):
         return "test_quic_module"
 
     def _get_server_specific_args(self, **kwargs) -> List[str]:
-        args: List[str] = []
-        if kwargs.get("bind_address"):
-            args.extend(["--bind", kwargs["bind_address"]])
-        return args
+        return []
 
     def _get_client_specific_args(self, **kwargs) -> List[str]:
-        args: List[str] = []
-        if kwargs.get("request_path"):
-            args.extend(["--path", kwargs["request_path"]])
-        return args
-
-    def generate_deployment_commands(self, **kwargs) -> str:
-        return f"python -m {self._get_python_module()} --server --port 4443"
+        return []
 
     def _do_prepare(self, plugin_manager=None):
         pass
@@ -288,185 +279,6 @@ class TestExtractCommonParams:
 
 
 # ===================================================================
-# TestBuildServerArgs
-# ===================================================================
-
-
-class TestBuildServerArgs:
-    """Test _build_server_args method."""
-
-    def test_default_server_args(self, python_quic_manager):
-        params = python_quic_manager._extract_common_params()
-        args = python_quic_manager._build_server_args(params)
-        # Default params include cert_file, key_file, port
-        assert "-c" in args
-        assert "/opt/certs/cert.pem" in args
-        assert "-k" in args
-        assert "/opt/certs/key.pem" in args
-        assert "-p" in args
-        assert "4443" in args
-
-    def test_with_log_file(self, python_quic_manager):
-        params = python_quic_manager._extract_common_params(log_file="/logs/server.log")
-        args = python_quic_manager._build_server_args(params)
-        assert "-l" in args
-        assert "/logs/server.log" in args
-
-    def test_custom_port(self, python_quic_manager):
-        params = python_quic_manager._extract_common_params(port=8443)
-        args = python_quic_manager._build_server_args(params)
-        assert "8443" in args
-
-
-# ===================================================================
-# TestBuildClientArgs
-# ===================================================================
-
-
-class TestBuildClientArgs:
-    """Test _build_client_args method."""
-
-    def test_default_client_args(self, python_quic_manager):
-        params = python_quic_manager._extract_common_params()
-        args = python_quic_manager._build_client_args(params)
-        # Client args include host and port as positional, plus version
-        assert "localhost" in args
-        assert "4443" in args
-        # Version mapping: rfc9000 -> "1"
-        assert "-v" in args
-        assert "1" in args
-
-    def test_custom_host_port(self, python_quic_manager):
-        params = python_quic_manager._extract_common_params(
-            host="example.com", port=443
-        )
-        args = python_quic_manager._build_client_args(params)
-        assert "example.com" in args
-        assert "443" in args
-
-    def test_with_log_file(self, python_quic_manager):
-        params = python_quic_manager._extract_common_params(log_file="/logs/client.log")
-        args = python_quic_manager._build_client_args(params)
-        assert "-l" in args
-        assert "/logs/client.log" in args
-
-
-# ===================================================================
-# TestMapVersion
-# ===================================================================
-
-
-class TestMapVersion:
-    """Test _map_version method."""
-
-    def test_rfc9000(self, python_quic_manager):
-        assert python_quic_manager._map_version("rfc9000") == "1"
-
-    def test_draft29(self, python_quic_manager):
-        assert python_quic_manager._map_version("draft29") == "ff00001d"
-
-    def test_draft27(self, python_quic_manager):
-        assert python_quic_manager._map_version("draft27") == "ff00001b"
-
-    def test_unknown_version_defaults_to_1(self, python_quic_manager):
-        assert python_quic_manager._map_version("unknown_v") == "1"
-
-    def test_version_enum_format(self, python_quic_manager):
-        """Handles 'VersionEnum.rfc9000' format."""
-        assert python_quic_manager._map_version("VersionEnum.rfc9000") == "1"
-
-    def test_version_enum_numeric_format(self, python_quic_manager):
-        """Handles '<VersionEnum.rfc9000: 1>' format."""
-        assert python_quic_manager._map_version("<VersionEnum.rfc9000: 1>") == "1"
-
-
-# ===================================================================
-# TestGenerateRunCommand
-# ===================================================================
-
-
-class TestGenerateRunCommand:
-    """Test generate_run_command method with real shlex quoting."""
-
-    def test_server_command_defaults(self, python_quic_manager):
-        """Server command includes binary path and default args."""
-        cmd = python_quic_manager.generate_run_command(role="server")
-        # The real generate_run_command uses shlex.quote on all parts.
-        # Binary "python -m test_quic_module" gets split by space handling.
-        assert "python" in cmd
-        assert "test_quic_module" in cmd
-        # Default cert/key/port args
-        assert "-c" in cmd
-        assert "-k" in cmd
-        assert "-p" in cmd
-
-    def test_server_command_custom_port(self, python_quic_manager):
-        cmd = python_quic_manager.generate_run_command(role="server", port=8443)
-        assert "8443" in cmd
-
-    def test_server_command_with_custom_certs(self, python_quic_manager):
-        cmd = python_quic_manager.generate_run_command(
-            role="server",
-            cert_file="/custom/cert.pem",
-            key_file="/custom/key.pem",
-        )
-        assert "/custom/cert.pem" in cmd
-        assert "/custom/key.pem" in cmd
-
-    def test_server_command_with_specific_args(self, python_quic_manager):
-        """Implementation-specific args from _get_server_specific_args."""
-        cmd = python_quic_manager.generate_run_command(
-            role="server", bind_address="0.0.0.0"
-        )
-        assert "--bind" in cmd
-        assert "0.0.0.0" in cmd
-
-    def test_client_command_defaults(self, python_quic_manager):
-        cmd = python_quic_manager.generate_run_command(role="client")
-        assert "python" in cmd
-        assert "test_quic_module" in cmd
-        assert "localhost" in cmd
-        assert "4443" in cmd
-
-    def test_client_command_custom_host(self, python_quic_manager):
-        cmd = python_quic_manager.generate_run_command(
-            role="client", host="example.com", port=443
-        )
-        assert "example.com" in cmd
-        assert "443" in cmd
-
-    def test_client_command_with_specific_args(self, python_quic_manager):
-        cmd = python_quic_manager.generate_run_command(
-            role="client", request_path="/api/data"
-        )
-        assert "--path" in cmd
-        assert "/api/data" in cmd
-
-    def test_default_role_is_client(self, python_quic_manager):
-        """If no role specified, defaults to client."""
-        cmd = python_quic_manager.generate_run_command()
-        # Client args include host/port positional
-        assert "localhost" in cmd
-        assert "4443" in cmd
-
-    def test_command_uses_shlex_quoting(self, python_quic_manager):
-        """The real implementation applies shlex.quote to all parts."""
-        cmd = python_quic_manager.generate_run_command(role="server")
-        # shlex.quote wraps arguments -- at minimum the command is a string
-        assert isinstance(cmd, str)
-        # No bare semicolons or pipes (injection safety)
-        assert ";" not in cmd
-        assert "|" not in cmd
-
-    def test_server_command_with_log_file(self, python_quic_manager):
-        cmd = python_quic_manager.generate_run_command(
-            role="server", log_file="/logs/quic.log"
-        )
-        assert "-l" in cmd
-        assert "/logs/quic.log" in cmd
-
-
-# ===================================================================
 # TestBuildPythonEnvVars
 # ===================================================================
 
@@ -490,25 +302,6 @@ class TestBuildPythonEnvVars:
         params = python_quic_manager._extract_common_params(python_path="/custom/lib")
         env = python_quic_manager._build_python_env_vars(params)
         assert env["PYTHONPATH"] == "/custom/lib"
-
-
-# ===================================================================
-# TestGenerateCompileCommand
-# ===================================================================
-
-
-class TestGenerateCompileCommand:
-    """Test generate_compile_command for Python implementations."""
-
-    def test_python_compile_command(self, python_quic_manager):
-        """Python implementations use pip install instead of compilation."""
-        cmd = python_quic_manager.generate_compile_command()
-        assert "pip install -r requirements.txt" in cmd
-        assert "|| true" in cmd
-
-    def test_compile_command_is_string(self, python_quic_manager):
-        cmd = python_quic_manager.generate_compile_command()
-        assert isinstance(cmd, str)
 
 
 # ===================================================================
@@ -545,141 +338,12 @@ class TestGetSupportedFeatures:
 
 
 # ===================================================================
-# TestPrePostCompileCommands
-# ===================================================================
-
-
-class TestPrePostCommands:
-    """Test pre/post compile and run commands."""
-
-    def test_pre_compile_default_empty(self, python_quic_manager):
-        assert python_quic_manager.generate_pre_compile_command() == ""
-
-    def test_post_compile_default_empty(self, python_quic_manager):
-        assert python_quic_manager.generate_post_compile_command() == ""
-
-    def test_post_run_default_empty(self, python_quic_manager):
-        assert python_quic_manager.generate_post_run_command() == ""
-
-
-# ===================================================================
-# TestValidateConfiguration
-# ===================================================================
-
-
-class TestValidateConfiguration:
-    """Test validate_configuration method."""
-
-    def test_valid_server_config(self, python_quic_manager):
-        errors = python_quic_manager.validate_configuration(
-            role="server", port=4443, version="rfc9000"
-        )
-        assert errors == []
-
-    def test_valid_client_config(self, python_quic_manager):
-        errors = python_quic_manager.validate_configuration(
-            role="client", port=443, version="rfc9000"
-        )
-        assert errors == []
-
-    def test_invalid_role(self, python_quic_manager):
-        errors = python_quic_manager.validate_configuration(role="observer", port=4443)
-        assert any("Invalid role" in e for e in errors)
-
-    def test_invalid_port_zero(self, python_quic_manager):
-        errors = python_quic_manager.validate_configuration(role="server", port=0)
-        assert any("Invalid port" in e for e in errors)
-
-    def test_invalid_port_too_high(self, python_quic_manager):
-        errors = python_quic_manager.validate_configuration(role="server", port=70000)
-        assert any("Invalid port" in e for e in errors)
-
-    def test_unsupported_version(self, python_quic_manager):
-        errors = python_quic_manager.validate_configuration(
-            role="server", version="draft99"
-        )
-        assert any("Unsupported version" in e for e in errors)
-
-    def test_multiple_errors(self, python_quic_manager):
-        errors = python_quic_manager.validate_configuration(
-            role="invalid", port=-1, version="draft99"
-        )
-        assert len(errors) >= 2
-
-
-# ===================================================================
-# TestDeploymentCommands
-# ===================================================================
-
-
-class TestDeploymentCommands:
-    """Test deployment command generation (concrete implementation)."""
-
-    def test_deployment_command(self, python_quic_manager):
-        cmd = python_quic_manager.generate_deployment_commands()
-        assert "python -m test_quic_module" in cmd
-        assert "--server" in cmd
-        assert "--port 4443" in cmd
-
-
-# ===================================================================
 # TestIntegrationScenarios
 # ===================================================================
 
 
 class TestIntegrationScenarios:
     """End-to-end scenarios combining multiple real methods."""
-
-    def test_full_server_command_generation(self, python_quic_manager):
-        """Generate a full server command and verify all parts."""
-        cmd = python_quic_manager.generate_run_command(
-            role="server",
-            port=8443,
-            cert_file="/app/certs/server.crt",
-            key_file="/app/certs/server.key",
-            bind_address="0.0.0.0",
-            log_file="/logs/server.log",
-        )
-        assert "python" in cmd
-        assert "test_quic_module" in cmd
-        assert "8443" in cmd
-        assert "/app/certs/server.crt" in cmd
-        assert "/app/certs/server.key" in cmd
-        assert "--bind" in cmd
-        assert "0.0.0.0" in cmd
-        assert "/logs/server.log" in cmd
-
-    def test_full_client_command_generation(self, python_quic_manager):
-        """Generate a full client command and verify all parts."""
-        cmd = python_quic_manager.generate_run_command(
-            role="client",
-            host="quic.example.com",
-            port=443,
-            request_path="/api/test",
-            log_file="/logs/client.log",
-        )
-        assert "python" in cmd
-        assert "test_quic_module" in cmd
-        assert "quic.example.com" in cmd
-        assert "443" in cmd
-        assert "--path" in cmd
-        assert "/api/test" in cmd
-        assert "/logs/client.log" in cmd
-
-    def test_env_vars_and_command_together(self, python_quic_manager):
-        """Verify that env vars and commands are independently generated."""
-        params = python_quic_manager._extract_common_params(
-            asyncio_debug=True, python_path="/custom/path"
-        )
-        env = python_quic_manager._build_python_env_vars(params)
-        cmd = python_quic_manager.generate_run_command(role="server")
-
-        # env vars
-        assert env["PYTHONASYNCIODEBUG"] == "1"
-        assert env["PYTHONPATH"] == "/custom/path"
-        # command is still generated independently
-        assert isinstance(cmd, str)
-        assert "python" in cmd
 
     def test_features_include_both_base_and_python(self, python_quic_manager):
         """Supported features merge base QUIC and Python-specific flags."""
@@ -693,17 +357,6 @@ class TestIntegrationScenarios:
         assert features["async"] is True
         assert features["asyncio"] is True
         assert features["python"] is True
-
-    def test_validate_then_generate(self, python_quic_manager):
-        """Validate config, then generate command if valid."""
-        errors = python_quic_manager.validate_configuration(
-            role="server", port=4443, version="rfc9000"
-        )
-        assert errors == []
-
-        cmd = python_quic_manager.generate_run_command(role="server", port=4443)
-        assert isinstance(cmd, str)
-        assert "4443" in cmd
 
 
 # ===================================================================

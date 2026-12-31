@@ -5,6 +5,7 @@ handling flat copies, hierarchy copies, non-doc link stripping, and
 Ivy-to-Markdown conversion.
 """
 
+import html
 import re
 from pathlib import Path
 
@@ -46,14 +47,44 @@ _INLINE_CODE_RE = re.compile(r"(?<!`)(`[^`\n]+?`)(?!`)")
 _MD_LINK_BRACKET_RE = re.compile(r"!?\[([^\]]*)\]\([^)]+\)")
 _ALL_BRACKET_RE = re.compile(r"\[([^\]]+)\]")
 
+# The run of backticks or tildes that opens or closes a fenced code block.
+_FENCE_RE = re.compile(r"`{3,}|~{3,}")
 
-def read_md_as_utf8(src):
-    """Read a markdown file, decoding to UTF-8."""
+
+# Windows-1252 leaves five bytes undefined. Decoded with "surrogateescape",
+# each comes back as the lone surrogate U+DC00 + byte; this table turns that
+# surrogate into the latin-1 character for the same byte.
+_CP1252_UNDEFINED_AS_LATIN1 = {
+    0xDC00 + byte: byte for byte in (0x81, 0x8D, 0x8F, 0x90, 0x9D)
+}
+
+
+def read_md_as_utf8(src, on_fallback=None):
+    """Read a markdown file as text, whatever its byte encoding.
+
+    UTF-8 is tried first; a byte-order mark at its start is left out of the
+    text. A file that is not UTF-8 is read as Windows-1252, which keeps curly
+    quotes, dashes and apostrophes. Windows-1252 leaves five bytes undefined
+    (0x81, 0x8D, 0x8F, 0x90 and 0x9D); each of those is read alone as latin-1
+    reads it, so one stray byte costs the rest of the file none of its
+    punctuation, and every file decodes.
+
+    Args:
+        src: Path of the markdown file.
+        on_fallback: Called with ``src`` when the file is not UTF-8, so that
+            the caller can name it; None calls nothing.
+
+    Returns:
+        The file's text.
+    """
     raw = src.read_bytes()
     try:
-        return raw.decode("utf-8")
+        return raw.decode("utf-8-sig")
     except UnicodeDecodeError:
-        return raw.decode("latin-1")
+        text = raw.decode("cp1252", errors="surrogateescape")
+    if on_fallback is not None:
+        on_fallback(src)
+    return text.translate(_CP1252_UNDEFINED_AS_LATIN1)
 
 
 def strip_non_doc_links(text):
@@ -94,8 +125,12 @@ def strip_non_doc_links(text):
 
 
 def _inline_to_html(m):
-    """Convert a backtick inline code span to an HTML <code> tag."""
-    content = m.group(1)[1:-1]
+    """Convert a backtick inline code span to an HTML <code> tag.
+
+    The span's ``<``, ``>`` and ``&`` are escaped: a browser reads them as HTML
+    inside the tag, where the backticks had made them plain text.
+    """
+    content = html.escape(m.group(1)[1:-1], quote=False)
     return f"<code>{content}</code>"
 
 
@@ -121,17 +156,27 @@ def escape_autorefs(text):
     1. Backtick inline code (e.g. ``range``) -> ``<code>range</code>``
     2. Bare square brackets (e.g. ``[packet_number]``) -> ``\\[packet_number\\]``
 
-    Both are only applied outside of fenced code blocks.
+    Both are only applied outside of fenced code blocks. Three or more
+    backticks or tildes at the start of a line open one; a line that starts
+    with the same character, at least as many times, closes it.
+
+    Args:
+        text: The page's markdown.
+
+    Returns:
+        The markdown with those patterns escaped.
     """
-    in_fence = False
+    fence = None
     lines = text.split("\n")
     result = []
     for line in lines:
-        stripped = line.strip()
-        if stripped.startswith("```"):
-            in_fence = not in_fence
+        run = _FENCE_RE.match(line.strip())
+        if fence is not None:
+            if run and run.group().startswith(fence):
+                fence = None
             result.append(line)
-        elif in_fence:
+        elif run:
+            fence = run.group()
             result.append(line)
         else:
             line = _INLINE_CODE_RE.sub(_inline_to_html, line)
@@ -197,7 +242,13 @@ def rewrite_links_flat(text, source_rel_path, build_dict, project_root):
 
 
 def copy_md_rewriting_links(
-    src, dst, *, source_rel=None, build_dict=None, project_root=None
+    src,
+    dst,
+    *,
+    source_rel=None,
+    build_dict=None,
+    project_root=None,
+    on_fallback=None,
 ):
     """Copy markdown file with link rewriting.
 
@@ -207,8 +258,17 @@ def copy_md_rewriting_links(
 
     GitHub-style callouts (``> [!NOTE]``) are converted to MkDocs
     admonitions (``!!! note``) automatically.
+
+    Args:
+        src: The markdown file to read.
+        dst: Where the copy is written, as UTF-8.
+        source_rel: The source's path relative to ``project_root``.
+        build_dict: Each flat copy's source with its destination.
+        project_root: The checkout's directory.
+        on_fallback: Called with ``src`` when the file is not UTF-8, as
+            ``read_md_as_utf8`` does.
     """
-    text = read_md_as_utf8(src)
+    text = read_md_as_utf8(src, on_fallback)
     if source_rel is not None and build_dict is not None and project_root is not None:
         text = rewrite_links_flat(text, source_rel, build_dict, project_root)
     else:

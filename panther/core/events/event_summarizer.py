@@ -2,8 +2,8 @@
 
 Provides `EventSummarizer`, a utility that classifies events by
 importance level and produces concise summaries suitable for logging.
-High-frequency, low-importance events (e.g. ``step.progress``,
-``metrics.collected``) can be batched to reduce noise.
+High-frequency, low-importance events (e.g. ``step.progress``) can be
+batched to reduce noise.
 
 Example:
     Filter events before logging::
@@ -18,19 +18,20 @@ Example:
 """
 
 from dataclasses import dataclass
-from datetime import datetime
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict
 
 
 class EventImportance(Enum):
     """Event importance levels for filtering and log routing.
 
     Members:
-        LOW: Routine events (step progress, metrics collected, plugin loaded).
-        MEDIUM: Notable events (service started, environment ready).
-        HIGH: Important events (experiment started, service error).
-        CRITICAL: Must-see events (experiment failed, service crashed).
+        LOW: Routine events (step progress, a step or a Docker build started).
+        MEDIUM: Notable events (service started, environment ready); an event
+            type ``IMPORTANT_EVENT_TYPES`` does not list counts as MEDIUM.
+        HIGH: Important events (test completed, experiment completed, service
+            error).
+        CRITICAL: Must-see events (test failed, experiment failed).
     """
 
     LOW = 1
@@ -67,7 +68,6 @@ class EventSummarizer:
 
     IMPORTANT_EVENT_TYPES = {
         # Experiment events
-        "experiment.started": EventImportance.HIGH,
         "experiment.completed": EventImportance.HIGH,
         "experiment.failed": EventImportance.CRITICAL,
         "experiment.phase_changed": EventImportance.MEDIUM,
@@ -91,8 +91,6 @@ class EventSummarizer:
         "service.destroyed": EventImportance.LOW,
         "service.health_check_passed": EventImportance.LOW,
         "service.health_check_failed": EventImportance.HIGH,
-        "service.teardown_started": EventImportance.LOW,
-        "service.teardown_completed": EventImportance.MEDIUM,
         # Command events
         "command.generated": EventImportance.LOW,
         "command.executed": EventImportance.LOW,
@@ -183,15 +181,24 @@ class EventSummarizer:
         step_name = event_data.get("step_name", "unknown")
 
         if event_type == "step.progress":
+            # A progress event made without a percentage carries None, which
+            # shows no percentage; so does any value that does not format as a
+            # number, such as a text percentage
             progress = event_data.get("progress_percentage", 0)
+            try:
+                progress_text = f"{progress:.1f}%"
+            except (TypeError, ValueError):
+                progress_text = None
             message = event_data.get("progress_message", "")
-            summary = f"{step_name} progress: {progress:.1f}%"
+            summary = f"{step_name} progress"
+            if progress_text is not None:
+                summary += f": {progress_text}"
             if message:
                 summary += f" - {message}"
 
             details = {
                 "step_name": step_name,
-                "progress": f"{progress:.1f}%",
+                "progress": progress_text,
                 "test_case": event_data.get("test_case_id"),
             }
         elif event_type == "step.execution_started":
@@ -220,17 +227,35 @@ class EventSummarizer:
         """Summarize experiment events."""
         experiment_id = event_data.get("experiment_id", "unknown")
 
-        if event_type == "experiment.started":
+        if event_type == "experiment.execution_started":
             summary = f"Experiment started: {experiment_id}"
             details = {"experiment_id": experiment_id}
         elif event_type == "experiment.completed":
-            duration = event_data.get("duration")
+            # ExperimentCompletedEvent keeps the run's counts and duration in
+            # its summary
+            run = event_data.get("summary") or {}
+            total = run.get("total")
+            passed = run.get("successful")
+            duration = run.get("duration_seconds")
             summary = f"Experiment completed: {experiment_id}"
+            if total is not None and passed is not None:
+                summary += f" - {passed} of {total} tests passed"
             if duration:
                 summary += f" in {duration:.2f}s"
-            details = {"experiment_id": experiment_id, "duration": duration}
+                # Rounded as the text is, for the line's structured suffix
+                duration = round(duration, 2)
+            details = {
+                "experiment_id": experiment_id,
+                "total": total,
+                "successful": passed,
+                "failed": run.get("failed"),
+                "duration": duration,
+            }
         elif event_type == "experiment.failed":
-            reason = event_data.get("failure_reason", "Unknown")
+            # ExperimentFailedEvent stores its reason as error_message
+            reason = event_data.get("error_message") or event_data.get(
+                "failure_reason", "Unknown"
+            )
             summary = f"Experiment failed: {experiment_id} - {reason}"
             details = {"experiment_id": experiment_id, "failure_reason": reason}
         else:
@@ -250,11 +275,15 @@ class EventSummarizer:
             summary = f"Test started: {test_name}"
             details = {"test_name": test_name}
         elif event_type == "test.completed":
-            passed = event_data.get("passed", False)
-            summary = f"Test {'passed' if passed else 'failed'}: {test_name}"
-            details = {"test_name": test_name, "passed": passed}
+            # TestCompletedEvent is emitted only for a test that passed; a
+            # failed test emits TestFailedEvent ("test.failed") instead.
+            summary = f"Test passed: {test_name}"
+            details = {"test_name": test_name, "passed": True}
         elif event_type == "test.failed":
-            reason = event_data.get("failure_reason", "Unknown")
+            # TestFailedEvent stores its reason as error_message
+            reason = event_data.get("error_message") or event_data.get(
+                "failure_reason", "Unknown"
+            )
             summary = f"Test failed: {test_name} - {reason}"
             details = {"test_name": test_name, "failure_reason": reason}
         else:
@@ -340,6 +369,15 @@ class EventSummarizer:
         elif event_type == "environment.ready":
             summary = f"Environment ready: {env_name}"
             details = {"environment_name": env_name}
+        elif event_type in ("environment.setup_failed", "environment.teardown_failed"):
+            step = "setup" if event_type == "environment.setup_failed" else "teardown"
+            error = event_data.get("error_message") or "no error message"
+            error_type = (event_data.get("error_details") or {}).get("error_type")
+            summary = f"Environment {step} failed: {env_name} - {error}"
+            details = {"environment_name": env_name, "error": error}
+            if error_type:
+                summary += f" (type: {error_type})"
+                details["error_type"] = error_type
         else:
             summary = f"Environment {event_type}: {env_name}"
             details = {"environment_name": env_name}

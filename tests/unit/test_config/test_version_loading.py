@@ -7,8 +7,6 @@ import yaml
 
 from panther.config.core.models.service import ServiceConfig, VersionBase
 
-pytestmark = [pytest.mark.unit]
-
 
 class DummyVersion(VersionBase):
     """Test version class with defaults."""

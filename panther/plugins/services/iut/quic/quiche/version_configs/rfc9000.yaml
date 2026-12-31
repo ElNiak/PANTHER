@@ -1,82 +1,35 @@
 # TODO - the template should be defined in the plugin protocols
 
 version: "rfc9000"
+# quiche at this commit; both Dockerfiles check it out and build its apps
+# package's two binaries (cargo's dev profile, into target/debug/).
 commit: "4bda0917dd5aa535f39214063ee85c2cad00ceb2"
-server:
-  initial_version: "00000001"
-  protocol:
-    alpn:
-      param: ""
-      value: "" # ALPN is omitted as it is handled dynamically
-    additional_parameters: "--no-grease --no-retry"
-  binary:
-    dir: "/opt/quiche/"
-    name: "cargo run --bin quiche-server -- --root ."
-  network:
-    interface:
-      param: ""
-      value: ""
-    port: 4443
-    destination:
-      param: "--listen"
-      value: "10.0.0.1"
-  certificates:
-    cert:
-      param: "--cert"
-      file: "/opt/certs/cert.pem"
-      local_file: "config/certs/cert.pem"
-    key:
-      param: "--key"
-      file: "/opt/certs/key.pem"
-      local_file: "config/certs/key.pem"
-    root_cert:
-      param: ""
-      file: ""
-  ticket_file:
-    param: ""
-    file: ""
-  logging:
-    log_path: "/app/logs/artifacts/server.log"
-    err_path: "/app/logs/artifacts/server.err.log"
-    qlog:
-      param: "--dump-packets"
-      path: "/app/logs/artifacts/server.qlog"
 
-client:
-  initial_version: "00000001"
+# quiche-server listens on network.host and network.port (--listen), loads
+# the certificate and key the compose environment mounts, and serves the
+# configuration's root (/var/www by default, where the image writes
+# index.html). --no-retry turns off its stateless Retry and --no-grease its
+# GREASE values. It offers the ALPNs of HTTP/0.9 (hq-interop, which the Ivy
+# QUIC tester offers) and of HTTP/3.
+server:
   protocol:
-    alpn:
-      param: ""
-      value: "" # ALPN is omitted as it is handled dynamically
-    additional_parameters: "--dump-json --no-verify --body / -n 5"
+    additional_parameters: "--no-retry --no-grease"
   binary:
-    dir: "/opt/quiche/"
-    name: "cargo run --bin quiche-client --"
+    dir: "/opt/quiche"
+    name: "target/debug/quiche-server"
   network:
-    interface:
-      param: ""
-      value: ""
+    host: "0.0.0.0"
     port: 4443
-    destination:
-      param: ""
-      value: "11.0.0.1"
-  certificates:
-    cert:
-      param: ""
-      file: ""
-    key:
-      param: "--session-file"
-      file: "/opt/certs/cert.pem"
-      local_file: "config/certs/cert.pem"
-    root_cert:
-      param: ""
-      file: ""
-  ticket_file:
-    param: ""
-    file: ""
-  logging:
-    log_path: "" # Logging parameters are not provided in the .ini file
-    err_path: "" # Error logging is not explicitly handled
-    qlog:
-      param: ""
-      path: ""
+
+# quiche-client requests /index.html from the service's protocol.target.
+# --wire-version 00000001 asks for QUIC version 1 (its default, babababa,
+# forces version negotiation); --no-verify skips the certificate check;
+# --dump-json prints the responses as JSON; -n 5 sends five requests.
+client:
+  protocol:
+    additional_parameters: "--wire-version 00000001 --no-verify --dump-json -n 5"
+  binary:
+    dir: "/opt/quiche"
+    name: "target/debug/quiche-client"
+  network:
+    port: 4443

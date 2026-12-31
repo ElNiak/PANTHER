@@ -1,16 +1,19 @@
-# QUIC(k) Start — Your First Experiment in ≈10(30) min 🚀
+# QUIC(k) Start — Your First Experiment 🚀
 
-This guide shows how to install **PANTHER** with the new enhanced Click CLI, spin up a simple
-**client ↔ server experiment**, and inspect the results using modern command-line tools.
+This guide shows how to run a simple **client ↔ server experiment** with **PANTHER** and
+inspect the results. First install PANTHER from a clone, in editable mode (Option B of the
+[Installation Guide](INSTALL.md)), and run the commands below from the root of that clone: the PyPI package
+holds neither the `experiment-config/` folder nor the sources of the Ivy tester's image, which the second
+test needs.
 
 We use **QUIC** as a concrete example because multiple ready-made QUIC
 implementations ship with PANTHER, **yet the exact same steps apply to
-MiniP, HTTP/3, a custom protocol plugin, or any future protocol you add**.
+MiniP, BGP, a custom protocol plugin, or any future protocol you add**.
 
 > [!NOTE]
 > "System Requirements"
-> **Target platform:** Linux (x86-64) or Mac with Docker >= 27
-> **Estimated time (the first time):** ≈ 10 minutes if you do not use Ivy tester and ≈ 30 minutes (due to containers building times of implementation), then around 2 minutes. Ivy is very long to compile and depend on your computer.
+> **Target platform:** Linux (x86-64) or Mac with Docker >= 27 (and Docker Buildx >= 0.17.0 for Buildx builds)
+> **Estimated time (the first time):** about 10 minutes without the Ivy tester and about 30 minutes with it, depending on your computer. Most of it is the building of the container images; the Ivy tester's takes the longest.
 
 ---
 
@@ -32,7 +35,7 @@ paths:
 
 # Docker container settings
 docker:
-  build_docker_image: true  # Build fresh containers (set false for faster reruns)
+  force_build_docker_image: true  # Rebuild images even when they exist (false reuses them for faster reruns)
 
 # Tests define what protocols and implementations to run
 tests:
@@ -61,10 +64,10 @@ tests:
     steps:
       wait: 15              # Run test for 15 seconds
   - name: "QUIC Connection Tested (PicoQUIC)"
-    description: "My second experiement"
+    description: "My second experiment"
     network_environment:
       type: docker_compose
-    execution_environment: # strace
+    execution_environment: # strace traces the IUT, not the tester
       - type: strace
     services:
       server:
@@ -91,7 +94,7 @@ tests:
           role: client
           target: server
     steps:
-      wait: 100
+      wait: 400
 ```
 
 ---
@@ -99,32 +102,41 @@ tests:
 ## 2 — Run the Experiment
 
 
-> [!WARNING]
->  "Docker Buildkit"
-> You SHOULD disable buildkit (experimental) in the config files:
-> ```yaml
-> docker:
->   force_build_docker_image: true
->   log_docker_image_build: true  # Enable Docker build log files
->   use_buildx: false
-> ```
+> [!NOTE]
+>  "Docker Buildx"
+> PANTHER builds this guide's images with Docker Buildx by default, which must be version 0.17.0 or later
+> (`docker buildx version` prints yours). Keep that default: the Ivy tester's image is built with
+> Buildx even when a configuration sets `docker.use_buildx: false`.
 
 
-With the  CLI, experiment execution is more intuitive and provides better feedback (*In Progress*):
+Run the experiment with the `panther` command:
 
 ```bash
 # Preview what will happen (optional dry run) without building images and running them.
-panther --debug run --config quic_demo.yaml --dry-run
+panther --debug run --config experiment-config/protocols/quic/quic_demo_quickstart.yaml --dry-run
 
-panther run --config quic_demo.yaml --dry-run --verbose
+panther run --config experiment-config/protocols/quic/quic_demo_quickstart.yaml --dry-run --verbose
 
-# Run the actual experiment with metrics
-panther --debug run --config quic_demo.yaml --verbose
+# Run the actual experiment
+panther --debug run --config experiment-config/protocols/quic/quic_demo_quickstart.yaml --verbose
 ```
 
-PANTHER validates the YAML, builds images if absent, launches the two
-containers under Docker Compose, runs the handshake for 15 s, and writes
-results to `outputs/`.
+PANTHER validates the YAML, then runs the two tests one after the other under
+Docker Compose. The run builds the images of its tests, even if an earlier run
+left them; an image that both tests use is built once. Each test starts its two
+containers. The first test then waits at most 15 s, the second until its tester
+ends, at most 400 s. The results go to `outputs/`.
+
+The first test always ends as failed, and the run with exit code 1, also when the
+connection worked: only a tester can confirm a success, and that test has none. Look
+at its client's `runtime/stdout.log` instead (see section 3).
+
+At present, expect the second test to end as failed too. Its tester does not stop when the
+client closes the connection: it usually goes on until its limit of 100 s, and the report
+then says that it "never printed test_completed". This is no finding against picoquic. The
+client's `runtime/stdout.log` shows whether the connection worked: look for
+`All done, Closing the connection.` The lines `Connection end with local error 0x433` and
+`Client exit with code = -1` at its end also appear after a good connection.
 
 > [!NOTE]
 >  "Alternative Test Configuration"
@@ -141,30 +153,40 @@ PANTHER creates a timestamped output directory with subfolders for each test:
 
 ```text
 outputs/
-└── 2025-…_experiment_run/
-    ├── metrics/                    # contains experiments monitored metrics
+└── <date>_<time>/                  # one folder per run, such as 2025-01-31_14-30-00
+    ├── metrics/                    # experiment metrics (only with metrics turned on, such as by --enable-metrics)
+    ├── EXPERIMENT_REPORT.md        # the result of each test, for people: read this first
+    ├── experiment_summary.json     # the same results, for programs
     ├── experiment.log              # high-level timeline + any errors
-    ├── experiment_config.yaml      # full experiment configuration (including defaults)
-    ├── QUIC_Connection_PicoQUIC/    # first test results
-    │   ├── metrics/                # contains test monitored metrics
-    │   ├── server/                 # server container logs and artifacts
-    │   │   ├── stdout.log          # server process standard output
-    │   │   ├── stderr.log          # server process standard error
-    │   │   └── cpu_profile.prof    # CPU profile (from gperf_cpu)
-    │   └── client/                 # client container logs and artifacts
-    │       ├── stdout.log          # client process standard output
-    │       ├── stderr.log          # client process standard error
-    │       └── cpu_profile.prof    # CPU profile (from gperf_cpu)
-    └── QUIC_Connection_Tested_PicoQUIC/  # second test results
-        ├── server/                 # server container logs and artifacts
-        │   ├── stdout.log          # server process standard output
-        │   ├── stderr.log          # server process standard error
-        │   └── strace.log          # system call trace (from strace)
-        └── client/                 # client container logs and artifacts
-            ├── stdout.log          # client process standard output
-            ├── stderr.log          # client process standard error
-            └── strace.log          # system call trace (from strace)
+    ├── experiment_config.yaml      # the configuration that ran; a plugin's own settings only when they differ from its defaults or were set
+    ├── 0_QUIC_Connection__PicoQUIC_/  # first test results
+    │   └── logs/                   # one folder per service, beside Docker's own logs
+    │       ├── server/             # server container logs and artifacts
+    │       │   ├── runtime/        # output of the server process
+    │       │   │   ├── stdout.log  # its standard output
+    │       │   │   └── stderr.log  # its standard error
+    │       │   └── server_cpu_profile_<timestamp>.prof  # CPU profile (if the test uses gperf_cpu)
+    │       └── client/             # client container logs and artifacts
+    │           ├── runtime/        # output of the client process
+    │           │   ├── stdout.log  # its standard output
+    │           │   └── stderr.log  # its standard error
+    │           └── client_cpu_profile_<timestamp>.prof  # CPU profile (if the test uses gperf_cpu)
+    └── 1_QUIC_Connection_Tested__PicoQUIC_/  # second test results
+        └── logs/                   # one folder per service, beside Docker's own logs
+            ├── server/             # logs and artifacts of the tester's container
+            │   ├── stdout.log      # tester process standard output
+            │   └── stderr.log      # tester process standard error
+            └── client/             # client container logs and artifacts
+                ├── runtime/        # output of the client process
+                │   ├── stdout.log  # its standard output
+                │   └── stderr.log  # its standard error
+                ├── client_strace_log_<timestamp>.log      # system call trace of the IUT (from strace)
+                └── client_strace_summary_<timestamp>.txt  # summary of that trace (from strace)
 ```
+
+Each test's folder also holds `test_config.yaml`: that test alone, as a
+configuration file. To run the test again, give the file to
+`panther run --config`.
 
 ---
 
@@ -173,11 +195,11 @@ outputs/
 | Idea                      | How                                                             |
 | ------------------------- | --------------------------------------------------------------- |
 | **Test another protocol** | Change `protocol.name` (e.g. `minip`) and swap implementations. |
-| **Use Shadow NS**         | `network_environment.type: shadow_ns` + `topology`, `duration`. |
-| **Add formal testing**    | Add tester: `name: panther_ivy`, `test: quic_server_stream`.    |
+| **Use Shadow NS**         | `network_environment.type: shadow_ns` + `network` (latency, jitter, packet loss), `general.stop_time`. |
+| **Add formal testing**    | Add tester: `name: panther_ivy`, `test: quic_server_test_stream`. |
 | **Single-container mode** | `network_environment.type: localhost_single_container`.         |
-| **Create a new plugin**   | See the [Plugin Development Guide](panther/plugins/__init__.py) or run `panther create plugin <type> <name>`. |
-| **Enable telemetry**     | Check the Metrics Guide for performance data. |
+| **Create a new plugin**   | See the [Plugin Development Guide](panther/plugins/__init__.py) or run `panther create plugin <type> <name>` (a service also takes `--protocol <protocol>`). |
+| **Collect metrics**       | Add `--enable-metrics` to `panther run`; the run's `metrics/` folder then holds the figures. |
 
 
 Enjoy experimenting—whether with QUIC **or any protocol you plug in**!

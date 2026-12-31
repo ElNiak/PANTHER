@@ -13,7 +13,8 @@ Harness for Extensible Research) web dashboard:
 Both views consume the same ``events`` list (dicts with ``event_type``,
 ``timestamp``, and ``data`` keys) and share the internal helper functions
 ``_event_color()`` and ``_summarize_event()`` for consistent styling and
-one-line summaries.
+one-line summaries.  An event read from a file can hold a value of any type
+there: such a value is shown as text, and never hides the other events.
 """
 
 import logging
@@ -23,6 +24,11 @@ from nicegui import ui
 
 from panther.core.events.event_summarizer import EventImportance, EventSummarizer
 from panther.core.utils.format_utils import compute_duration
+from panther.webapp.components.display.highlight_label import (
+    highlight_html,
+    live_status,
+)
+from panther.webapp.services.results.test_data_mixin import shown_text
 
 logger = logging.getLogger(__name__)
 
@@ -44,15 +50,46 @@ def _event_color(event_type: str) -> str:
 
 
 def _summarize_event(event_type: str, data: Any) -> str:
-    """Produce a one-line summary using EventSummarizer when possible."""
+    """Produce a one-line summary using EventSummarizer when possible.
+
+    A plain-text line of a log, which ``ResultsService`` gives as a ``log``
+    event holding only a ``message``, is shown as that text.  Data the
+    summarizer cannot read, such as a command that is null, is shown itself.
+    """
     if not data:
         return ""
     if isinstance(data, str):
-        return data
+        return shown_text(data)
     if isinstance(data, dict):
-        summary = EventSummarizer.summarize_event(event_type, data)
-        return summary.summary
-    return str(data)[:100]
+        if event_type == "log" and list(data) == ["message"]:
+            return shown_text(data["message"])
+        try:
+            summary = EventSummarizer.summarize_event(event_type, data)
+            return shown_text(summary.summary)
+        except (
+            AttributeError,
+            LookupError,
+            OverflowError,
+            RecursionError,
+            TypeError,
+            ValueError,
+        ) as e:
+            logger.debug("Could not summarize a %s event: %s", event_type, e)
+    return shown_text(data)[:100]
+
+
+def _shown_event(event: dict[str, Any]) -> dict[str, Any]:
+    """Return an event whose type, timestamp and source are text to show.
+
+    A type or a timestamp that is null counts as missing.
+    """
+    event_type = event.get("event_type")
+    return {
+        **event,
+        "event_type": "unknown" if event_type is None else shown_text(event_type),
+        "timestamp": shown_text(event.get("timestamp")),
+        "_source": shown_text(event.get("_source")),
+    }
 
 
 def event_viewer(events: list[dict[str, Any]]):
@@ -65,8 +102,10 @@ def event_viewer(events: list[dict[str, Any]]):
         ui.label("No events to display.").classes("text-grey-7")
         return
 
+    events = [_shown_event(e) for e in events]
+
     # Collect unique event types for the filter
-    event_types = sorted({e.get("event_type", "unknown") for e in events})
+    event_types = sorted({e["event_type"] for e in events})
 
     with ui.tabs().classes("w-full") as view_tabs:
         table_tab = ui.tab("Table", icon="table_chart")
@@ -98,9 +137,12 @@ def _render_table_view(events: list[dict[str, Any]], event_types: list[str]):
             .classes("col-3")
         )
 
+    status_label = live_status()
+
     # Build table rows
     def _make_rows(filter_type: str = "all", search: str = "") -> list[dict[str, Any]]:
         rows = []
+        query = search.strip()
         for i, e in enumerate(events):
             et = e.get("event_type", "unknown")
             if filter_type != "all" and et != filter_type:
@@ -110,15 +152,19 @@ def _render_table_view(events: list[dict[str, Any]], event_types: list[str]):
             details = _summarize_event(et, data)
             source = e.get("_source", "")
             row_str = f"{ts} {et} {details} {source}".lower()
-            if search and search.lower() not in row_str:
+            if query and query.lower() not in row_str:
                 continue
             rows.append(
                 {
                     "id": i,
                     "timestamp": ts[:19] if ts else "",
+                    "timestamp_html": highlight_html(ts[:19] if ts else "", query),
                     "event_type": et,
+                    "event_type_html": highlight_html(et, query),
                     "details": details[:200],
+                    "details_html": highlight_html(details[:200], query),
                     "source": source,
+                    "source_html": highlight_html(source, query),
                 }
             )
         return rows
@@ -153,6 +199,9 @@ def _render_table_view(events: list[dict[str, Any]], event_types: list[str]):
     ]
 
     initial_rows = _make_rows()
+    status_label.text = (
+        f"Search status: showing {len(initial_rows)} of {len(events)} events"
+    )
     table = ui.table(
         columns=columns,
         rows=initial_rows,
@@ -173,16 +222,46 @@ def _render_table_view(events: list[dict[str, Any]], event_types: list[str]):
                           'environment.output_collection_completed': 'light-green',
                           'environment.outputs_collected': 'cyan',
                           'log': 'grey'}[props.value] || 'grey'"
-                :label="props.value"
                 outline
                 class="text-capitalize"
-            />
+            >
+                <span v-html="props.row.event_type_html"></span>
+            </q-badge>
+        </q-td>
+        """,
+    )
+    table.add_slot(
+        "body-cell-timestamp",
+        r"""
+        <q-td :props="props">
+            <span v-html="props.row.timestamp_html"></span>
+        </q-td>
+        """,
+    )
+    table.add_slot(
+        "body-cell-details",
+        r"""
+        <q-td :props="props">
+            <span v-html="props.row.details_html"></span>
+        </q-td>
+        """,
+    )
+    table.add_slot(
+        "body-cell-source",
+        r"""
+        <q-td :props="props">
+            <span v-html="props.row.source_html"></span>
         </q-td>
         """,
     )
 
     def _refresh():
-        table.rows = _make_rows(type_filter.value or "all", search_filter.value or "")
+        filtered = _make_rows(type_filter.value or "all", search_filter.value or "")
+        table.rows = filtered
+        table.update()
+        status_label.text = (
+            f"Search status: showing {len(filtered)} of {len(events)} events"
+        )
 
     type_filter.on_value_change(lambda _: _refresh())
     search_filter.on_value_change(lambda _: _refresh())

@@ -1,3 +1,4 @@
+// Copied from https://github.com/quinn-rs/quinn, quinn/examples/client.rs, and changed for PANTHER. License: MIT OR Apache-2.0, see THIRD_PARTY_NOTICES.md.
 //! This example demonstrates an HTTP client that requests files from a server.
 //!
 //! Checkout the `README.md` for guidance.

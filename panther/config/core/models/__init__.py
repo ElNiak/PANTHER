@@ -69,8 +69,6 @@ from .service import (
     VersionBase,
 )
 
-# Protocol migration completed - RoleEnum removed, use ProtocolRole instead
-
 __all__ = [
     # Base
     "BaseConfig",

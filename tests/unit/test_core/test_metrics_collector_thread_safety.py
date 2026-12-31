@@ -13,8 +13,6 @@ import pytest
 from panther.core.metrics.enums import MetricType, Phase
 from panther.core.metrics.metrics_collector import MetricsCollector
 
-pytestmark = [pytest.mark.unit]
-
 
 @pytest.fixture
 def collector(tmp_path):

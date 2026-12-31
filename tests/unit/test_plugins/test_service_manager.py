@@ -10,9 +10,6 @@ class MockServiceManager(ServiceManagerMixin, IServiceManager):
     def prepare(self, plugin_loader=None):
         pass
 
-    def generate_deployment_commands(self, service_params=None, environment=None):
-        return {}
-
     def handle_event(self, event):
         pass
 

@@ -1,31 +1,103 @@
-"""
-Docker Image Cache - Resilient Image Management
+"""Docker Image Cache - Resilient Image Management.
 
-This module provides a caching layer for Docker image operations to prevent
-frequent Docker daemon connections and handle connection failures gracefully.
+This module provides a caching layer for Docker image operations: an image
+lookup reads a fresh cache before it asks the daemon about the one tag.
 
 Key Features:
-- TTL-based image cache to reduce Docker API calls
-- Fallback mechanisms when Docker daemon is unavailable
-- Retry logic for transient connection failures
-- Persistent cache with JSON storage
+- TTL-based image cache, filled from its saved cache file
+- Persistent cache with JSON storage, one file per target platform
 - Thread-safe operations
 """
 
-import concurrent.futures
 import json
+import re
 import stat
 import threading
 import time
 from dataclasses import asdict, dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple, Union
+from typing import Dict, List, Optional, Union
 
 import docker
+import requests.exceptions
 from docker.errors import DockerException, NotFound
 
 from panther.core.utils.logging_mixin import LoggerMixin
+
+# The label every image PANTHER builds carries, with the value "true". The
+# dangling-image cleanup, panther admin and a test's sweep remove only images
+# that carry it.
+PANTHER_BUILT_LABEL = "panther.built"
+# The label that tells the containers, networks and volumes PANTHER makes from
+# those it did not. The compose file gives it to each of them, set to the project
+# name; docker run gives it to the localhost and Shadow environments' containers,
+# set to the container's name. The end of a run, panther admin, a test's sweep and
+# the busy-port network prune select by it.
+PANTHER_PROJECT_LABEL = "org.panther.project"
+# How long the end of a run leaves a project alone after its last container
+# stopped: another run may still have to save what its containers wrote
+SPARED_AFTER_STOP = timedelta(hours=1)
+
+#: A time as Docker writes one: the seconds, any fraction, and the offset.
+_DOCKER_TIME = re.compile(
+    r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?(Z|[+-]\d\d:\d\d)"
+)
+
+
+def is_older_than(written: Optional[str], age: timedelta) -> bool:
+    """Tell whether a time Docker gave lies more than ``age`` back.
+
+    Python 3.10's ``fromisoformat`` reads neither a ``Z`` nor nine decimals, so
+    the fraction is dropped and the ``Z`` written as an offset. The clock's
+    fraction goes too: a doubt within the second counts as not older.
+
+    Args:
+        written: The time as Docker writes it, or None when it gives none.
+        age: The age to compare with.
+
+    Returns:
+        True when it does. False for a time to come, for one that cannot be
+        read, and for the year 1, which Docker writes when there is no time.
+    """
+    parts = _DOCKER_TIME.fullmatch(written) if isinstance(written, str) else None
+    if parts is None:
+        return False
+    seconds, offset = parts.groups()
+    try:
+        time_given = datetime.fromisoformat(seconds + offset.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    return time_given.year > 1 and now - time_given > age
+
+
+def _short_image_id(image_id: str) -> str:
+    """Return the 12 hex characters ``docker images`` shows for an image id.
+
+    Args:
+        image_id: An image id as the daemon gives it, such as
+            ``sha256:<64 hex>``.
+
+    Returns:
+        The first 12 characters after the ``sha256:`` prefix.
+    """
+    return image_id.split(":", 1)[-1][:12]
+
+
+def _short_ids_in(text: object) -> str:
+    """Return ``text`` with each ``sha256:<64 hex>`` id cut to its 12 hex.
+
+    docker-py's error text holds the request URL, and so the full id of the
+    image a request named.
+
+    Args:
+        text: An error, or any object whose ``str`` is logged.
+
+    Returns:
+        The text, each full id replaced by the 12 hex ``docker images`` shows.
+    """
+    return re.sub(r"sha256:([0-9a-f]{12})[0-9a-f]{52}", r"\1", str(text))
 
 
 @dataclass
@@ -49,13 +121,10 @@ class CachedImage:
 
 
 class DockerImageCache(LoggerMixin):
-    """
-    Thread-safe Docker image cache with TTL and fallback mechanisms.
+    """Thread-safe Docker image cache with TTL and fallback mechanisms.
 
     Provides resilient Docker image operations that can handle:
     - Docker daemon connection failures
-    - Transient network issues
-    - High-frequency image list operations
     - Cache persistence across application restarts
     """
 
@@ -63,18 +132,13 @@ class DockerImageCache(LoggerMixin):
         self,
         cache_ttl: int = 300,  # 5 minutes default TTL
         cache_file: Optional[Path] = None,
-        retry_count: int = 3,
-        retry_delay: float = 1.0,
         target_platform: Optional[str] = None,
     ):
-        """
-        Initialize Docker image cache with platform-aware caching.
+        """Initialize Docker image cache with platform-aware caching.
 
         Args:
             cache_ttl: Time-to-live for cached images in seconds
             cache_file: Path to persistent cache file (optional)
-            retry_count: Number of retry attempts for Docker operations
-            retry_delay: Delay between retry attempts in seconds
             target_platform: Target platform for cache isolation (e.g., 'linux/amd64')
         """
         super().__init__()
@@ -85,9 +149,6 @@ class DockerImageCache(LoggerMixin):
 
         # Generate platform-aware cache file path
         self.cache_file = self._get_platform_cache_file(cache_file)
-
-        self.retry_count = retry_count
-        self.retry_delay = retry_delay
 
         # Thread-safe cache storage
         self._cache: Dict[str, CachedImage] = {}
@@ -109,8 +170,7 @@ class DockerImageCache(LoggerMixin):
         )
 
     def _detect_host_platform(self) -> str:
-        """
-        Detect the host platform for platform-aware caching.
+        """Detect the host platform for platform-aware caching.
 
         Returns:
             str: Platform string in Docker format (e.g., 'linux/amd64')
@@ -133,8 +193,7 @@ class DockerImageCache(LoggerMixin):
         return f"{system}/{docker_arch}"
 
     def _get_platform_cache_file(self, cache_file: Optional[Path]) -> Path:
-        """
-        Generate platform-specific cache file path.
+        """Generate platform-specific cache file path.
 
         Args:
             cache_file: Optional cache file path override
@@ -157,8 +216,7 @@ class DockerImageCache(LoggerMixin):
             )
 
     def set_target_platform(self, platform: str) -> None:
-        """
-        Update target platform and reinitialize cache file if needed.
+        """Update target platform and reinitialize cache file if needed.
 
         Args:
             platform: New target platform (e.g., 'linux/arm64')
@@ -167,13 +225,14 @@ class DockerImageCache(LoggerMixin):
             old_platform = self.target_platform
             old_cache_file = self.cache_file
 
+            # Save current cache before switching, while cache_file still
+            # names the old platform's file
+            if self._cache:
+                self._save_cache()
+
             # Update platform and cache file path
             self.target_platform = platform
             self.cache_file = self._get_platform_cache_file(None)
-
-            # Save current cache before switching
-            if self._cache:
-                self._save_cache()
 
             # Clear cache and reload for new platform
             with self._cache_lock:
@@ -190,8 +249,7 @@ class DockerImageCache(LoggerMixin):
             )
 
     def _initialize_secure_cache_file(self) -> None:
-        """
-        Initialize cache file and directory with secure permissions.
+        """Initialize cache file and directory with secure permissions.
 
         Creates cache directory with 700 permissions (owner read/write/execute only)
         and ensures cache file has 600 permissions (owner read/write only).
@@ -220,8 +278,7 @@ class DockerImageCache(LoggerMixin):
             self.logger.warning("Cache will operate with default permissions")
 
     def _validate_cache_file_security(self) -> bool:
-        """
-        Validate cache file and directory have secure permissions.
+        """Validate cache file and directory have secure permissions.
 
         Returns:
             bool: True if permissions are secure, False otherwise
@@ -266,7 +323,6 @@ class DockerImageCache(LoggerMixin):
 
     def _load_cache(self):
         """Load cache from persistent storage with security validation."""
-        # Validate cache file security
         if not self._validate_cache_file_security():
             self.logger.warning(
                 "Cache file security validation failed, proceeding anyway"
@@ -281,11 +337,16 @@ class DockerImageCache(LoggerMixin):
                 data = json.load(f)
 
             # Validate cache file version for future compatibility
-            cache_version = data.get("version", "unknown")
-            if cache_version != "1.0" and cache_version != "unknown":
+            cache_version = data.get("version")
+            if cache_version != "1.0":
                 self.logger.warning(
-                    f"Unknown cache version: {cache_version}, proceeding anyway"
+                    f"Unsupported cache version {cache_version!r} in "
+                    f"{self.cache_file}, starting fresh"
                 )
+                with self._cache_lock:
+                    self._cache = {}
+                    self._last_refresh = 0.0
+                return
 
             with self._cache_lock:
                 self._cache = {
@@ -294,7 +355,6 @@ class DockerImageCache(LoggerMixin):
                 }
                 self._last_refresh = data.get("last_refresh", 0.0)
 
-            # Clean expired entries
             self._clean_expired_entries()
 
             self.logger.info(
@@ -308,8 +368,7 @@ class DockerImageCache(LoggerMixin):
                 self._last_refresh = 0.0
 
     def _save_cache(self) -> None:
-        """
-        Save cache to persistent storage using atomic writes.
+        """Save cache to persistent storage using atomic writes.
 
         Uses atomic write pattern (write to temp file, then rename) to prevent
         cache corruption from concurrent access or interrupted writes.
@@ -383,108 +442,10 @@ class DockerImageCache(LoggerMixin):
         """Check if cache is still within TTL."""
         return (time.time() - self._last_refresh) < self.cache_ttl
 
-    def _refresh_cache_from_docker(self) -> bool:
-        """
-        Refresh cache by fetching current images from Docker daemon.
-
-        Returns:
-            bool: True if refresh successful, False otherwise
-        """
-        if not self._docker_client:
-            self.logger.warning("No Docker client available for cache refresh")
-            return False
-
-        for attempt in range(1, self.retry_count + 1):
-            try:
-                self.logger.debug(
-                    f"Refreshing image cache (attempt {attempt}/{self.retry_count})"
-                )
-
-                # Use low-level API to avoid per-image inspect_image() calls that hang.
-                # self._docker_client.images.list() calls get() per image which does inspect.
-                # self._docker_client.api.images() returns raw dicts without inspect.
-                # NOTE: Do not use ThreadPoolExecutor as a context manager here.
-                # If future.result() times out, __exit__ calls shutdown(wait=True),
-                # which blocks indefinitely when Docker is hung.
-                executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-                future = executor.submit(self._docker_client.api.images, all=False)
-                try:
-                    raw_images = future.result(timeout=30)
-                except concurrent.futures.TimeoutError:
-                    self.logger.error("Docker image list timed out after 30 seconds")
-                    executor.shutdown(wait=False, cancel_futures=True)
-                    continue
-                finally:
-                    executor.shutdown(wait=False)
-
-                current_time = time.time()
-
-                with self._cache_lock:
-                    # Clear existing cache
-                    self._cache.clear()
-
-                    # Populate with current images from raw API response
-                    for raw_image in raw_images:
-                        image_id = raw_image.get("Id", "")
-                        tags = raw_image.get("RepoTags") or []
-                        cached_image = CachedImage(
-                            id=image_id,
-                            tags=tags,
-                            size=raw_image.get("Size", 0),
-                            created=raw_image.get("Created", ""),
-                            last_seen=current_time,
-                        )
-                        self._cache[image_id] = cached_image
-
-                    self._last_refresh = current_time
-
-                self.logger.info(
-                    f"Successfully refreshed cache with {len(self._cache)} images"
-                )
-
-                # Save to persistent storage
-                self._save_cache()
-                return True
-
-            except DockerException as e:
-                self.logger.warning(
-                    f"Docker connection failed on attempt {attempt}/{self.retry_count}: {e}"
-                )
-                if attempt < self.retry_count:
-                    time.sleep(self.retry_delay * attempt)  # Exponential backoff
-                continue
-
-            except Exception as e:
-                self.logger.error(f"Unexpected error refreshing cache: {e}")
-                break
-
-        self.logger.error("Failed to refresh cache after all retry attempts")
-        return False
-
-    def get_cached_images(self, force_refresh: bool = False) -> List[CachedImage]:
-        """
-        Get list of cached Docker images.
-
-        Args:
-            force_refresh: Force refresh from Docker daemon even if cache is fresh
-
-        Returns:
-            List of cached images (may be empty if Docker is unavailable)
-        """
-        # Clean expired entries first
-        self._clean_expired_entries()
-
-        # Check if refresh is needed
-        if force_refresh or not self._is_cache_fresh():
-            self._refresh_cache_from_docker()
-
-        with self._cache_lock:
-            return list(self._cache.values())
-
     def image_exists_in_cache(self, image_tag: str) -> Optional[bool]:
-        """
-        Check if an image exists in the current in-memory cache.
-        Does NOT trigger a cache refresh — returns None when cache is stale.
+        """Check if an image exists in the current in-memory cache.
+
+        Never asks the daemon: returns None when the cache is stale.
 
         Args:
             image_tag: Docker image tag to check
@@ -510,25 +471,8 @@ class DockerImageCache(LoggerMixin):
         )
         return None
 
-    def get_image_by_tag(self, image_tag: str) -> Optional[CachedImage]:
-        """
-        Get cached image by tag.
-
-        Args:
-            image_tag: Docker image tag
-
-        Returns:
-            CachedImage if found, None otherwise
-        """
-        with self._cache_lock:
-            for image in self._cache.values():
-                if image_tag in image.tags:
-                    return image
-        return None
-
     def get_images_by_filter(self, **filters) -> List[CachedImage]:
-        """
-        Get cached images matching filters.
+        """Get cached images matching filters.
 
         Supported filters:
         - dangling: bool (images with no tags)
@@ -550,7 +494,6 @@ class DockerImageCache(LoggerMixin):
                     if filters["dangling"] != is_dangling:
                         continue
 
-                # Filter by tag pattern
                 if "tag_pattern" in filters:
                     pattern = filters["tag_pattern"]
                     if not any(pattern in tag for tag in image.tags):
@@ -581,8 +524,7 @@ class DockerImageCache(LoggerMixin):
         return removed
 
     def get_cache_stats(self) -> Dict[str, Union[int, float, str, bool]]:
-        """
-        Get cache statistics including security status.
+        """Get cache statistics including security status.
 
         Returns:
             Dictionary with cache statistics and security information
@@ -609,8 +551,8 @@ class DockerImageCache(LoggerMixin):
             }
 
     def image_exists(self, image_tag: str, docker_client=None) -> bool:
-        """
-        Checks if a Docker image with the given tag exists locally.
+        """Checks if a Docker image with the given tag exists locally.
+
         Uses cache when fresh, falls back to fast targeted Docker API check.
 
         :param image_tag: Tag of the Docker image.
@@ -648,79 +590,37 @@ class DockerImageCache(LoggerMixin):
             self.logger.error("Error checking if image exists '%s': %s", image_tag, e)
             return False
 
-    def cleanup_unused_images(self, keep_tags: List[str], docker_client=None):
-        """
-        Removes Docker images that are not in the keep_tags list.
-        Uses cached image list with fallback to direct Docker API.
-
-        :param keep_tags: List of image tags to retain.
-        :param docker_client: Docker client instance (optional, uses internal client if available).
-        """
-        # Use provided client or internal client
-        client = docker_client or self._docker_client
-        if client is None:
-            self.logger.error(
-                "Docker client is not available. Cannot cleanup unused images."
-            )
-            return
-
-        try:
-            # Try to get images from cache first
-            cached_images = self.get_cached_images(force_refresh=True)
-
-            if cached_images:
-                self.logger.info(
-                    f"Using cached image list for cleanup ({len(cached_images)} images)"
-                )
-                images_to_process = cached_images
-            else:
-                # Fallback to direct Docker API call
-                self.logger.warning(
-                    "Cache unavailable, falling back to direct Docker API"
-                )
-                docker_images = client.images.list()
-                # Convert to our format for consistent processing
-                images_to_process = []
-                for docker_image in docker_images:
-                    images_to_process.append(
-                        type(
-                            "CachedImage",
-                            (),
-                            {"id": docker_image.id, "tags": docker_image.tags},
-                        )()
-                    )
-
-            for image in images_to_process:
-                image_tags = image.tags
-                # If image has no tags, consider it for removal
-                if not image_tags:
-                    self.logger.info("Removing untagged image '%s'", image.id[:12])
-                    client.images.remove(image.id, force=True)
-                    continue
-
-                for tag in image_tags:
-                    if tag not in keep_tags:
-                        self.logger.info("Removing unused Docker image '%s'", tag)
-                        client.images.remove(tag, force=True)
-
-            # Invalidate cache after cleanup
-            self.invalidate_cache()
-
-        except DockerException as e:
-            self.logger.error("Error during Docker image cleanup: %s", e)
-        except Exception as e:
-            self.logger.error("Unexpected error during Docker image cleanup: %s", e)
-
     def remove_dangling_images(self, docker_client=None):
-        """
-        Removes dangling Docker images (images with <none>:<none> tag).
-        Uses cached image list with fallback to direct Docker API.
+        """Remove the dangling images PANTHER built.
 
-        These images are typically created when building a new image with the same tag
-        as an existing one, causing the original image to lose its tag.
+        A dangling image (``<none>:<none>``) is what a build leaves behind when
+        it gives an existing image's tag to the new image. The daemon lists
+        only the ids of the dangling images that carry ``panther.built=true``,
+        the label every PANTHER build stamps, so a dangling image PANTHER did
+        not build is never listed or removed. The image cache is not read: its
+        entries carry no labels. The ids come from one listing call that
+        inspects no image, so an image another process removes meanwhile
+        cannot fail the listing.
 
-        :param docker_client: Docker client instance (optional, uses internal client if available).
-        :return: True if successful, False if an error occurred
+        Each image is removed on its own. An image already gone when its turn
+        comes counts as removed. An image the daemon refuses to remove (for
+        instance one a running container uses) is logged at WARNING, and the
+        rest are still removed. A daemon that stops answering (a lost
+        connection or a timeout) ends the removals with one ERROR naming how
+        many images were left, so a hung daemon costs one client timeout, not
+        one per image. Ids are logged as the 12 hex characters ``docker
+        images`` shows, also inside an error's text. The method raises none of
+        Docker's or the connection's errors.
+
+        Args:
+            docker_client: The Docker client to use; when None, the client
+                the cache was given.
+
+        Returns:
+            True if every listed image was removed (or none was listed);
+            False if there is no client, the listing failed (nothing is then
+            removed), any image could not be removed, or the daemon stopped
+            answering.
         """
         # Use provided client or internal client
         client = docker_client or self._docker_client
@@ -731,67 +631,60 @@ class DockerImageCache(LoggerMixin):
             return False
 
         try:
-            # Try to get dangling images from cache first
-            dangling_images = self.get_images_by_filter(dangling=True)
-
-            if dangling_images:
-                self.logger.info(
-                    f"Found {len(dangling_images)} dangling images from cache"
+            image_ids = list(
+                client.api.images(
+                    filters={
+                        "dangling": True,
+                        "label": f"{PANTHER_BUILT_LABEL}=true",
+                    },
+                    quiet=True,
                 )
-            else:
-                # Fallback to direct Docker API call
-                self.logger.debug("No dangling images in cache, checking Docker API")
-                try:
-                    docker_dangling = client.images.list(filters={"dangling": True})
-                    # Convert to our format
-                    dangling_images = []
-                    for docker_image in docker_dangling:
-                        dangling_images.append(
-                            type(
-                                "CachedImage",
-                                (),
-                                {"id": docker_image.id, "tags": docker_image.tags},
-                            )()
-                        )
-                except DockerException as api_error:
-                    self.logger.error(f"Docker API call failed: {api_error}")
-                    # Try to use any cached data even if stale
-                    cached_images = self.get_cached_images(force_refresh=False)
-                    dangling_images = [
-                        img
-                        for img in cached_images
-                        if not img.tags or img.tags == ["<none>:<none>"]
-                    ]
-                    if dangling_images:
-                        self.logger.warning(
-                            f"Using stale cache data, found {len(dangling_images)} dangling images"
-                        )
-                    else:
-                        self.logger.error(
-                            "No cached data available and Docker API failed"
-                        )
-                        return False
-
-            if not dangling_images:
-                self.logger.debug("No dangling images found to remove.")
-                return True
-
-            # Remove each dangling image
-            for image in dangling_images:
-                self.logger.info("Removing dangling image %s", image.id[:12])
-                client.images.remove(image.id, force=False)
-
-            self.logger.info(
-                "Successfully removed %s dangling images", len(dangling_images)
             )
+        except (DockerException, OSError) as api_error:
+            self.logger.error("Docker API call failed: %s", api_error)
+            return False
 
-            # Invalidate cache after cleanup
-            self.invalidate_cache()
+        if not image_ids:
+            self.logger.debug("No dangling images found to remove.")
             return True
 
-        except DockerException as e:
-            self.logger.error("Error removing dangling images: %s", e)
-            return False
-        except OSError as e:
-            self.logger.error("Unexpected error removing dangling images: %s", e)
-            return False
+        removed = 0
+        failed = False
+        for position, image_id in enumerate(image_ids):
+            short_id = _short_image_id(image_id)
+            self.logger.info("Removing dangling image %s", short_id)
+            try:
+                client.images.remove(image_id, force=False)
+            except NotFound:
+                self.logger.debug("Dangling image %s is already gone", short_id)
+            except (
+                requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout,
+            ) as e:
+                # The daemon, not this image, failed: every further removal
+                # would wait for the same timeout.
+                self.logger.error(
+                    "Docker daemon stopped answering while removing dangling "
+                    "image %s (%s); %s of %s dangling images left",
+                    short_id,
+                    _short_ids_in(e),
+                    len(image_ids) - position,
+                    len(image_ids),
+                )
+                failed = True
+                break
+            except (DockerException, OSError) as e:
+                self.logger.warning(
+                    "Could not remove dangling image %s: %s",
+                    short_id,
+                    _short_ids_in(e),
+                )
+                failed = True
+                continue
+            removed += 1
+
+        self.logger.info("Successfully removed %s dangling images", removed)
+
+        # Invalidate cache after cleanup
+        self.invalidate_cache()
+        return not failed

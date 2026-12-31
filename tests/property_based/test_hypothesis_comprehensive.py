@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""
-Comprehensive Hypothesis-Based Property Testing for PANTHER Configuration Classes
+"""Comprehensive Hypothesis-Based Property Testing for PANTHER Configuration Classes.
 
 This module provides exhaustive property-based testing using the Hypothesis framework
 to validate all PANTHER configuration classes with edge cases, random data generation,
@@ -24,30 +23,14 @@ Date: 2025-06-24
 
 import json
 import os
-import sys
 import tempfile
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
 
 import pytest
 import yaml
-
-# Add PANTHER to Python path
-sys.path.insert(
-    0, "/Users/elniak/Documents/Project/Software-Engineer-AI-Agent-Atlas/REPOS/PANTHER"
-)
-
-# Hypothesis imports
 from hypothesis import Verbosity, assume, given, settings
 from hypothesis import strategies as st
-from hypothesis.stateful import (
-    Bundle,
-    RuleBasedStateMachine,
-    initialize,
-    invariant,
-    rule,
-)
-from omegaconf import DictConfig, OmegaConf
+from hypothesis.stateful import Bundle, RuleBasedStateMachine, invariant, rule
+from omegaconf import DictConfig
 from pydantic import ValidationError
 
 from panther.config.core.base import BaseConfig
@@ -61,8 +44,6 @@ from panther.config.core.models.experiment import (
     StepsConfig,
     TestConfig,
 )
-
-# PANTHER configuration imports
 from panther.config.core.models.global_config import (
     DockerConfig,
     DockerUserMappingConfig,
@@ -132,7 +113,7 @@ percentage_strategy = st.floats(min_value=0.0, max_value=1.0)
 protocol_names = st.sampled_from(["quic", "http", "https", "tcp", "udp", "websocket"])
 protocol_roles = st.sampled_from(["client", "server"])
 implementation_names = st.sampled_from(["picoquic", "nginx", "apache", "curl", "wget"])
-implementation_types = st.sampled_from(["iut", "reference", "test"])
+implementation_types = st.sampled_from(["iut", "testers"])
 network_types = st.sampled_from(
     ["docker_compose", "localhost_single_container", "shadow_ns"]
 )
@@ -156,11 +137,13 @@ port_mappings = st.lists(
 )
 
 # Volume mapping strategy
-volume_mappings = st.lists(
-    st.builds(lambda h, c: f"{h}:{c}", safe_path, safe_path), min_size=0, max_size=3
+# A host part is a path: one that names a volume is refused at load. Each
+# container path is absolute, distinct within the service and none of PANTHER's
+# own mounts: any other is refused at load.
+volume_mappings = st.lists(safe_path, min_size=0, max_size=3).map(
+    lambda hosts: [f"/{h}:/data/{i}" for i, h in enumerate(hosts)]
 )
 
-# String lists
 string_lists = st.lists(safe_short_text, min_size=0, max_size=10)
 
 # ============================================================================
@@ -176,8 +159,8 @@ def logging_config_strategy(draw):
         format=draw(safe_text),
         enable_colors=draw(boolean_strategy),
         feature_levels=FeatureLogLevelsConfig(
-            docker_build=draw(st.one_of(st.none(), log_levels)),
-            service_start=draw(st.one_of(st.none(), log_levels)),
+            docker_operations=draw(st.one_of(st.none(), log_levels)),
+            service_managers=draw(st.one_of(st.none(), log_levels)),
             test_execution=draw(st.one_of(st.none(), log_levels)),
             metrics_collection=draw(st.one_of(st.none(), log_levels)),
         ),
@@ -192,7 +175,6 @@ def paths_config_strategy(draw):
         log_dir=draw(safe_path),
         plugin_dir=draw(safe_path),
         cert_dir=draw(st.one_of(st.none(), safe_path)),
-        temp_dir=draw(safe_path),
     )
 
 
@@ -208,7 +190,6 @@ def docker_config_strategy(draw):
             run_as_host_user=draw(boolean_strategy),
             custom_uid=draw(st.one_of(st.none(), positive_int)),
             custom_gid=draw(st.one_of(st.none(), positive_int)),
-            user_name=draw(safe_short_text),
             fallback_to_root=draw(boolean_strategy),
         ),
         build_args=draw(env_vars),
@@ -239,7 +220,6 @@ def observer_config_strategy(draw):
             priority=draw(st.integers(min_value=1, max_value=1000)),
             collect_system_metrics=draw(boolean_strategy),
             publish_interval=draw(st.integers(min_value=1, max_value=300)),
-            export_format=draw(st.sampled_from(["json", "yaml", "csv"])),
             include_histograms=draw(boolean_strategy),
             include_percentiles=draw(boolean_strategy),
             percentiles=draw(
@@ -254,11 +234,9 @@ def observer_config_strategy(draw):
             enabled=draw(boolean_strategy),
             storage_path=draw(safe_path),
             enable_compression=draw(boolean_strategy),
-            retention_days=draw(st.integers(min_value=1, max_value=365)),
-            storage_format=draw(st.sampled_from(["json", "yaml", "csv"])),
+            storage_format=draw(st.sampled_from(["json", "csv"])),
             buffer_size=draw(st.integers(min_value=100, max_value=10000)),
             flush_interval=draw(st.integers(min_value=1, max_value=300)),
-            create_indexes=draw(boolean_strategy),
             auto_backup=draw(boolean_strategy),
             backup_interval=draw(st.integers(min_value=60, max_value=86400)),
             batch_size=draw(st.integers(min_value=10, max_value=1000)),
@@ -268,9 +246,8 @@ def observer_config_strategy(draw):
             track_timing=draw(boolean_strategy),
             track_steps=draw(boolean_strategy),
             generate_report=draw(boolean_strategy),
-            report_format=draw(st.sampled_from(["markdown", "html", "json"])),
+            report_format=draw(st.sampled_from(["markdown", "json"])),
             include_graphs=draw(boolean_strategy),
-            capture_screenshots=draw(boolean_strategy),
             detailed_errors=draw(boolean_strategy),
         ),
     )
@@ -313,8 +290,12 @@ def protocol_config_strategy(draw, role=None):
 
 
 @st.composite
-def service_config_strategy(draw):
-    """Generate ServiceConfig instances with valid data."""
+def service_config_strategy(draw, depends_on=()):
+    """Generate ServiceConfig instances with valid data.
+
+    ``depends_on`` names the other services of the test this service depends
+    on; a service drawn alone depends on none.
+    """
     protocol_role = draw(protocol_roles)
 
     return ServiceConfig(
@@ -326,8 +307,9 @@ def service_config_strategy(draw):
         volumes=draw(volume_mappings),
         generate_new_certificates=draw(boolean_strategy),
         command_override=draw(st.one_of(st.none(), safe_text)),
-        working_directory=draw(st.one_of(st.none(), safe_path)),
-        depends_on=draw(string_lists),
+        # A working directory is an absolute path in the container.
+        working_directory=draw(st.one_of(st.none(), safe_path.map(lambda p: "/" + p))),
+        depends_on=list(depends_on),
         restart_policy=draw(
             st.sampled_from(["no", "always", "unless-stopped", "on-failure"])
         ),
@@ -349,9 +331,18 @@ def test_config_strategy(draw):
     num_services = draw(st.integers(min_value=1, max_value=3))
     services = {}
 
-    for i in range(num_services):
-        service_name = f"service_{i}"
-        services[service_name] = draw(service_config_strategy())
+    names = [f"service_{i}" for i in range(num_services)]
+
+    for i, service_name in enumerate(names):
+        # A service depends only on services named before it, each once, so the
+        # declared graph is acyclic by construction, which is all the service
+        # graph test's no-cycle property checks. A client's target is drawn
+        # without an underscore, so it never names one of these services, and
+        # validate_services refuses any draw that includes a client.
+        depends_on = (
+            draw(st.lists(st.sampled_from(names[:i]), unique=True)) if i else []
+        )
+        services[service_name] = draw(service_config_strategy(depends_on=depends_on))
 
     return TestConfig(
         name=draw(safe_text),
@@ -361,7 +352,7 @@ def test_config_strategy(draw):
             st.one_of(
                 st.none(),
                 st.lists(
-                    ExecutionEnvironmentConfig(type=draw(execution_types)),
+                    st.builds(ExecutionEnvironmentConfig, type=execution_types),
                     min_size=1,
                     max_size=3,
                 ),
@@ -428,7 +419,6 @@ def global_config_strategy(draw):
         progress=ProgressConfig(
             enable_progress_bar=draw(boolean_strategy),
             redirect_logging=draw(boolean_strategy),
-            show_spinner=draw(boolean_strategy),
             show_test_status=draw(boolean_strategy),
             use_emojis=draw(boolean_strategy),
             update_interval=draw(st.floats(min_value=0.01, max_value=1.0)),
@@ -444,10 +434,8 @@ def global_config_strategy(draw):
         ),
         metrics=MetricsConfig(
             enabled=draw(boolean_strategy),
-            collect_system_metrics=draw(boolean_strategy),
-            publish_interval=draw(st.integers(min_value=1, max_value=300)),
+            collection_interval=draw(st.integers(min_value=1, max_value=300)),
             export_format=draw(st.sampled_from(["json", "yaml", "csv"])),
-            retention_days=draw(st.integers(min_value=1, max_value=365)),
         ),
         observers=draw(observer_config_strategy()),
     )
@@ -471,8 +459,7 @@ class TestBaseConfigHypothesis:
     )
     @settings(max_examples=100, verbosity=Verbosity.verbose)
     def test_base_config_arbitrary_data_serialization(self, data):
-        """
-        Property: Any dictionary should be serializable through BaseConfig
+        """Property: Any dictionary should be serializable through BaseConfig.
 
         Tests:
         - BaseConfig can handle arbitrary valid dictionary data
@@ -525,8 +512,7 @@ class TestBaseConfigHypothesis:
     )
     @settings(max_examples=50)
     def test_base_config_merge_properties(self, base_data, override_data):
-        """
-        Property: Merging configurations should follow predictable rules
+        """Property: Merging configurations should follow predictable rules.
 
         Tests:
         - Override values always take precedence
@@ -556,8 +542,7 @@ class TestBaseConfigHypothesis:
     @given(st.dictionaries(safe_short_text, safe_text, min_size=1, max_size=10))
     @settings(max_examples=50)
     def test_base_config_file_operations_properties(self, data):
-        """
-        Property: File save/load operations should be lossless
+        """Property: File save/load operations should be lossless.
 
         Tests:
         - Save/load cycle preserves all data
@@ -602,8 +587,7 @@ class TestGlobalConfigHypothesis:
     @given(global_config_strategy())
     @settings(max_examples=50, verbosity=Verbosity.verbose)
     def test_global_config_structure_invariants(self, config):
-        """
-        Property: GlobalConfig should maintain structural invariants
+        """Property: GlobalConfig should maintain structural invariants.
 
         Tests:
         - All required sub-configurations are present and valid
@@ -639,13 +623,11 @@ class TestGlobalConfigHypothesis:
             isinstance(config.paths.plugin_dir, str)
             and len(config.paths.plugin_dir) > 0
         )
-        assert isinstance(config.paths.temp_dir, str) and len(config.paths.temp_dir) > 0
 
         # Property 5: Timeouts and intervals are positive
         assert config.progress.update_interval > 0
         assert config.fast_fail.timeout_cascade_threshold > 0
-        assert config.metrics.publish_interval > 0
-        assert config.metrics.retention_days > 0
+        assert config.metrics.collection_interval > 0
 
     @given(
         global_config_strategy(),
@@ -658,8 +640,7 @@ class TestGlobalConfigHypothesis:
     )
     @settings(max_examples=30)
     def test_global_config_merge_behavior(self, base_config, override_dict):
-        """
-        Property: GlobalConfig merging should maintain configuration validity
+        """Property: GlobalConfig merging should maintain configuration validity.
 
         Tests:
         - Merged configuration remains valid GlobalConfig
@@ -693,8 +674,7 @@ class TestGlobalConfigHypothesis:
     @given(global_config_strategy())
     @settings(max_examples=30)
     def test_global_config_serialization_round_trips(self, config):
-        """
-        Property: All serialization formats should round-trip correctly
+        """Property: All serialization formats should round-trip correctly.
 
         Tests:
         - YAML serialization preserves all data and structure
@@ -743,8 +723,7 @@ class TestExperimentConfigHypothesis:
     @given(experiment_config_strategy())
     @settings(max_examples=30, verbosity=Verbosity.verbose)
     def test_experiment_config_validation_properties(self, config):
-        """
-        Property: ExperimentConfig should enforce structural constraints
+        """Property: ExperimentConfig should enforce structural constraints.
 
         Tests:
         - At least one test is always present
@@ -774,7 +753,7 @@ class TestExperimentConfigHypothesis:
 
                 # Property 5: Implementation names and types are valid
                 assert len(service.implementation.name) > 0
-                assert service.implementation.type in ["iut", "reference", "test"]
+                assert service.implementation.type in ["iut", "testers"]
 
                 # Property 6: Protocol configuration is valid
                 assert len(service.protocol.name) > 0
@@ -788,8 +767,7 @@ class TestExperimentConfigHypothesis:
     @given(experiment_config_strategy())
     @settings(max_examples=20)
     def test_experiment_config_service_graph_properties(self, config):
-        """
-        Property: Service dependencies should form valid directed graphs
+        """Property: Service dependencies should form valid directed graphs.
 
         Tests:
         - No circular dependencies within tests
@@ -816,11 +794,26 @@ class TestExperimentConfigHypothesis:
                     service_name not in service.depends_on
                 ), f"Service {service_name} cannot depend on itself"
 
+            # Property 4: No circular dependencies: the services can be removed
+            # one by one, each once it depends on none left
+            remaining = {
+                service_name: set(service.depends_on)
+                for service_name, service in test.services.items()
+            }
+            while remaining:
+                free = [
+                    service_name
+                    for service_name, dependencies in remaining.items()
+                    if not dependencies & remaining.keys()
+                ]
+                assert free, f"Services {sorted(remaining)} form a dependency cycle"
+                for service_name in free:
+                    del remaining[service_name]
+
     @given(test_config_strategy())
     @settings(max_examples=30)
     def test_test_config_resource_constraints(self, config):
-        """
-        Property: TestConfig should enforce resource constraints
+        """Property: TestConfig should enforce resource constraints.
 
         Tests:
         - Port mappings are valid (1024-65535)
@@ -863,8 +856,7 @@ class TestExperimentConfigHypothesis:
     @given(experiment_config_strategy())
     @settings(max_examples=20)
     def test_experiment_config_serialization_completeness(self, config):
-        """
-        Property: Complex ExperimentConfig should serialize completely
+        """Property: Complex ExperimentConfig should serialize completely.
 
         Tests:
         - All nested structures are preserved in serialization
@@ -906,8 +898,7 @@ class TestExperimentConfigHypothesis:
 
 
 class ConfigurationStateMachine(RuleBasedStateMachine):
-    """
-    Stateful testing for configuration lifecycle and evolution.
+    """Stateful testing for configuration lifecycle and evolution.
 
     Tests complex scenarios involving:
     - Multiple configuration modifications over time
@@ -991,8 +982,7 @@ class TestConfigurationEdgeCases:
     @given(st.integers(min_value=-1000, max_value=0))
     @settings(max_examples=20)
     def test_negative_timeouts_rejected(self, negative_timeout):
-        """
-        Property: Negative timeouts should be rejected by validation
+        """Property: Negative timeouts should be rejected by validation.
 
         Tests:
         - ServiceConfig rejects negative timeouts
@@ -1009,8 +999,7 @@ class TestConfigurationEdgeCases:
     @given(st.integers(min_value=65536, max_value=100000))
     @settings(max_examples=10)
     def test_invalid_port_numbers_rejected(self, invalid_port):
-        """
-        Property: Invalid port numbers should be rejected
+        """Property: Invalid port numbers should be rejected.
 
         Tests:
         - Ports outside 1-65535 range are rejected
@@ -1026,8 +1015,7 @@ class TestConfigurationEdgeCases:
     @given(st.text(min_size=0, max_size=0))
     @settings(max_examples=10)
     def test_empty_required_fields_rejected(self, empty_string):
-        """
-        Property: Empty required string fields should be rejected
+        """Property: Empty required string fields should be rejected.
 
         Tests:
         - Empty implementation names are rejected
@@ -1067,8 +1055,7 @@ class TestConfigurationEdgeCases:
     )
     @settings(max_examples=10)
     def test_empty_test_list_rejected(self, empty_tests):
-        """
-        Property: ExperimentConfig with empty test list should be rejected
+        """Property: ExperimentConfig with empty test list should be rejected.
 
         Tests:
         - ExperimentConfig requires at least one test
@@ -1082,8 +1069,7 @@ class TestConfigurationEdgeCases:
     @given(st.lists(safe_text, min_size=2, max_size=5))
     @settings(max_examples=20)
     def test_duplicate_test_names_rejected(self, names):
-        """
-        Property: Duplicate test names should be rejected
+        """Property: Duplicate test names should be rejected.
 
         Tests:
         - ExperimentConfig enforces unique test names
@@ -1120,8 +1106,7 @@ class TestConfigurationPerformance:
     @given(st.integers(min_value=10, max_value=100))
     @settings(max_examples=5, deadline=10000)  # 10 second deadline
     def test_large_configuration_performance(self, num_services):
-        """
-        Property: Large configurations should be handled efficiently
+        """Property: Large configurations should be handled efficiently.
 
         Tests:
         - Creating configs with many services completes in reasonable time
@@ -1179,8 +1164,7 @@ class TestConfigurationPerformance:
     @given(st.integers(min_value=5, max_value=20))
     @settings(max_examples=3, deadline=15000)
     def test_deep_merge_performance(self, merge_depth):
-        """
-        Property: Deep merge operations should handle nested structures efficiently
+        """Property: Deep merge operations should handle nested structures efficiently.
 
         Tests:
         - Nested merge operations complete in reasonable time
@@ -1222,8 +1206,7 @@ class TestConfigurationPerformance:
 
 
 def generate_test_documentation():
-    """
-    Generate comprehensive test documentation covering all test scenarios.
+    """Generate comprehensive test documentation covering all test scenarios.
 
     Returns detailed report of:
     - Property-based test coverage
@@ -1421,7 +1404,6 @@ if __name__ == "__main__":
         print("  ✓ Running deep merge performance tests...")
         test_performance.test_deep_merge_performance()
 
-        # Run stateful tests
         print("\n🔄 Running Stateful Configuration Evolution Tests...")
         print("  ✓ Configuration state machine testing...")
 

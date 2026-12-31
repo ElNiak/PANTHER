@@ -27,6 +27,8 @@ class ServiceEventType(Enum):
     ERROR = "error"
     DESTROYED = "destroyed"
     TEST_RESULTS = "test_results"
+    COMMAND_MODIFIED = "command_modified"
+    CONFIG_GENERATED = "config_generated"
 
 
 class ServiceEvent(BaseEvent):
@@ -169,7 +171,7 @@ class ServiceDeploymentCompletedEvent(ServiceEvent):
         service_name: str,
         environment: str,
         endpoint: Optional[str] = None,
-        ports: Optional[List[int]] = None,
+        ports: Optional[List[str]] = None,
         deployment_details: Optional[Dict[str, Any]] = None,
     ):
         """Initialize service deployment completed event."""
@@ -415,8 +417,20 @@ class CommandGenerationStartedEvent(ServiceEvent):
         service_name: str,
         phase: str,
         config: Optional[Dict[str, Any]] = None,
+        *,
+        implementation: Optional[str] = None,
+        protocol: Optional[str] = None,
     ):
-        """Initialize command generation started event."""
+        """Initialize command generation started event.
+
+        Args:
+            service_id: Unique service identifier.
+            service_name: Human-readable service name.
+            phase: Command generation phase.
+            config: Configuration for command generation.
+            implementation: Name of the service's implementation.
+            protocol: Name of the protocol the service runs.
+        """
         super().__init__(
             event_type=ServiceEventType.PREPARATION_STARTED,
             service_id=service_id,
@@ -424,6 +438,8 @@ class CommandGenerationStartedEvent(ServiceEvent):
                 "service_name": service_name,
                 "phase": phase,
                 "config": config or {},
+                "implementation": implementation,
+                "protocol": protocol,
                 "action": "command_generation_started",
             },
         )
@@ -439,8 +455,24 @@ class CommandGeneratedEvent(ServiceEvent):
         phase: str,
         command: str,
         command_type: Optional[str] = None,
+        *,
+        implementation: Optional[str] = None,
+        protocol: Optional[str] = None,
+        test_name: Optional[str] = None,
     ):
-        """Initialize command generated event."""
+        """Initialize command generated event.
+
+        Args:
+            service_id: Unique service identifier.
+            service_name: Human-readable service name.
+            phase: Command generation phase.
+            command: Generated command.
+            command_type: Kind of the generated command, such as ``"final"``
+                for the commands a service's entrypoint receives.
+            implementation: Name of the service's implementation.
+            protocol: Name of the protocol the service runs.
+            test_name: Name of the test the service runs in.
+        """
         super().__init__(
             event_type=ServiceEventType.PREPARATION_COMPLETED,
             service_id=service_id,
@@ -449,6 +481,9 @@ class CommandGeneratedEvent(ServiceEvent):
                 "phase": phase,
                 "command": command,
                 "command_type": command_type,
+                "implementation": implementation,
+                "protocol": protocol,
+                "test_name": test_name,
                 "action": "command_generated",
             },
         )
@@ -466,10 +501,23 @@ class CommandModifiedEvent(ServiceEvent):
         modified_command: str,
         modifier: str,  # e.g., "strace", "gperf", etc.
         modification_details: Optional[Dict[str, Any]] = None,
+        *,
+        test_name: Optional[str] = None,
     ):
-        """Initialize command modified event."""
+        """Initialize command modified event.
+
+        Args:
+            service_id: Event entity id.
+            service_name: Name of the modified service.
+            phase: Command phase the modification belongs to.
+            original_command: The modified commands before the change.
+            modified_command: The same commands after the change.
+            modifier: Environment that made the change.
+            modification_details: Further details of the change.
+            test_name: Name of the test the service runs in.
+        """
         super().__init__(
-            event_type=ServiceEventType.PREPARATION_COMPLETED,
+            event_type=ServiceEventType.COMMAND_MODIFIED,
             service_id=service_id,
             data={
                 "service_name": service_name,
@@ -478,6 +526,7 @@ class CommandModifiedEvent(ServiceEvent):
                 "modified_command": modified_command,
                 "modifier": modifier,
                 "modification_details": modification_details or {},
+                "test_name": test_name,
                 "action": "command_modified",
             },
         )
@@ -492,8 +541,18 @@ class DockerBuildStartedEvent(ServiceEvent):
         service_name: str,
         dockerfile_path: str,
         image_name: Optional[str] = None,
+        *,
+        implementation: Optional[str] = None,
     ):
-        """Initialize Docker build started event."""
+        """Initialize Docker build started event.
+
+        Args:
+            service_id: Unique service identifier.
+            service_name: Human-readable service name.
+            dockerfile_path: Path to the Dockerfile.
+            image_name: Docker image name being built.
+            implementation: Name of the service's implementation.
+        """
         super().__init__(
             event_type=ServiceEventType.PREPARATION_STARTED,
             service_id=service_id,
@@ -501,6 +560,7 @@ class DockerBuildStartedEvent(ServiceEvent):
                 "service_name": service_name,
                 "dockerfile_path": dockerfile_path,
                 "image_name": image_name,
+                "implementation": implementation,
                 "action": "docker_build_started",
             },
         )
@@ -571,7 +631,7 @@ class ConfigGeneratedEvent(ServiceEvent):
     ):
         """Initialize config generated event."""
         super().__init__(
-            event_type=ServiceEventType.DEPLOYMENT_STARTED,
+            event_type=ServiceEventType.CONFIG_GENERATED,
             service_id=service_id,
             data={
                 "config_type": config_type,

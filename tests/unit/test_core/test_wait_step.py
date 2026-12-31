@@ -18,8 +18,6 @@ from pydantic import ValidationError
 from panther.config.core.models.experiment import StepsConfig
 from panther.core.test_cases.execution import test_executor as executor_mod
 
-pytestmark = [pytest.mark.unit]
-
 
 class RecordList(logging.Handler):
     """A handler that keeps every record it receives."""

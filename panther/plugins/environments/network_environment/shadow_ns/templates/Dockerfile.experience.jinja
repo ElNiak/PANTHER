@@ -1,73 +1,79 @@
-FROM --platform=linux/amd64 shadow_ns_v1:latest AS shadow_base
-
+{# The image a Shadow test's container starts: the simulator's image, with the
+   files of every service. shadow-template.jinja names the programs where the
+   last stage copies them. #}
 {% for service in services %}
-FROM {{ service.docker_image_tag }} AS {{ service.service_name }}_stage
+FROM --platform=linux/amd64 {{ service.docker_image_tag }} AS {{ service.service_name }}_stage
 
-# Copy files from the service stage to /opt in the final image
-{% for port in service.service_config_to_test.ports %}
-EXPOSE {{ port }}
+# Prepare {{ service.service_name }} in a stage of its own image: the final image
+# takes only its files, not what is set here
+
+{# A role is an enum (read by its name) or a str (read as itself), lowercased; a None role reads client, as the role property does; any other value reads empty. #}
+{% set role_name = service.role.name | default(service.role if service.role is string else ("client" if service.role is none else "")) | lower %}
+ENV ROLE="{{ role_name }}"
+
+{% if service.is_formal_verification_tester is defined and service.is_formal_verification_tester() %}
+# What the tester mounts from this computer under Docker Compose: a build has no
+# volumes, so each folder is a build context
+{% for source in tester_build_sources(services)[service.service_name] %}
+{% if source.read_only %}
+COPY --from={{ source.context }} {{ source.path }} {{ source.target }}
+{% else %}
+{# The folder also holds results, captures and keys: only the sources and headers
+   go in, and none of the image's older ones stays. A link stays a link, as in the
+   mounted folder. #}
+RUN --mount=type=bind,from={{ source.context }},target=/run/panther_tester_model <<'END_OF_THE_TESTER_MODEL'
+set -e
+mkdir -p '{{ source.target }}'
+find '{{ source.target }}' \( -type f -o -type l \) \( -name '*.ivy' -o -name '*.h' \) -delete
+cd /run/panther_tester_model
+find . \( -type f -o -type l \) \( -name '*.ivy' -o -name '*.h' \) -exec sh -c '
+    for file; do mkdir -p "$0/${file%/*}" && cp -P "$file" "$0/$file" || exit 1; done
+' '{{ source.target }}' {} +
+END_OF_THE_TESTER_MODEL
+{% endif %}
 {% endfor %}
 
-# Set container working directory
-# WORKDIR "{{ service.run_cmd["run_cmd"]["working_dir"] }}"
-
-# Add service-specific environment variables
-ENV ROLE="{{ service.role.name }}"
-ENV UID=${UID}
-ENV GID=${GID}
-{% for key, value in service.environments.items() %}
-ENV {{ key }}="{{ value }}"
+{% endif %}
+# Prepare and compile the service, in one shell: the compilation reads what the
+# pre-compilation exports. The simulator starts each program by itself, so no
+# later step runs.
+{# The delimiter is one no step has a line of: a step's own heredoc may end in EOF. #}
+RUN <<'END_OF_THE_SERVICE_BUILD'
+#!/bin/bash
+# The service's own variables
+{# Each value as text for a double-quoted string, without the names no shell can
+   export: PANTHER logs a WARNING for each of those. #}
+{% for key, text in build_exports[service.service_name].items() %}
+export {{ key }}="{{ text }}"
 {% endfor %}
-
-# Define the command for the service
-RUN <<EOF
+# The folders a program writes its files in, which the final stage copies
+mkdir -p /app/logs/pre-compile /app/logs/compile /app/logs/artifacts /app/logs/runtime /app/coordination
+{% if service.is_formal_verification_tester is defined and service.is_formal_verification_tester() %}
+# The final stage copies this folder, which an image may not have
+mkdir -p /usr/local/lib/python3.10
+{% endif %}
 echo "Running pre-compilation commands:"
-{% for cmd in service.run_cmd["pre_compile_cmds"] %}
-{{ cmd }}
+{% for step in service.run_cmd["pre_compile_cmds"] or [] %}
+{{ step if step is string else step.command }}
 {% endfor %}
-EOF
-
-RUN <<EOF
 echo "Running compilation commands:"
-{% for cmd in service.run_cmd["compile_cmds"] %}
-{{ cmd }}
+{% for step in service.run_cmd["compile_cmds"] or [] %}
+{{ step if step is string else step.command }}
 {% endfor %}
-EOF
+END_OF_THE_SERVICE_BUILD
 
-RUN <<EOF
-echo "Running post-compilation commands:"
-{% for cmd in service.run_cmd["post_compile_cmds"] %}
-{{ cmd }}
 {% endfor %}
-EOF
-{% endfor %}
+# Final stage: the simulator
+FROM --platform=linux/amd64 {{ additional_param.simulator_image }}
 
-# Final stage
-FROM --platform=linux/amd64 shadow_ns_v1:latest
-WORKDIR /
-ENV DEBIAN_FRONTEND=noninteractive
-USER root
-
+# Copy files from each service's stage: a formal tester's /opt to /opt, every
+# other service's to /opt/<service>
 {% for service in services %}
-{% if "ivy" in service.service_name %}
+{% if service.is_formal_verification_tester is defined and service.is_formal_verification_tester() %}
 COPY --from={{ service.service_name }}_stage /usr/local/lib/python3.10 /usr/local/lib/python3.10
 COPY --from={{ service.service_name }}_stage /opt /opt
 {% else %}
 COPY --from={{ service.service_name }}_stage /opt /opt/{{ service.service_name }}
 {% endif %}
+COPY --from={{ service.service_name }}_stage /app/logs /app/logs/{{ service.service_name }}
 {% endfor %}
-
-COPY --from=shadow_ns_v1 /shadow /shadow
-COPY --from=shadow_ns_v1 /root/.cargo/ /root/.cargo/
-COPY --from=shadow_ns_v1 /root/.local/ /root/.local/
-COPY --from=shadow_ns_v1 /usr/include/shadow.h /usr/include/shadow.h
-COPY --from=shadow_ns_v1 /etc/shadow /etc/shadow
-
-ENV PATH="/root/.local/bin:/root/.cargo/bin:${PATH}"
-ENV PATH="/shadow/build:/root/shadow/build/:${PATH}"
-RUN rustup default stable
-RUN rm -rf shadow.data/
-
-ADD {{ additional_param }} /shadow_ns_config.yml
-ENV RUST_BACKTRACE=1
-ENTRYPOINT [ "/bin/bash", "-c", "shadow /shadow_ns_config.yml --data-directory /app/logs/shadow.data > /app/logs/shadow_stdout.log 2> /app/logs/shadow_stderr.log; {% for service in services %}{% if not test_config.services[service.service_name].implementation.type.name == "testers" %}{% set replacement_path = '/opt/' ~ service.service_name ~ '/' %}{% else %}{% set replacement_path = '/opt/'%}{% endif %}{% for cmd in service.run_cmd["post_run_cmds"] %}{{ cmd | replace("\n", "") | replace('/opt/', replacement_path) | replace("/app/logs/", "/app/logs/" ~ service.service_name ~ "/") }}{% endfor -%}{% endfor -%}" ]

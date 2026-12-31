@@ -10,7 +10,7 @@ and the [full API reference](../panther/panther/config/index.md) for all classes
 ## Minimal Configuration
 
 ```yaml
-;--8<-- "experiment-config/base/experiment_config_example_minimal_docker.yaml:1:10"
+--8<-- "experiment-config/protocols/quic/quic_demo_quickstart.yaml:1:38"
 ```
 
 ## Logging Configuration
@@ -18,7 +18,7 @@ and the [full API reference](../panther/panther/config/index.md) for all classes
 Control log verbosity per-feature:
 
 ```yaml
-;--8<-- "experiment-config/base/experiment_config_example_minimal_docker.yaml:1:8"
+--8<-- "experiment-config/base/experiment_config_example_minimal_docker.yaml:1:15"
 ```
 
 ## Test Definition
@@ -26,7 +26,7 @@ Control log verbosity per-feature:
 Each test defines a network environment and services:
 
 ```yaml
-;--8<-- "experiment-config/base/experiment_config_example_minimal_docker.yaml:105:130"
+--8<-- "experiment-config/protocols/quic/quic_demo_quickstart.yaml:14:38"
 ```
 
 !!! tip
@@ -35,7 +35,7 @@ Each test defines a network environment and services:
 ## Docker Settings
 
 ```yaml
-;--8<-- "experiment-config/base/experiment_config_example_minimal_docker.yaml:99:104"
+--8<-- "experiment-config/base/experiment_config_example_minimal_docker.yaml:88:92"
 ```
 
 ## See Also

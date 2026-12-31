@@ -28,6 +28,7 @@ from panther.webapp.components.display.service_log_browser import service_log_br
 from panther.webapp.components.status.error_boundary import error_boundary
 from panther.webapp.components.status.status_badge import status_badge
 from panther.webapp.services.results import ResultsService
+from panther.webapp.services.results.test_data_mixin import shown_text
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +67,6 @@ def test_detail_panel(
         if duration is not None:
             ui.label(f"{duration:.1f}s").classes("text-caption text-grey-7")
 
-    # Error message
     error_msg = info.get("error_message")
     if error_msg:
         # Strip ANSI escape codes for display
@@ -75,7 +75,10 @@ def test_detail_panel(
         clean_msg = re.sub(r"\x1b\[[0-9;]*m", "", error_msg).strip()
         with ui.card().classes("w-full bg-red-1 q-pa-sm q-mb-md"):
             ui.label("Error").classes("text-caption text-red-9 font-bold")
-            ui.label(clean_msg).classes("text-body2 text-red-8")
+            # The cause may have several lines, and a path longer than the card
+            ui.label(clean_msg).classes(
+                "text-body2 text-red-8 whitespace-pre-wrap break-words"
+            )
 
     # --- Sub-tabs within the test detail ---
     with ui.tabs().classes("w-full") as test_tabs:
@@ -126,26 +129,32 @@ def _render_analysis_tab(detail: dict[str, Any]):
             with ui.expansion(
                 result_name.replace("_", " ").title(), icon="science"
             ).classes("w-full q-mb-sm"):
-                # Show formatted summary if available
-                if isinstance(data, dict) and "results" in data:
-                    results = data["results"]
-                    if isinstance(results, dict):
-                        passed = results.get("passed", None)
-                        if passed is not None:
-                            badge_color = "green" if passed else "red"
-                            badge_text = "Passed" if passed else "Failed"
-                            ui.badge(badge_text, color=badge_color).classes("q-mb-sm")
+                # Its own boundary: one result that cannot be shown leaves the others
+                with error_boundary(result_name):
+                    _render_analysis_result(data)
 
-                        summary_text = results.get("analysis_summary", "")
-                        if summary_text:
-                            ui.label(summary_text).classes(
-                                "text-body2 text-grey-8 q-mb-sm"
-                            )
 
-                # Full JSON
-                ui.code(format_json(data), language="json").classes("w-full").style(
-                    "max-height: 400px; overflow: auto"
+def _render_analysis_result(data: Any):
+    """Render one analysis result: its verdict and summary, then its JSON."""
+    # Show formatted summary if available
+    if isinstance(data, dict) and "results" in data:
+        results = data["results"]
+        if isinstance(results, dict):
+            passed = results.get("passed", None)
+            if passed is not None:
+                badge_color = "green" if passed else "red"
+                badge_text = "Passed" if passed else "Failed"
+                ui.badge(badge_text, color=badge_color).classes("q-mb-sm")
+
+            summary_text = results.get("analysis_summary", "")
+            if summary_text:
+                ui.label(shown_text(summary_text)).classes(
+                    "text-body2 text-grey-8 q-mb-sm"
                 )
+
+    ui.code(format_json(data), language="json").classes("w-full").style(
+        "max-height: 400px; overflow: auto"
+    )
 
 
 def _render_test_events_tab(

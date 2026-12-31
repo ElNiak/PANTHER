@@ -35,9 +35,10 @@ def test_strace_environment_initialization(strace_environment):
 
 
 def test_strace_environment_to_command(strace_environment):
-    command = strace_environment.to_command()
+    command = strace_environment.to_command("/app/logs/server_strace.log")
     assert isinstance(command, str)
     assert "strace" in command
+    assert "-o /app/logs/server_strace.log" in command
 
 
 def test_strace_environment_setup_environment(strace_environment):

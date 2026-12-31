@@ -1,8 +1,20 @@
 """Strace execution environment plugin."""
 
-import platform
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
+import contextlib
+import errno
+import logging
+import os
+import re
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import tempfile
+import time
+from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
 
+from panther.core.command_processor import masked_command_text
 from panther.core.observer.management.event_manager import EventManager
 from panther.plugins.core.plugin_decorators import register_plugin
 from panther.plugins.core.structures.plugin_type import PluginType
@@ -13,12 +25,305 @@ from panther.plugins.environments.execution_environment.command_generation_utils
     create_execution_environment_builder,
 )
 from panther.plugins.environments.execution_environment.strace.config_schema import (
+    _OUTPUT_FORMAT_FLAGS,
+    _TIMESTAMP_FLAGS,
     StraceConfig,
+    _injected_syscalls,
 )
 from panther.plugins.services.services_interface import IServiceManager
 
 if TYPE_CHECKING:
     pass
+
+# Removes what strace writes before a syscall's name: -f's process id, the
+# timestamp_format flag's time (-t, -tt, -ttt or -r), then the instruction
+# pointer that -i (passed through additional_parameters) writes in brackets:
+# hex digits, or question marks when strace cannot read the pointer.
+# Separate -e expressions, not one with ';': the command builder warns on a
+# step with more than five ';'.
+_STRIP_LINE_PREFIX = (
+    "sed -E -e 's/^[0-9]+ +//' -e 's/^ *[0-9][0-9:.]* +//' -e 's/^\\[[0-9a-f?]+] +//'"
+)
+
+# The architectures, as a Docker platform names them after its OS part, whose
+# images get strace's -k.
+_STACK_TRACE_ARCHITECTURES = ("amd64", "x86_64", "386")
+
+
+def _is_x86_platform(target_platform: Optional[str]) -> bool:
+    """Tell whether a Docker platform names an x86 image.
+
+    Args:
+        target_platform: The image's platform, such as 'linux/amd64'. None or
+            '' is read as 'linux/amd64', as the gdb environment reads it.
+
+    Returns:
+        bool: True when the architecture part (the part after the OS, or the
+        whole value when it has no '/') is amd64, x86_64 or 386.
+    """
+    parts = (target_platform or "linux/amd64").lower().split("/")
+    architecture = parts[1] if len(parts) > 1 else parts[0]
+    return architecture in _STACK_TRACE_ARCHITECTURES
+
+
+# How long PANTHER lets the building of one missing report take, in seconds.
+REPORT_TIMEOUT_SECONDS = 10
+
+# How much of a log is copied between two looks at that limit, in bytes.
+_COPY_CHUNK_BYTES = 1024 * 1024
+
+# The service names that the host's shell reads as plain text and that name no
+# folder but their own.
+_PLAIN_SERVICE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+
+
+def _summary_commands(service_name: str, named_log: str, log: str, report: str) -> str:
+    """Build the shell lines that write a strace log's summary.
+
+    The service's after-run step and PANTHER, on the host, run the same lines.
+    They quote none of the values, so none may hold a space or a character the
+    shell reads.
+
+    The spacing of the counts follows the tools of the side that writes the
+    summary: on macOS it differs from the container's. The date line gives that
+    side's time zone: UTC in the containers, the user's own on the host.
+
+    Args:
+        service_name: The service, as the summary's title names it.
+        named_log: The log's path, as the summary's header gives it.
+        log: The path the lines read the log from.
+        report: The path the lines write the summary to.
+
+    Returns:
+        str: The lines, without a newline at the end.
+    """
+    return f"""
+echo "=== Strace Analysis for {service_name} ===" > {report}
+echo "Generated at: $(date)" >> {report}
+echo "Strace output file: {named_log}" >> {report}
+echo "" >> {report}
+
+# System call counts
+echo "=== Top 20 System Calls ===" >> {report}
+if [ -f "{log}" ]; then
+    {_STRIP_LINE_PREFIX} {log} | grep -oE '^[a-z0-9_]+\\(' | sed 's/($//' | sort | uniq -c | sort -nr | head -20 >> {report} 2>/dev/null || echo "No system calls found" >> {report}
+else
+    echo "Strace output file not found" >> {report}
+fi
+
+echo "" >> {report}
+
+# Network activity analysis
+echo "=== Network Activity Summary ===" >> {report}
+if [ -f "{log}" ]; then
+    echo "Network system calls:" >> {report}
+    grep -E '(socket|connect|bind|listen|accept|accept4|send|sendto|sendmsg|recv|recvfrom|recvmsg)\\(' {log} | wc -l >> {report} 2>/dev/null || echo "0" >> {report}
+
+    echo "File I/O operations:" >> {report}
+    grep -E '(read|write|open|openat|close)\\(' {log} | wc -l >> {report} 2>/dev/null || echo "0" >> {report}
+else
+    echo "No network activity data available" >> {report}
+fi
+
+echo "" >> {report}
+
+# Error analysis
+echo "=== Error Analysis ===" >> {report}
+if [ -f "{log}" ]; then
+    echo "Common errors found:" >> {report}
+    {_STRIP_LINE_PREFIX} {log} | grep -E 'EACCES|ENOENT|EPERM|ECONNREFUSED|ETIMEDOUT|EADDRINUSE' | sed 's/(.*//' | cut -d' ' -f1 | sort | uniq -c | sort -nr >> {report} 2>/dev/null || echo "No errors found" >> {report}
+else
+    echo "No error data available" >> {report}
+fi
+
+echo "" >> {report}
+
+# Performance insights
+echo "=== Performance Insights ===" >> {report}
+if [ -f "{log}" ]; then
+    echo "Process lifecycle:" >> {report}
+    grep -E '(execve|fork|clone|exit_group)\\(' {log} | wc -l >> {report} 2>/dev/null || echo "0 lifecycle events" >> {report}
+
+    echo "Signal handling:" >> {report}
+    grep -E '(signal|kill|sigaction)\\(' {log} | wc -l >> {report} 2>/dev/null || echo "0 signal events" >> {report}
+else
+    echo "No performance data available" >> {report}
+fi
+
+echo "Analysis complete" >> {report}
+""".strip()
+
+
+def _detailed_commands(service_name: str, log: str, report: str) -> str:
+    """Build the shell lines that write a strace log's detailed report.
+
+    As for the summary, both sides run them, and they quote none of the values.
+    For a log that holds a NUL byte, what grep writes in place of the lines
+    depends on its version, so the two sides' reports, and the summary's counts,
+    can differ.
+
+    Args:
+        service_name: The service, as the report's title names it.
+        log: The path the lines read the log from.
+        report: The path the lines write the report to.
+
+    Returns:
+        str: The lines, without a newline at the end.
+    """
+    return f"""
+echo "=== Detailed Strace Analysis for {service_name} ===" > {report}
+echo "" >> {report}
+
+if [ -f "{log}" ]; then
+    echo "=== All Unique System Calls ===" >> {report}
+    {_STRIP_LINE_PREFIX} {log} | grep -oE '^[a-z0-9_]+\\(' | sed 's/($//' | sort -u >> {report} 2>/dev/null
+
+    echo "" >> {report}
+    echo "=== File Operations ===" >> {report}
+    grep -E '(open|openat|creat)\\(' {log} | head -50 >> {report} 2>/dev/null || echo "No file operations found" >> {report}
+
+    echo "" >> {report}
+    echo "=== Network Operations ===" >> {report}
+    grep -E '(socket|connect|bind|listen|accept4|sendto|sendmsg|recvfrom|recvmsg)\\(' {log} | head -50 >> {report} 2>/dev/null || echo "No network operations found" >> {report}
+else
+    echo "Strace output file not found for detailed analysis" >> {report}
+fi
+""".strip()
+
+
+def _finish_report(commands: str, report: str) -> str:
+    """Keep a container's report from its own name until its lines have ended.
+
+    A step that is killed, or whose last write fails, leaves '<report>.tmp'
+    only. A write that fails earlier in the lines goes unnoticed.
+
+    Args:
+        commands: The lines that write the report to '<report>.tmp'. The last
+            one's status tells whether the last write worked.
+        report: The report's path in the container.
+
+    Returns:
+        str: The lines, then the move into place. No newline follows the move:
+        the command builder appends ' || echo ...' to the last line.
+    """
+    return f"{commands} && mv -f {report}.tmp {report}"
+
+
+def _is_filled_file(status: os.stat_result) -> bool:
+    """Tell whether a file's status is that of a regular file with content."""
+    return stat.S_ISREG(status.st_mode) and status.st_size > 0
+
+
+def _open_trace(log: str) -> Optional[Tuple[int, int]]:
+    """Open a strace log for reading, without following a link or waiting.
+
+    The log lies in a folder that the container can write in, so the file is
+    judged after it is opened: what takes its place later is not read.
+
+    Args:
+        log: The log's path on the host.
+
+    Returns:
+        Optional[Tuple[int, int]]: The open file's descriptor, which the caller
+        closes, and the size it has. None when there is no trace: a missing or
+        empty log, or anything but a regular file. A link counts among these,
+        since a container can point it at any file of the host.
+
+    Raises:
+        OSError: If the log has content and cannot be read.
+    """
+    try:
+        # Without O_NONBLOCK, a FIFO would wait for its writer; without
+        # O_NOCTTY, a terminal could become this process's own.
+        descriptor = os.open(
+            log, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+        )
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError:
+        with contextlib.suppress(FileNotFoundError):
+            if _is_filled_file(os.lstat(log)):
+                raise
+        return None
+    status = os.fstat(descriptor)
+    if _is_filled_file(status):
+        return descriptor, status.st_size
+    os.close(descriptor)
+    return None
+
+
+def _copy_trace(descriptor: int, size: int, copy: str, deadline: float) -> None:
+    """Copy the start of an open strace log.
+
+    Args:
+        descriptor: The open log. A service may still be writing to it.
+        size: How many bytes to copy, at most.
+        copy: The path to write the copy to.
+        deadline: The time.monotonic() value at which to give up.
+
+    Raises:
+        OSError: If the log cannot be read or the copy cannot be written.
+        subprocess.TimeoutExpired: If the deadline passes before the end.
+    """
+    left = size
+    with open(copy, "wb") as target:
+        while left > 0:
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired("copy", REPORT_TIMEOUT_SECONDS)
+            chunk = os.read(descriptor, min(left, _COPY_CHUNK_BYTES))
+            if not chunk:
+                break
+            target.write(chunk)
+            left -= len(chunk)
+
+
+def _run_report_commands(commands: str, folder: str, deadline: float) -> None:
+    """Run a report's lines in bash on the host, their output discarded.
+
+    A program that fails inside the lines goes unnoticed unless it is the last,
+    as in the container.
+
+    Args:
+        commands: The lines to run.
+        folder: The folder to run them in.
+        deadline: The time.monotonic() value at which to give up.
+
+    Raises:
+        OSError: If bash cannot be started.
+        subprocess.CalledProcessError: If bash ends with another status than 0.
+        subprocess.TimeoutExpired: If bash still runs at the deadline.
+    """
+    # Nothing else of the user's environment: BASH_ENV, an exported function or
+    # GREP_OPTIONS would change what the lines write. The locale is the
+    # containers', for the sort order and the date's form.
+    environment = {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "LC_ALL": "C",
+        "TMPDIR": os.path.abspath(folder),
+    }
+    if "TZ" in os.environ:
+        environment["TZ"] = os.environ["TZ"]
+    process = subprocess.Popen(
+        ["bash", "-c", commands],
+        cwd=folder,
+        env=environment,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        status = process.wait(timeout=max(0.0, deadline - time.monotonic()))
+    except BaseException:
+        # Without the group, only bash would end: the programs it started
+        # would read a long log to its end.
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.kill()
+        process.wait()
+        raise
+    if status != 0:
+        raise subprocess.CalledProcessError(status, "bash")
 
 
 @register_plugin(
@@ -39,11 +344,21 @@ class StraceEnvironment(BaseExecutionEnvironment):
     or network-focused subsets, child process following, and automated
     post-processing with statistical analysis.
 
+    The service's after-run step writes the reports. A test often ends while
+    the service still runs, and its container is then killed before that step,
+    so a report that is missing when the outputs are collected, or at teardown,
+    is built on the host from the strace log.
+
     Configuration via ``StraceConfig``:
         - ``strace_binary``: Path to strace executable.
         - ``trace_all_syscalls`` / ``trace_network_syscalls``: Tracing scope.
         - ``excluded_syscalls``: Syscalls to exclude.
-        - ``generate_detailed_analysis``: Enable post-processing reports.
+        - ``output_format``: strace's -v (verbose) or -e raw=all (raw).
+        - ``include_kernel_stack`` / ``stack_traces``: strace's -k, for an
+          x86 image only.
+        - ``timeout``: Run strace under ``timeout N`` when set above 0.
+        - ``generate_detailed_analysis``: Add the detailed report
+          (``strace_detailed``); the summary is always written.
 
     Output files:
         - ``strace_log``: Raw syscall trace with arguments and return values.
@@ -51,7 +366,8 @@ class StraceEnvironment(BaseExecutionEnvironment):
         - ``strace_detailed``: Extended analysis (optional).
 
     Attributes:
-        target_platform: Target platform for platform-specific options.
+        target_platform: The image's Docker platform, such as 'linux/amd64',
+            which decides whether -k is passed. None is read as linux/amd64.
     """
 
     def __init__(
@@ -69,6 +385,8 @@ class StraceEnvironment(BaseExecutionEnvironment):
         )
 
         self.target_platform = target_platform
+        # The reports the host could not build: each is tried once.
+        self._unbuilt_reports: Set[str] = set()
 
     def get_output_patterns(self) -> List[Tuple[str, str]]:
         """Get strace-specific output patterns.
@@ -94,6 +412,119 @@ class StraceEnvironment(BaseExecutionEnvironment):
             "strace_error": ["*strace*.err", "*strace*error*"],
             "strace_filtered": ["strace_filtered_*.log"],
         }
+
+    def collect_outputs(self) -> Dict[str, str]:
+        """Collect the outputs, after building the reports that are missing.
+
+        A report built while its service still runs describes the log as it
+        stood then; it is not built again at teardown.
+
+        Returns:
+            Dict[str, str]: Each output's key and its path on the host.
+        """
+        self._build_missing_reports()
+        return super().collect_outputs()
+
+    def teardown_environment(self) -> None:
+        """Tear down, then build the reports that are still missing.
+
+        The outputs of a test that raised are never collected. The network
+        environment, torn down first, has ended the containers by now.
+        """
+        super().teardown_environment()
+        self._build_missing_reports()
+
+    def _build_missing_reports(self) -> None:
+        """Build on the host each registered report that has a log but no file.
+
+        A report that cannot be built is left out with one WARNING, which names
+        the kind of error only: the error's own text could be read in the
+        test's log as the test's own failure or time-out.
+        """
+        for info in list(self.output_files.values()):
+            report_type, service_name = info["type"], info["service"]
+            if report_type not in ("strace_summary", "strace_detailed"):
+                continue
+            log_info = self.output_files.get(f"strace_log_{service_name}")
+            if log_info is None or info["path"] in self._unbuilt_reports:
+                continue
+            if not _PLAIN_SERVICE_NAME.fullmatch(service_name):
+                self.logger.debug(
+                    "No %s is built on the host for service %r: its name is not "
+                    "plain text to a shell",
+                    report_type,
+                    service_name,
+                )
+                continue
+            report = self._resolve_container_path_to_host(info["path"], service_name)
+            log = self._resolve_container_path_to_host(log_info["path"], service_name)
+            try:
+                if not os.path.exists(report):
+                    self._build_report(
+                        report_type, service_name, log_info["path"], log, report
+                    )
+            except (OSError, subprocess.SubprocessError) as error:
+                self._unbuilt_reports.add(info["path"])
+                self.logger.warning(
+                    "The %s report %s was not built from the strace log %s, which "
+                    "is kept (%s)",
+                    report_type,
+                    report,
+                    log,
+                    type(error).__name__,
+                )
+
+    def _build_report(
+        self, report_type: str, service_name: str, named_log: str, log: str, report: str
+    ) -> None:
+        """Build one report on the host, if its log holds a trace.
+
+        The lines read a copy of the log: the container cannot change it, and it
+        ends where the log ended when it was opened. The copy and the lines share
+        REPORT_TIMEOUT_SECONDS.
+
+        Args:
+            report_type: 'strace_summary' or 'strace_detailed'.
+            service_name: The traced service.
+            named_log: The log's path in the container.
+            log: The log's path on the host.
+            report: The report's path on the host.
+
+        Raises:
+            OSError: If the log cannot be read or is larger than half of the
+                free disk, the copy or the report cannot be written, or bash
+                cannot be started.
+            subprocess.SubprocessError: If bash fails, or the time runs out.
+        """
+        deadline = time.monotonic() + REPORT_TIMEOUT_SECONDS
+        trace = _open_trace(log)
+        if trace is None:
+            return
+        descriptor, size = trace
+        try:
+            # The services and PANTHER's own log still write to this disk.
+            if size > shutil.disk_usage(self.output_dir).free // 2:
+                raise OSError(errno.ENOSPC, "No room for a copy of the strace log")
+            with tempfile.TemporaryDirectory(
+                prefix=".", dir=self.output_dir, ignore_cleanup_errors=True
+            ) as folder:
+                _copy_trace(descriptor, size, os.path.join(folder, "log"), deadline)
+                # Names in the working folder: the output folder's own path may
+                # hold a space, which the lines do not quote.
+                if report_type == "strace_summary":
+                    commands = _summary_commands(
+                        service_name, named_log, "log", "report"
+                    )
+                else:
+                    commands = _detailed_commands(service_name, "log", "report")
+                _run_report_commands(commands, folder, deadline)
+                # A report the after-run step has finished meanwhile stays. One
+                # that it finishes between this look and the move is replaced.
+                if not os.path.exists(report):
+                    os.replace(os.path.join(folder, "report"), report)
+                    self.logger.debug("Built %s on the host: %s", report_type, report)
+        finally:
+            os.close(descriptor)
 
     def _setup_plugin_specific_environment(
         self, services_managers: List[IServiceManager], timestamp: str
@@ -140,13 +571,13 @@ class StraceEnvironment(BaseExecutionEnvironment):
             self.logger.debug(f"  Log file: {strace_output_file}")
             self.logger.debug(f"  Summary file: {strace_summary_file}")
 
-            # Build the strace command using the utility method
-            strace_cmd = self._build_strace_command(strace_output_file)
-            self.logger.debug(f"Built strace command for {service_name}: {strace_cmd}")
+            main_wrapper = self.to_command(output_file=strace_output_file)
+            self.logger.debug(
+                f"Built strace command for {service_name}: {main_wrapper}"
+            )
 
-            # Split strace command into setup and main wrapper parts
-            setup_commands, main_wrapper = self._split_strace_command(
-                strace_cmd, service_name
+            setup_commands = self._strace_setup_commands(
+                strace_output_file, service_name
             )
 
             self.logger.debug(
@@ -157,12 +588,7 @@ class StraceEnvironment(BaseExecutionEnvironment):
             # Add the strace wrapper using new architecture
             self.logger.debug(f"Adding strace wrapper command for {service_name}")
             command_builder.add_wrapper_command(
-                wrapper_command="",  # Legacy parameter - not used with new architecture
                 description=f"Setup strace wrapper for {command_builder.service_name}\n",
-                additional_env_vars={
-                    "STRACE_OUTPUT": strace_output_file,
-                    "STRACE": "1",
-                },
                 is_critical=False,
                 setup_commands=setup_commands,
                 main_command_wrapper=main_wrapper,
@@ -177,17 +603,22 @@ class StraceEnvironment(BaseExecutionEnvironment):
             # Build and apply all commands to the service
             self.logger.debug(f"About to build and apply commands for {service_name}")
             results = command_builder.build_and_apply(self.modify_service_commands)
-            self.logger.debug(f"build_and_apply returned for {service_name}: {results}")
+            shown = (
+                masked_command_text(results)
+                if self.logger.isEnabledFor(logging.DEBUG)
+                else ""
+            )
+            self.logger.debug(f"build_and_apply returned for {service_name}: {shown}")
 
             self.logger.info(
                 "Successfully configured strace for service %s",
                 command_builder.service_name,
             )
-            self.logger.debug("Applied modifications: %s", results)
+            self.logger.debug("Applied modifications: %s", shown)
 
             # Debug: Check if modification callback was actually called
             self.logger.debug(
-                f"Strace configuration completed for {service_name}. Callback results: {results}"
+                f"Strace configuration completed for {service_name}. Callback results: {shown}"
             )
 
     def _build_strace_command(self, output_file: str) -> str:
@@ -199,10 +630,6 @@ class StraceEnvironment(BaseExecutionEnvironment):
         Returns:
             str: Complete strace command
         """
-        # Create directory for output file to ensure it can be written
-        output_dir = "/".join(output_file.split("/")[:-1])
-        mkdir_cmd = f"mkdir -p {output_dir}; touch {output_file};"
-
         # Get strace binary
         strace_binary = self._get_config_value("strace_binary", "strace")
 
@@ -211,37 +638,68 @@ class StraceEnvironment(BaseExecutionEnvironment):
         # Add output file
         command_parts.extend(["-o", output_file])
 
-        # Include kernel stack if enabled
-        include_kernel_stack = self._get_config_value("include_kernel_stack")
-        if include_kernel_stack:
-            machine = platform.machine().lower()
-            command_parts.append("-k") if machine in ["x86_64", "i386", "i686"] else ""
+        # A stack trace after each syscall: either field asks for it, and the
+        # image's platform, not the machine PANTHER runs on, decides.
+        stack_traces = self._get_config_value(
+            "include_kernel_stack"
+        ) or self._get_config_value("stack_traces")
+        if stack_traces and _is_x86_platform(self.target_platform):
+            command_parts.append("-k")
 
-        command_parts.extend(("-tt", "-yy", "-f", "-yy"))  # "-e verbose=all"
+        command_parts.extend(
+            _OUTPUT_FORMAT_FLAGS[self._get_config_value("output_format", "normal")]
+        )
+
+        timestamp_flag = _TIMESTAMP_FLAGS[self._get_config_value("timestamp_format")]
+        if timestamp_flag:
+            command_parts.append(timestamp_flag)
+        if self._get_config_value("decode_fds"):
+            command_parts.append("-yy")
+        if self._get_config_value("trace_children"):
+            command_parts.append("-f")
+        string_limit = self._get_config_value("string_limit")
+        if string_limit is not None:
+            command_parts.extend(["-s", str(string_limit)])
         # Exclude specified syscalls
         excluded_syscalls = self._get_config_value("excluded_syscalls")
-        if excluded_syscalls:
-            excluded = ",".join(excluded_syscalls)
-            command_parts.extend(["-e", f"trace=!{excluded}"])
 
-        # Focus on network syscalls if enabled
+        inject_errors = self._get_config_value("inject_errors")
+
+        # Trace only the selected syscall classes unless all are traced
         trace_all_syscalls = self._get_config_value("trace_all_syscalls")
         if trace_all_syscalls:
-            command_parts.append("-e trace=all")
+            # One trace= qualifier: every syscall but the excluded ones. An
+            # empty name names no syscall, so it is left out of the list.
+            excluded = ",".join(name for name in excluded_syscalls or [] if name)
+            command_parts.extend(
+                ["-e", f"trace=!{excluded}" if excluded else "trace=all"]
+            )
+        elif excluded_syscalls:
+            # No class is selected here: StraceConfig refuses an exclusion
+            # beside one.
+            excluded = ",".join(excluded_syscalls)
+            command_parts.extend(["-e", f"trace=!{excluded}"])
         else:
+            traced = []
             trace_network_syscalls = self._get_config_value("trace_network_syscalls")
             if trace_network_syscalls:
-                network_syscalls = (
-                    "network,read,write,send,recv,connect,bind,listen,accept"
+                traced.extend(
+                    "network,read,write,send,recv,connect,bind,listen,accept".split(",")
                 )
-                command_parts.extend(["-e", f"trace={network_syscalls}"])
+            if self._get_config_value("trace_file_syscalls"):
+                traced.append("file")
+            if traced:
+                # strace injects only into syscalls it traces. Without a class
+                # every syscall is traced, and a name here would narrow that.
+                for name in _injected_syscalls(inject_errors):
+                    if name not in traced:
+                        traced.append(name)
+                command_parts.extend(["-e", f"trace={','.join(traced)}"])
+
+        if inject_errors:
+            command_parts.extend(["-e", f"inject={inject_errors}"])
 
         strace_cmd = " ".join(command_parts)
-
-        # Timeout (DISABLED: Let service-level timeout handle process lifecycle)
-        # timeout = self._get_config_value("timeout")
-        # if timeout:
-        #     strace_cmd = f"timeout {timeout} {strace_cmd}"
 
         # Add any additional parameters
         additional_parameters = self._get_config_value("additional_parameters")
@@ -249,71 +707,69 @@ class StraceEnvironment(BaseExecutionEnvironment):
             additional = " ".join(additional_parameters)
             strace_cmd = f"{strace_cmd} {additional}"
 
-        # Return command with directory creation
-        return f"{mkdir_cmd} && {strace_cmd}"
+        # None and 0 leave strace to the run's own timeout.
+        timeout = self._get_config_value("timeout")
+        if timeout:
+            strace_cmd = f"timeout {timeout} {strace_cmd}"
 
-    def _split_strace_command(
-        self, full_strace_cmd: str, service_name: str
-    ) -> Tuple[List[str], str]:
-        """Split the full strace command into setup commands and main wrapper.
+        return strace_cmd
+
+    def _strace_setup_commands(self, output_file: str, service_name: str) -> List[str]:
+        """Build the setup commands that run before the wrapped service.
 
         Args:
-            full_strace_cmd: The complete strace command (includes setup)
+            output_file: Path to write strace output
             service_name: Name of the service for logging
 
         Returns:
-            Tuple of (setup_commands_list, main_command_wrapper)
+            List[str]: The output file creation and the strace availability check,
+            whose log names the configured strace binary.
         """
-        # Split the command at '&&' to separate setup from main strace command
-        parts = full_strace_cmd.split(" && ", 1)
+        # Create directory for output file to ensure it can be written
+        output_dir = "/".join(output_file.split("/")[:-1])
+        setup_commands = [f"mkdir -p {output_dir}; touch {output_file};"]
 
-        if len(parts) == 2:
-            mkdir_cmd = parts[0]  # Directory creation
-            strace_base_cmd = parts[1]  # Main strace command without the target
-        else:
-            # No && separator, assume the whole thing is the strace command
-            mkdir_cmd = ""
-            strace_base_cmd = full_strace_cmd
-
-        # Build setup commands list
-        setup_commands = []
-
-        # Add directory creation if present
-        if mkdir_cmd:
-            setup_commands.append(mkdir_cmd)
-
-        # Add strace availability check
+        # Add strace availability check. The binary and the service name are
+        # shell-quoted, so a path holding a space is read as one word. The
+        # listing names the path itself ('-d'), never a folder's contents, and
+        # '--' keeps a path that starts with '-' from being read as options,
+        # by `command -v` as by ls: without it, '-v' or '--' leaves `command`
+        # no name to look up, and it reports the binary as found.
         strace_binary = self._get_config_value("strace_binary", "strace")
+        binary = shlex.quote(strace_binary)
+        setup_log = shlex.quote(f"/app/logs/{service_name}_strace_exec_env_setup.log")
+        setup_err_log = shlex.quote(
+            f"/app/logs/{service_name}_strace_exec_env_setup.log.err"
+        )
+        not_found = shlex.quote(f"ERROR: strace not found at {strace_binary}")
+        no_file = shlex.quote(f"No file at {strace_binary}")
+        found = shlex.quote(f"strace found at: {strace_binary}")
         availability_check = f"""
-ulimit -c unlimited;                 # allow core files
-echo '/tmp/core.%e.%p' | sudo tee /proc/sys/kernel/core_pattern;
 # Check if strace is available
-touch /app/logs/{service_name}_strace_exec_env_setup.log
-touch /app/logs/{service_name}_strace_exec_env_setup.log.err
-if ! command -v {strace_binary} >/dev/null 2>&1; then
-    echo 'ERROR: strace not found at {strace_binary}' >> /app/logs/{service_name}_strace_exec_env_setup.log
-    echo 'Available debugging tools:' >> /app/logs/{service_name}_strace_exec_env_setup.log
-    ls -la /usr/bin/strace* 2>/dev/null >> /app/logs/{service_name}_strace_exec_env_setup.log || echo 'No strace found in /usr/bin/' >> /app/logs/{service_name}_strace_exec_env_setup.log
-    which strace >> /app/logs/{service_name}_strace_exec_env_setup.log 2>&1 || echo 'strace not in PATH' >> /app/logs/{service_name}_strace_exec_env_setup.log
-    dpkg -l | grep strace >> /app/logs/{service_name}_strace_exec_env_setup.log 2>&1 || echo 'strace package not installed' >> /app/logs/{service_name}_strace_exec_env_setup.log
+touch {setup_log}
+touch {setup_err_log}
+if ! command -v -- {binary} >/dev/null 2>&1; then
+    echo {not_found} >> {setup_log}
+    ls -ld -- {binary} >> {setup_log} 2>&1 || echo {no_file} >> {setup_log}
+    echo "strace on PATH: $(command -v strace || echo none)" >> {setup_log}
+    dpkg -l | grep strace >> {setup_log} 2>&1 || echo 'strace package not installed' >> {setup_log}
 else
-    echo 'strace found at: {strace_binary}' >> /app/logs/{service_name}_strace_exec_env_setup.log
-    {strace_binary} --version >> /app/logs/{service_name}_strace_exec_env_setup.log 2>&1 || echo 'strace version check failed' >> /app/logs/{service_name}_strace_exec_env_setup.log
+    echo {found} >> {setup_log}
+    {binary} --version >> {setup_log} 2>&1 || echo 'strace version check failed' >> {setup_log}
 fi"""
 
         setup_commands.append(availability_check)
 
-        # Create the wrapper command that can wrap any command passed to it
-        # This is the key fix: add "$@" to make it a proper wrapper
-        # Use -- to separate strace options from the command to trace
-        strace_wrapper = f'{strace_base_cmd} -- "$@"'
-
-        return setup_commands, strace_wrapper
+        return setup_commands
 
     def _add_strace_analysis_commands(
         self, command_builder, strace_output_file: str, summary_file: str
     ):
         """Add comprehensive strace analysis post-processing commands.
+
+        Each step writes beside its report and moves it into place at the end,
+        so a step that is killed, or whose last write fails, leaves no report
+        under the report's name.
 
         Args:
             command_builder: The command builder to add commands to
@@ -322,67 +778,18 @@ fi"""
         """
         service_name = command_builder.service_name
 
-        # Generate comprehensive strace summary
-        analysis_command = f"""
-echo "=== Strace Analysis for {service_name} ===" > {summary_file}
-echo "Generated at: $(date)" >> {summary_file}
-echo "Strace output file: {strace_output_file}" >> {summary_file}
-echo "" >> {summary_file}
-
-# System call counts
-echo "=== Top 20 System Calls ===" >> {summary_file}
-if [ -f "{strace_output_file}" ]; then
-    grep -oE '^[a-zA-Z_]+\\(' {strace_output_file} | sed 's/($//' | sort | uniq -c | sort -nr | head -20 >> {summary_file} 2>/dev/null || echo "No system calls found" >> {summary_file}
-else
-    echo "Strace output file not found" >> {summary_file}
-fi
-
-echo "" >> {summary_file}
-
-# Network activity analysis
-echo "=== Network Activity Summary ===" >> {summary_file}
-if [ -f "{strace_output_file}" ]; then
-    echo "Network system calls:" >> {summary_file}
-    grep -E '((socket|connect|bind|listen|accept|send|recv))\\(' {strace_output_file} | wc -l >> {summary_file} 2>/dev/null || echo "0" >> {summary_file}
-
-    echo "File I/O operations:" >> {summary_file}
-    grep -E '(Union[read, write, open, close])\\(' {strace_output_file} | wc -l >> {summary_file} 2>/dev/null || echo "0" >> {summary_file}
-else
-    echo "No network activity data available" >> {summary_file}
-fi
-
-echo "" >> {summary_file}
-
-# Error analysis
-echo "=== Error Analysis ===" >> {summary_file}
-if [ -f "{strace_output_file}" ]; then
-    echo "Common errors found:" >> {summary_file}
-    grep -E 'EACCES|ENOENT|EPERM|ECONNREFUSED|ETIMEDOUT|EADDRINUSE' {strace_output_file} | cut -d' ' -f1 | sort | uniq -c | sort -nr >> {summary_file} 2>/dev/null || echo "No errors found" >> {summary_file}
-else
-    echo "No error data available" >> {summary_file}
-fi
-
-echo "" >> {summary_file}
-
-# Performance insights
-echo "=== Performance Insights ===" >> {summary_file}
-if [ -f "{strace_output_file}" ]; then
-    echo "Process lifecycle:" >> {summary_file}
-    grep -E '(Union[execve, fork, clone, exit_group])\\(' {strace_output_file} | wc -l >> {summary_file} 2>/dev/null || echo "0 lifecycle events" >> {summary_file}
-
-    echo "Signal handling:" >> {summary_file}
-    grep -E '(Union[signal, kill, sigaction])\\(' {strace_output_file} | wc -l >> {summary_file} 2>/dev/null || echo "0 signal events" >> {summary_file}
-else
-    echo "No performance data available" >> {summary_file}
-fi
-
-echo "Analysis complete" >> {summary_file}
-"""
-
         command_builder.add_post_processing(
             input_file=strace_output_file,
             output_file=summary_file,
-            processing_command=analysis_command.strip(),
+            processing_command=_finish_report(
+                _summary_commands(
+                    service_name,
+                    strace_output_file,
+                    strace_output_file,
+                    f"{summary_file}.tmp",
+                ),
+                summary_file,
+            ),
             description="strace analysis and summary generation",
             file_type="strace_summary",
         )
@@ -399,51 +806,33 @@ echo "Analysis complete" >> {summary_file}
                 description="Detailed strace analysis",
             )
 
-            detailed_command = f"""
-echo "=== Detailed Strace Analysis for {service_name} ===" > {detailed_file}
-echo "" >> {detailed_file}
-
-if [ -f "{strace_output_file}" ]; then
-    echo "=== All Unique System Calls ===" >> {detailed_file}
-    grep -oE '^[a-zA-Z_]+\\(' {strace_output_file} | sed 's/($//' | sort -u >> {detailed_file} 2>/dev/null
-
-    echo "" >> {detailed_file}
-    echo "=== File Operations ===" >> {detailed_file}
-    grep -E '(Union[open, openat, creat])\\(' {strace_output_file} | head -50 >> {detailed_file} 2>/dev/null || echo "No file operations found" >> {detailed_file}
-
-    echo "" >> {detailed_file}
-    echo "=== Network Operations ===" >> {detailed_file}
-    grep -E '(Union[socket, connect, bind, listen])\\(' {strace_output_file} | head -50 >> {detailed_file} 2>/dev/null || echo "No network operations found" >> {detailed_file}
-else
-    echo "Strace output file not found for detailed analysis" >> {detailed_file}
-fi
-"""
-
             command_builder.add_post_processing(
                 input_file=strace_output_file,
                 output_file=detailed_file,
-                processing_command=detailed_command.strip(),
+                processing_command=_finish_report(
+                    _detailed_commands(
+                        service_name, strace_output_file, f"{detailed_file}.tmp"
+                    ),
+                    detailed_file,
+                ),
                 description="detailed strace analysis",
                 file_type="strace_detailed",
             )
 
-    def to_command(
-        self, pid: Optional[int] = None, output_file: Optional[str] = None
-    ) -> str:
-        """Generate the strace command for execution.
+    def to_command(self, output_file: str) -> str:
+        """Generate the strace wrapper prefix for the service's command.
+
+        The builder appends ' "$@"'.
 
         Args:
-            pid: Optional process ID to attach to
-            output_file: Optional output file path
+            output_file: Path strace writes its log to: the service's
+                registered strace_log path.
 
         Returns:
-            str: Command string for strace wrapper
+            str: The strace invocation, ending in the -- that separates strace's
+            options from the command it traces
         """
-        if output_file is None:
-            output_file = self._get_config_value("output_file", "/tmp/strace.log")
-
-        # Use the same command building logic as the wrapper
-        return self._build_strace_command(output_file)
+        return f"{self._build_strace_command(output_file)} --"
 
     def update_environment(
         self,

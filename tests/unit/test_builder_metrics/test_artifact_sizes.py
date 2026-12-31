@@ -18,8 +18,6 @@ import pytest
 from panther.builder_metrics.utils import cleanup_build_artifacts
 from panther.tools.build_paths import CLEAN_DIRS, GENERATED_DOCS_DIR
 
-pytestmark = pytest.mark.unit
-
 # A literal, deliberately, and not a value read back from ``build_paths``.
 # This is the one directory the shared constant must never name, so an
 # assertion sourced from that constant would go green the moment somebody put

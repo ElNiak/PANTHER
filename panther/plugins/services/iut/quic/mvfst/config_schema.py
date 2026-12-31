@@ -26,7 +26,8 @@ class MvfstConfig(ServiceConfig):
     QUIC transport protocol.
 
     Language: C++ | Source: https://github.com/facebook/mvfst
-    Build time: ~15 min | Docker image: ~500MB
+    Build: mvfst's build_helper.sh compiles mvfst's dependencies and mvfst
+    itself from source, then PANTHER builds the echo sample it runs.
 
     Example YAML::
 
@@ -40,6 +41,9 @@ class MvfstConfig(ServiceConfig):
               version: rfc9000
               role: server
     """
+
+    # The start command is rendered from the templates of the service's protocol
+    RENDERS_PROTOCOL_TEMPLATES: ClassVar[bool] = True
 
     VERSION_CLASS: ClassVar[Optional[type]] = MvfstVersion
 

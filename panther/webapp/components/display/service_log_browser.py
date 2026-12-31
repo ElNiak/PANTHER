@@ -119,7 +119,11 @@ def _render_phase(phase_name: str, phase_data: dict[str, Optional[str]]):
 
 
 def _render_log_content(content: str, is_stderr: bool = False):
-    """Render log content in a scrollable code block."""
+    """Render log content in a scrollable code block.
+
+    A stderr block gets the ``panther-log-stderr`` class and a red left
+    border, so it cannot pass for stdout once scrolled.
+    """
     # Limit display to last 500 lines for performance
     lines = content.splitlines()
     if len(lines) > 500:
@@ -128,4 +132,6 @@ def _render_log_content(content: str, is_stderr: bool = False):
         )
 
     with ui.scroll_area().style("max-height: 300px"):
-        ui.code(content).classes("w-full")
+        code = ui.code(content).classes("w-full")
+        if is_stderr:
+            code.classes("panther-log-stderr").style("border-left: 3px solid #f44336")

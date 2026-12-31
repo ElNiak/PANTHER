@@ -13,7 +13,7 @@ Key Features:
 
 import logging
 from abc import ABC, abstractmethod
-from typing import Dict, List
+from typing import List, Optional
 
 from panther.config.core.models.network_resolution import (
     NetworkAttribute,
@@ -23,7 +23,10 @@ from panther.config.core.models.network_resolution import (
     NetworkServiceInfo,
     PlaceholderInfo,
 )
-from panther.core.exceptions import EnvironmentResolutionException
+from panther.core.exceptions import (
+    EnvironmentResolutionException,
+    PlaceholderValidationException,
+)
 from panther.plugins.environments.network_environment.network_resolution_interface import (
     INetworkResolver,
 )
@@ -50,6 +53,11 @@ class BaseNetworkResolver(INetworkResolver, ABC):
     - _get_resolution_method(): Environment-specific resolution strategy name
     - _create_default_service_info(): Environment-specific default service info
 
+    They also provide supports_runtime_resolution() and
+    get_resolution_capabilities(), which validate_resolution_support() reads;
+    _resolve_single_placeholder() reads the capabilities too, for a
+    placeholder naming a secondary endpoint.
+
     The _resolve_single_placeholder() method is now a concrete template method
     that orchestrates the common 4-step resolution pattern. Override it only if
     the entire resolution pattern differs from the standard flow.
@@ -75,6 +83,10 @@ class BaseNetworkResolver(INetworkResolver, ABC):
         Common implementation across all network resolver types with 95% identical code.
         The only difference is the environment name in exception handling.
 
+        Every placeholder is checked against this resolver's capabilities
+        (validate_resolution_support) before any is resolved, so a template
+        holding one this resolver cannot resolve resolves nothing.
+
         Args:
             command_template: Command template with placeholders like {{host client decimal}}
             context: Network resolution context with service information
@@ -83,6 +95,8 @@ class BaseNetworkResolver(INetworkResolver, ABC):
             List of resolution results for each placeholder found
 
         Raises:
+            PlaceholderValidationException: If this resolver cannot resolve a
+                placeholder; the exception names that placeholder.
             EnvironmentResolutionException: If placeholder resolution fails
         """
         results = []
@@ -95,6 +109,39 @@ class BaseNetworkResolver(INetworkResolver, ABC):
                 f"Found {len(placeholders)} placeholders in template for {self._get_environment_name()}"
             )
 
+            # Refuse a placeholder this resolver cannot resolve, before resolving any
+            for placeholder in placeholders:
+                errors = self.validate_resolution_support([placeholder])
+                if errors:
+                    # Only an IP placeholder has a format to expect, no
+                    # format resolves a secondary endpoint this resolver
+                    # cannot resolve, and none resolves an IP without runtime
+                    # or static IP resolution
+                    capabilities = self.get_resolution_capabilities()
+                    expected_format = ""
+                    if (
+                        placeholder.attribute == NetworkAttribute.IP
+                        and (
+                            placeholder.secondary_name is None
+                            or capabilities.get("secondary_endpoint_resolution", False)
+                        )
+                        and (
+                            self.supports_runtime_resolution()
+                            or capabilities.get("static_ip_resolution", False)
+                        )
+                    ):
+                        expected_format = ", ".join(
+                            fmt.value
+                            for fmt in NetworkFormat
+                            if capabilities.get(f"{fmt.value}_ip_format", False)
+                        )
+                    raise PlaceholderValidationException(
+                        "; ".join(errors),
+                        placeholder.raw_placeholder,
+                        "resolution_support",
+                        expected_format,
+                    )
+
             # Resolve each placeholder using environment-specific logic
             for placeholder in placeholders:
                 result = self._resolve_single_placeholder(placeholder, context)
@@ -104,6 +151,8 @@ class BaseNetworkResolver(INetworkResolver, ABC):
                     f"Resolved {placeholder.raw_placeholder} -> {result.resolved_value}"
                 )
 
+        except PlaceholderValidationException:
+            raise
         except Exception as e:
             # Standardized exception handling with environment context
             raise EnvironmentResolutionException(
@@ -115,11 +164,95 @@ class BaseNetworkResolver(INetworkResolver, ABC):
 
         return results
 
+    def validate_resolution_support(
+        self, placeholders: List[PlaceholderInfo]
+    ) -> List[str]:
+        """Say why this resolver cannot resolve each placeholder it refuses.
+
+        An IP placeholder needs runtime resolution or static IP assignment,
+        and a true ``<format>_ip_format`` key in get_resolution_capabilities();
+        any other attribute needs a true ``<attribute>_resolution`` key. A
+        missing key means unsupported.
+
+        A placeholder naming a secondary endpoint (``@{service:ip[name]}``)
+        needs a true ``secondary_endpoint_resolution`` key, whatever its
+        attribute. A secondary endpoint carries only an IP, so a resolver
+        with that key still takes one only on ip: any other attribute naming
+        one is refused. Each refused placeholder gets one message.
+
+        Args:
+            placeholders: Placeholders to check
+
+        Returns:
+            One message per refused placeholder; empty when all are supported
+        """
+        errors = super().validate_resolution_support(placeholders)
+        capabilities = self.get_resolution_capabilities()
+        environment = self._get_environment_name()
+
+        for placeholder in placeholders:
+            raw = placeholder.raw_placeholder
+            if placeholder.secondary_name is not None:
+                refusal = self._secondary_endpoint_refusal(placeholder)
+                if refusal is not None:
+                    errors.append(refusal)
+                    continue
+                if placeholder.attribute != NetworkAttribute.IP:
+                    errors.append(
+                        f"{environment} takes a secondary endpoint only on ip, "
+                        f"not {placeholder.attribute.value}, for {raw}"
+                    )
+                    continue
+            if placeholder.attribute == NetworkAttribute.IP:
+                ip_format = placeholder.format_type.value
+                if not (
+                    self.supports_runtime_resolution()
+                    or capabilities.get("static_ip_resolution", False)
+                ):
+                    errors.append(f"{environment} cannot resolve an IP for {raw}")
+                elif not capabilities.get(f"{ip_format}_ip_format", False):
+                    errors.append(
+                        f"{environment} cannot resolve the {ip_format} IP format "
+                        f"for {raw}"
+                    )
+            elif not capabilities.get(
+                f"{placeholder.attribute.value}_resolution", False
+            ):
+                errors.append(
+                    f"{environment} cannot resolve {placeholder.attribute.value} "
+                    f"for {raw}"
+                )
+
+        return errors
+
+    def _secondary_endpoint_refusal(
+        self, placeholder: PlaceholderInfo
+    ) -> Optional[str]:
+        """Say why this resolver cannot resolve a placeholder's secondary endpoint.
+
+        Args:
+            placeholder: Placeholder to check
+
+        Returns:
+            The message when the placeholder names a secondary endpoint and
+            get_resolution_capabilities() has no true
+            ``secondary_endpoint_resolution`` key; None otherwise
+        """
+        if placeholder.secondary_name is None:
+            return None
+        if self.get_resolution_capabilities().get(
+            "secondary_endpoint_resolution", False
+        ):
+            return None
+        return (
+            f"{self._get_environment_name()} cannot resolve a secondary endpoint "
+            f"for {placeholder.raw_placeholder}"
+        )
+
     def _create_resolution_result(
         self,
         placeholder: PlaceholderInfo,
         resolved_value: str,
-        service_info: NetworkServiceInfo,
     ) -> NetworkResolutionResult:
         """Create standardized resolution result.
 
@@ -128,7 +261,6 @@ class BaseNetworkResolver(INetworkResolver, ABC):
         Args:
             placeholder: Original placeholder information
             resolved_value: Environment-specific resolved value
-            service_info: Service information used for resolution
 
         Returns:
             Standardized network resolution result
@@ -136,7 +268,6 @@ class BaseNetworkResolver(INetworkResolver, ABC):
         return NetworkResolutionResult(
             original_placeholder=placeholder.raw_placeholder,
             resolved_value=resolved_value,
-            service_info=service_info,
             resolution_method=self._get_resolution_method(),
             environment_type=self._get_environment_name(),
         )
@@ -146,7 +277,19 @@ class BaseNetworkResolver(INetworkResolver, ABC):
     ) -> NetworkServiceInfo:
         """Ensure service info exists in context, creating if necessary.
 
-        Common service info handling with environment-specific defaults.
+        Common service info handling with environment-specific defaults. When
+        the context declares services and none is the placeholder's, a WARNING
+        names the declared services, since the name may be mistyped; the
+        default service info is created all the same. The context records a
+        service info this method created by default as a default, not a
+        declared service, so it never makes an empty context look populated
+        and no later WARNING lists it: whichever resolver reads the context,
+        and after the context is copied with copy.deepcopy, model_copy or a
+        pickle round trip, as long as no shallow copy is given other
+        services; NetworkResolutionContext says what such a copy shares with
+        its original. A service info added with the context's add_service
+        is declared, and so is an entry a resolver's public get_service_info
+        adds.
 
         Args:
             placeholder: Placeholder containing service reference
@@ -157,9 +300,20 @@ class BaseNetworkResolver(INetworkResolver, ABC):
         """
         service_info = context.get_service_info(placeholder.service)
         if not service_info:
+            known_services = context.list_declared_service_names()
+            if known_services:
+                self.logger.warning(
+                    "Placeholder %s names service '%s', which is not among the "
+                    "known services %s; using %s default service info for it",
+                    placeholder.raw_placeholder,
+                    placeholder.service,
+                    known_services,
+                    self._get_environment_name(),
+                )
+
             # Create environment-specific default service info
             service_info = self._create_default_service_info(placeholder)
-            context.add_service(service_info)
+            context.add_default_service(service_info)
 
             self.logger.debug(
                 f"Created default service info for {placeholder.service} in {self._get_environment_name()}"
@@ -209,11 +363,36 @@ class BaseNetworkResolver(INetworkResolver, ABC):
 
         Subclasses should override _generate_resolved_value() for custom resolution.
         Override this method only if the entire resolution pattern differs.
+
+        Between steps 1 and 2 it refuses a placeholder naming a secondary
+        endpoint when get_resolution_capabilities() has no true
+        ``secondary_endpoint_resolution`` key, so a caller that skipped
+        validate_resolution_support() does not get the primary address for it.
+        It repeats no other check of validate_resolution_support().
+
+        Args:
+            placeholder: Placeholder to resolve
+            context: Network resolution context with service information
+
+        Returns:
+            Resolution result for the placeholder
+
+        Raises:
+            PlaceholderValidationException: If the placeholder names a secondary
+                endpoint and this resolver resolves none
+            EnvironmentResolutionException: If the placeholder has no service
+                name or no attribute
         """
         self._validate_placeholder(placeholder)
+        refusal = self._secondary_endpoint_refusal(placeholder)
+        if refusal is not None:
+            # No format resolves it, so the expected format is empty
+            raise PlaceholderValidationException(
+                refusal, placeholder.raw_placeholder, "resolution_support", ""
+            )
         service_info = self._ensure_service_info(placeholder, context)
         resolved_value = self._generate_resolved_value(placeholder, service_info)
-        return self._create_resolution_result(placeholder, resolved_value, service_info)
+        return self._create_resolution_result(placeholder, resolved_value)
 
     # Abstract methods that subclasses must implement
 
@@ -289,33 +468,3 @@ class BaseNetworkResolver(INetworkResolver, ABC):
     def _initialize_environment_specific(self):
         """Optional environment-specific initialization (hook for subclasses)."""
         pass
-
-    def _post_resolution_processing(
-        self, results: List[NetworkResolutionResult]
-    ) -> List[NetworkResolutionResult]:
-        """Optional post-processing of resolution results (hook for subclasses).
-
-        Args:
-            results: Resolution results to process
-
-        Returns:
-            Processed resolution results (default: unchanged)
-        """
-        return results
-
-    def _handle_resolution_exception(
-        self, exception: Exception, placeholder: PlaceholderInfo
-    ):
-        """Optional custom exception handling (hook for subclasses).
-
-        Args:
-            exception: Exception that occurred during resolution
-            placeholder: Placeholder that caused the exception
-        """
-        # Default: re-raise as EnvironmentResolutionException
-        raise EnvironmentResolutionException(
-            f"Failed to resolve placeholder {placeholder.raw_placeholder}: {str(exception)}",
-            self._get_environment_name(),
-            "resolve_placeholder",
-            str(exception),
-        )

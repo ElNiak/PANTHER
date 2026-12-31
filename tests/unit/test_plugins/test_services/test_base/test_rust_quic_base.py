@@ -8,6 +8,7 @@ imports are real.
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict, List
 from unittest.mock import patch
 
@@ -20,10 +21,11 @@ from panther.config.core.models.service import (
     ProtocolRole,
     ServiceConfig,
 )
+from panther.core.utils.logger_factory import LoggerFactory
 from panther.plugins.services.base.quic_service_base import BaseQUICServiceManager
 from panther.plugins.services.base.rust_quic_base import RustQUICServiceManager
 
-pytestmark = [pytest.mark.unit, pytest.mark.rust_quic]
+pytestmark = [pytest.mark.rust_quic]
 
 
 # ---------------------------------------------------------------------------
@@ -73,21 +75,10 @@ class ConcreteRustQuicManager(RustQUICServiceManager):
         return self.CARGO_BIN
 
     def _get_server_specific_args(self, **kwargs) -> List[str]:
-        args: List[str] = []
-        if kwargs.get("bind_address"):
-            args.extend(["--bind", kwargs["bind_address"]])
-        if kwargs.get("max_connections"):
-            args.extend(["--max-connections", str(kwargs["max_connections"])])
-        return args
+        return []
 
     def _get_client_specific_args(self, **kwargs) -> List[str]:
-        args: List[str] = []
-        if kwargs.get("request_path"):
-            args.extend(["--path", kwargs["request_path"]])
-        return args
-
-    def generate_deployment_commands(self) -> str:
-        return f"{self.CARGO_BIN} --server --port 4443"
+        return []
 
     def handle_event(self, event: Any) -> None:
         pass
@@ -272,184 +263,287 @@ class TestRustExtractCommonParams:
 
 
 # ---------------------------------------------------------------------------
-# Test: _build_rust_env_vars
+# Test: Rust runtime variables in the container environment
 # ---------------------------------------------------------------------------
 
 
-class TestBuildRustEnvVars:
-    """Test Rust-specific environment variable generation."""
-
-    def test_default_env_vars(self, server_manager: ConcreteRustQuicManager) -> None:
-        """Default env vars include RUST_LOG and RUST_BACKTRACE."""
-        params = server_manager._extract_common_params()
-        env = server_manager._build_rust_env_vars(params)
-        assert env == {"RUST_LOG": "info", "RUST_BACKTRACE": "1"}
-
-    def test_custom_rust_log(self, server_manager: ConcreteRustQuicManager) -> None:
-        """Custom rust_log is reflected in env vars."""
-        params = server_manager._extract_common_params(rust_log="debug")
-        env = server_manager._build_rust_env_vars(params)
-        assert env["RUST_LOG"] == "debug"
-
-    def test_custom_backtrace(self, server_manager: ConcreteRustQuicManager) -> None:
-        """Custom rust_backtrace is reflected in env vars."""
-        params = server_manager._extract_common_params(rust_backtrace="full")
-        env = server_manager._build_rust_env_vars(params)
-        assert env["RUST_BACKTRACE"] == "full"
-
-
-# ---------------------------------------------------------------------------
-# Test: generate_compile_command (Rust overrides base to use cargo)
-# ---------------------------------------------------------------------------
-
-
-class TestRustCompileCommand:
-    """Test Rust-specific compile command generation."""
-
-    def test_release_build_default(
-        self, server_manager: ConcreteRustQuicManager
-    ) -> None:
-        """Default compile command uses cargo build --release."""
-        cmd = server_manager.generate_compile_command()
-        assert "cargo build --release" in cmd
-
-    def test_debug_build(self, server_manager: ConcreteRustQuicManager) -> None:
-        """Debug build omits --release flag."""
-        cmd = server_manager.generate_compile_command(build_type="debug")
-        assert "cargo build" in cmd
-        assert "--release" not in cmd
-
-    def test_jobs_flag(self, server_manager: ConcreteRustQuicManager) -> None:
-        """Custom jobs value is included."""
-        cmd = server_manager.generate_compile_command(jobs="4")
-        assert "--jobs 4" in cmd
-
-    def test_default_jobs_uses_nproc(
-        self, server_manager: ConcreteRustQuicManager
-    ) -> None:
-        """Default jobs parameter uses $(nproc)."""
-        cmd = server_manager.generate_compile_command()
-        assert "--jobs $(nproc)" in cmd
-
-
-# ---------------------------------------------------------------------------
-# Test: generate_run_command (template method)
-# ---------------------------------------------------------------------------
-
-
-class TestRustRunCommandGeneration:
-    """Test run command generation for Rust QUIC implementations."""
-
-    def test_server_command_includes_binary(
-        self, server_manager: ConcreteRustQuicManager
-    ) -> None:
-        """Server command starts with the binary name."""
-        cmd = server_manager.generate_run_command(role="server")
-        assert "rust-quic-bin" in cmd
-
-    def test_server_command_includes_port(
-        self, server_manager: ConcreteRustQuicManager
-    ) -> None:
-        """Server command includes port flag."""
-        cmd = server_manager.generate_run_command(role="server", port=8443)
-        assert "-p" in cmd
-        assert "8443" in cmd
-
-    def test_server_command_includes_certs(
-        self, server_manager: ConcreteRustQuicManager
-    ) -> None:
-        """Server command includes cert and key flags."""
-        cmd = server_manager.generate_run_command(
-            role="server",
-            cert_file="/certs/cert.pem",
-            key_file="/certs/key.pem",
+def _make_manager_with_version_env(
+    protocol: ProtocolConfig, env: Dict[str, str]
+) -> ConcreteRustQuicManager:
+    """Build a manager whose version configuration sets ``env``."""
+    impl = ImplementationConfig(
+        name="test_rust_impl",
+        type=ImplementationType.IUT,
+        version_config={"env": env},
+    )
+    sc = ServiceConfig(implementation=impl, protocol=protocol, timeout=60)
+    sc.name = "rust_server"
+    with patch("os.path.isdir", return_value=False):
+        return ConcreteRustQuicManager(
+            service_config_to_test=sc,
+            service_type=ImplementationType.IUT,
+            protocol=protocol,
+            implementation_name="test_rust_impl",
         )
-        assert "-c" in cmd
-        assert "/certs/cert.pem" in cmd
-        assert "-k" in cmd
-        assert "/certs/key.pem" in cmd
 
-    def test_server_command_with_specific_args(
+
+class TestRustEnvironmentDefaults:
+    """The constructor puts the Rust runtime defaults into ``environments``."""
+
+    def test_defaults_in_environments(
         self, server_manager: ConcreteRustQuicManager
     ) -> None:
-        """Server command includes implementation-specific args."""
-        cmd = server_manager.generate_run_command(
-            role="server",
-            bind_address="0.0.0.0",
-            max_connections=1000,
-        )
-        assert "--bind" in cmd
-        assert "0.0.0.0" in cmd
-        assert "--max-connections" in cmd
-        assert "1000" in cmd
+        """A new manager's environments carry RUST_LOG=info and RUST_BACKTRACE=1."""
+        assert server_manager.environments["RUST_LOG"] == "info"
+        assert server_manager.environments["RUST_BACKTRACE"] == "1"
 
-    def test_client_command_includes_host_and_port(
+    def test_client_gets_the_defaults_too(
         self, client_manager: ConcreteRustQuicManager
     ) -> None:
-        """Client command includes host and port as positional args."""
-        cmd = client_manager.generate_run_command(
-            role="client", host="example.com", port=443
-        )
-        assert "rust-quic-bin" in cmd
-        assert "example.com" in cmd
-        assert "443" in cmd
+        """The defaults do not depend on the role."""
+        assert client_manager.environments["RUST_LOG"] == "info"
+        assert client_manager.environments["RUST_BACKTRACE"] == "1"
 
-    def test_client_command_includes_version(
-        self, client_manager: ConcreteRustQuicManager
+    def test_version_config_value_wins(self, server_protocol: ProtocolConfig) -> None:
+        """A version configuration's RUST_LOG is kept; RUST_BACKTRACE still defaults."""
+        mgr = _make_manager_with_version_env(server_protocol, {"RUST_LOG": "debug"})
+        assert mgr.environments["RUST_LOG"] == "debug"
+        assert mgr.environments["RUST_BACKTRACE"] == "1"
+
+    def test_version_config_backtrace_wins(
+        self, server_protocol: ProtocolConfig
     ) -> None:
-        """Client command includes -v flag with mapped version."""
-        cmd = client_manager.generate_run_command(
-            role="client", host="example.com", port=443, version="rfc9000"
+        """A version configuration's RUST_BACKTRACE is kept; RUST_LOG still defaults."""
+        mgr = _make_manager_with_version_env(
+            server_protocol, {"RUST_BACKTRACE": "full"}
         )
-        assert "-v" in cmd
+        assert mgr.environments["RUST_BACKTRACE"] == "full"
+        assert mgr.environments["RUST_LOG"] == "info"
 
-    def test_client_command_with_specific_args(
-        self, client_manager: ConcreteRustQuicManager
+
+# ---------------------------------------------------------------------------
+# Test: a service's YAML environment over the version file and the defaults
+# ---------------------------------------------------------------------------
+
+MANAGER_LOGGER = f"{ConcreteRustQuicManager.__module__}.ConcreteRustQuicManager"
+
+
+class _LineCollector(logging.Handler):
+    """Keep the level name and message of every record a logger emits."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.DEBUG)
+        self.records: List[tuple[str, str]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append((record.levelname, record.getMessage()))
+
+
+@pytest.fixture()
+def manager_records():
+    """Return the (level, message) pairs the test manager's logger emits.
+
+    The factory configures the logger first, since its first configuration
+    clears the handlers a test attached before it.
+    """
+    logger = LoggerFactory.get_logger(MANAGER_LOGGER)
+    level = logger.level
+    logger.setLevel(logging.DEBUG)
+    collector = _LineCollector()
+    logger.addHandler(collector)
+    yield collector.records
+    logger.removeHandler(collector)
+    logger.setLevel(level)
+
+
+def _make_manager_with_yaml_env(
+    protocol: ProtocolConfig,
+    environment: Dict[str, str],
+    version_env: Dict[str, str] | None = None,
+    version_config: Dict[str, Any] | None = None,
+) -> ConcreteRustQuicManager:
+    """Build a manager whose service sets ``environment`` in its YAML.
+
+    ``version_env`` becomes the version configuration's ``env``;
+    ``version_config`` is the whole version configuration, taken as given.
+    Without either the implementation has no version configuration.
+    """
+    impl_kwargs: Dict[str, Any] = {
+        "name": "test_rust_impl",
+        "type": ImplementationType.IUT,
+    }
+    if version_env is not None:
+        impl_kwargs["version_config"] = {"env": version_env}
+    if version_config is not None:
+        impl_kwargs["version_config"] = version_config
+    sc = ServiceConfig(
+        implementation=ImplementationConfig(**impl_kwargs),
+        protocol=protocol,
+        timeout=60,
+        environment=environment,
+    )
+    sc.name = "rust_server"
+    with patch("os.path.isdir", return_value=False):
+        return ConcreteRustQuicManager(
+            service_config_to_test=sc,
+            service_type=ImplementationType.IUT,
+            protocol=protocol,
+            implementation_name="test_rust_impl",
+        )
+
+
+def _warnings(records: List[tuple[str, str]]) -> List[str]:
+    return [message for level, message in records if level == "WARNING"]
+
+
+class _Unprintable:
+    """A version file value that cannot be read as text."""
+
+    def __str__(self) -> str:
+        raise ValueError("no text")
+
+
+class TestYamlEnvironment:
+    """A service's YAML environment beats the version file and the Rust defaults.
+
+    It loses to the keys PANTHER computes, and a key PANTHER replaces is named
+    in one WARNING.
+    """
+
+    def test_yaml_rust_log_beats_the_default(
+        self, server_protocol: ProtocolConfig
     ) -> None:
-        """Client command includes implementation-specific args."""
-        cmd = client_manager.generate_run_command(
-            role="client",
-            host="example.com",
-            port=443,
-            request_path="/api/data",
-        )
-        assert "--path" in cmd
-        assert "/api/data" in cmd
+        mgr = _make_manager_with_yaml_env(server_protocol, {"RUST_LOG": "debug"})
+        assert mgr.environments["RUST_LOG"] == "debug"
+        assert mgr.environments["RUST_BACKTRACE"] == "1"
 
-    def test_default_role_is_client(
-        self, client_manager: ConcreteRustQuicManager
+    def test_yaml_rust_log_beats_the_version_file(
+        self, server_protocol: ProtocolConfig
     ) -> None:
-        """When no role is specified, default is client."""
-        cmd = client_manager.generate_run_command(host="localhost", port=4443)
-        # Client commands include host and port as positional args
-        assert "localhost" in cmd
-        assert "4443" in cmd
+        mgr = _make_manager_with_yaml_env(
+            server_protocol, {"RUST_LOG": "debug"}, version_env={"RUST_LOG": "warn"}
+        )
+        assert mgr.environments["RUST_LOG"] == "debug"
 
-    def test_command_returns_string(
-        self, server_manager: ConcreteRustQuicManager
+    def test_yaml_key_without_a_version_config_is_kept(
+        self, server_protocol: ProtocolConfig
     ) -> None:
-        """generate_run_command always returns a string."""
-        cmd = server_manager.generate_run_command(role="server")
-        assert isinstance(cmd, str)
+        mgr = _make_manager_with_yaml_env(server_protocol, {"PROBE_KEY": "probe"})
+        assert mgr.environments["PROBE_KEY"] == "probe"
 
-    def test_server_log_file(self, server_manager: ConcreteRustQuicManager) -> None:
-        """Server command includes -l flag when log_file is specified."""
-        cmd = server_manager.generate_run_command(
-            role="server", log_file="/logs/server.log"
+    def test_yaml_source_dir_feeds_the_computed_paths(
+        self, server_protocol: ProtocolConfig
+    ) -> None:
+        mgr = _make_manager_with_yaml_env(
+            server_protocol, {"SOURCE_DIR": "/srv"}, version_env={"SOURCE_DIR": "/opt"}
         )
-        assert "-l" in cmd
-        assert "/logs/server.log" in cmd
+        assert mgr.environments["SOURCE_DIR"] == "/srv"
+        assert mgr.environments["PROOTPATH"] == "/srv"
+        assert mgr.environments["ROOTPATH"] == "/srv"
 
-    def test_client_log_file(self, client_manager: ConcreteRustQuicManager) -> None:
-        """Client command includes -l flag when log_file is specified."""
-        cmd = client_manager.generate_run_command(
-            role="client",
-            host="localhost",
-            port=4443,
-            log_file="/logs/client.log",
+    def test_yaml_role_loses_to_the_configured_role(
+        self, server_protocol: ProtocolConfig
+    ) -> None:
+        mgr = _make_manager_with_yaml_env(
+            server_protocol, {"ROLE": "client", "IS_CLIENT": "1"}
         )
-        assert "-l" in cmd
-        assert "/logs/client.log" in cmd
+        assert mgr.environments["ROLE"] == "server"
+        assert mgr.environments["IS_CLIENT"] == "0"
+
+    def test_one_warning_names_each_replaced_key(
+        self, server_protocol: ProtocolConfig, manager_records
+    ) -> None:
+        _make_manager_with_yaml_env(
+            server_protocol,
+            {
+                "ROLE": "client",
+                "IS_CLIENT": "1",
+                "PROOTPATH": "/p",
+                "ROOTPATH": "/r",
+                "MODEL_TYPE": "system",
+                "RUST_LOG": "debug",
+            },
+            version_env={"SOURCE_DIR": "/opt"},
+        )
+        warnings = _warnings(manager_records)
+        assert len(warnings) == 1
+        assert "rust_server" in warnings[0]
+        for key in ["ROLE", "IS_CLIENT", "PROOTPATH", "ROOTPATH", "MODEL_TYPE"]:
+            assert key in warnings[0]
+        assert "RUST_LOG" not in warnings[0]
+        # Key names only, never a YAML value.
+        assert "/p" not in warnings[0]
+        assert "system" not in warnings[0]
+
+    def test_no_warning_for_a_key_panther_keeps_or_does_not_compute(
+        self, server_protocol: ProtocolConfig, manager_records
+    ) -> None:
+        # Without a version configuration PANTHER computes no paths, so the
+        # YAML ROOTPATH stays; the YAML ROLE equals the computed one.
+        mgr = _make_manager_with_yaml_env(
+            server_protocol, {"ROLE": "server", "ROOTPATH": "/r", "RUST_LOG": "debug"}
+        )
+        assert mgr.environments["ROOTPATH"] == "/r"
+        assert _warnings(manager_records) == []
+        # The capture works: the build logged its lines at DEBUG.
+        assert any(level == "DEBUG" for level, _ in manager_records)
+
+    @pytest.mark.parametrize("env", [None, ["RUST_LOG=warn"]], ids=["null", "list"])
+    def test_a_version_env_that_is_not_a_mapping_reads_as_empty(
+        self, server_protocol: ProtocolConfig, manager_records, env: Any
+    ) -> None:
+        mgr = _make_manager_with_yaml_env(
+            server_protocol,
+            {"ROLE": "client", "RUST_LOG": "debug"},
+            version_config={"env": env},
+        )
+        assert mgr.environments["RUST_LOG"] == "debug"
+        assert mgr.environments["ROLE"] == "server"
+        assert mgr.environments["IS_CLIENT"] == "0"
+        # The rest of the loader ran: the paths and the model type are set.
+        assert mgr.environments["PROOTPATH"] == "/opt"
+        assert mgr.environments["ROOTPATH"] == "/opt"
+        assert mgr.environments["MODEL_TYPE"] == "protocol"
+        warnings = _warnings(manager_records)
+        assert len(warnings) == 2
+        env_warnings = [m for m in warnings if "version configuration" in m]
+        assert len(env_warnings) == 1
+        assert "rust_server" in env_warnings[0]
+        assert " env " in env_warnings[0]
+        assert ("(null)" if env is None else "(list)") in env_warnings[0]
+        assert "RUST_LOG=warn" not in env_warnings[0]
+        replaced = [m for m in warnings if m not in env_warnings]
+        assert "ROLE" in replaced[0]
+        assert "IS_CLIENT" not in replaced[0]
+
+    def test_a_key_the_loader_never_wrote_is_not_named_replaced(
+        self, server_protocol: ProtocolConfig, manager_records
+    ) -> None:
+        # The version file's value cannot be read as text, so the loader stops
+        # before the YAML merge and the role keys.
+        mgr = _make_manager_with_yaml_env(
+            server_protocol,
+            {"ROLE": "client", "RUST_LOG": "debug"},
+            version_config={"env": {"BROKEN": _Unprintable()}},
+        )
+        assert "ROLE" not in mgr.environments
+        warnings = _warnings(manager_records)
+        assert all("ROLE" not in message for message in warnings)
+        # The capture works: the loader's failure is logged at WARNING.
+        assert any("Failed to load" in message for message in warnings)
+
+    def test_the_merge_debug_line_names_each_key_and_no_value(
+        self, server_protocol: ProtocolConfig, manager_records
+    ) -> None:
+        _make_manager_with_yaml_env(server_protocol, {"API_TOKEN": "tok-123"})
+        merge_lines = [
+            message
+            for level, message in manager_records
+            if level == "DEBUG" and "from the YAML environment" in message
+        ]
+        assert len(merge_lines) == 1
+        assert "API_TOKEN" in merge_lines[0]
+        assert all("tok-123" not in message for _, message in manager_records)
 
 
 # ---------------------------------------------------------------------------
@@ -489,198 +583,6 @@ class TestRustSupportedFeatures:
 
 
 # ---------------------------------------------------------------------------
-# Test: validate_configuration
-# ---------------------------------------------------------------------------
-
-
-class TestRustConfigValidation:
-    """Test configuration validation inherited from BaseQUICServiceManager."""
-
-    def test_valid_server_config(self, server_manager: ConcreteRustQuicManager) -> None:
-        """Valid server configuration returns no errors."""
-        errors = server_manager.validate_configuration(
-            role="server", port=4443, version="rfc9000"
-        )
-        assert errors == []
-
-    def test_valid_client_config(self, server_manager: ConcreteRustQuicManager) -> None:
-        """Valid client configuration returns no errors."""
-        errors = server_manager.validate_configuration(
-            role="client", port=443, version="rfc9000"
-        )
-        assert errors == []
-
-    def test_invalid_role(self, server_manager: ConcreteRustQuicManager) -> None:
-        """Invalid role produces an error."""
-        errors = server_manager.validate_configuration(role="invalid", port=4443)
-        assert any("Invalid role" in e for e in errors)
-
-    def test_invalid_port_too_high(
-        self, server_manager: ConcreteRustQuicManager
-    ) -> None:
-        """Port > 65535 produces an error."""
-        errors = server_manager.validate_configuration(role="server", port=99999)
-        assert any("Invalid port" in e for e in errors)
-
-    def test_invalid_port_zero(self, server_manager: ConcreteRustQuicManager) -> None:
-        """Port 0 produces an error."""
-        errors = server_manager.validate_configuration(role="server", port=0)
-        assert any("Invalid port" in e for e in errors)
-
-    def test_unsupported_version(self, server_manager: ConcreteRustQuicManager) -> None:
-        """Unsupported version produces an error."""
-        errors = server_manager.validate_configuration(
-            role="server", port=4443, version="draft99"
-        )
-        assert any("Unsupported version" in e for e in errors)
-
-    def test_multiple_errors(self, server_manager: ConcreteRustQuicManager) -> None:
-        """Multiple validation errors can be returned at once."""
-        errors = server_manager.validate_configuration(
-            role="peer", port=-1, version="unknown"
-        )
-        assert len(errors) >= 2
-
-
-# ---------------------------------------------------------------------------
-# Test: version mapping
-# ---------------------------------------------------------------------------
-
-
-class TestVersionMapping:
-    """Test _map_version used during client command generation."""
-
-    def test_rfc9000_maps_to_1(self, server_manager: ConcreteRustQuicManager) -> None:
-        """rfc9000 maps to version string '1'."""
-        assert server_manager._map_version("rfc9000") == "1"
-
-    def test_draft29_maps_correctly(
-        self, server_manager: ConcreteRustQuicManager
-    ) -> None:
-        """draft29 maps to hex representation."""
-        assert server_manager._map_version("draft29") == "ff00001d"
-
-    def test_draft27_maps_correctly(
-        self, server_manager: ConcreteRustQuicManager
-    ) -> None:
-        """draft27 maps to hex representation."""
-        assert server_manager._map_version("draft27") == "ff00001b"
-
-    def test_unknown_version_defaults_to_1(
-        self, server_manager: ConcreteRustQuicManager
-    ) -> None:
-        """Unknown version defaults to '1'."""
-        assert server_manager._map_version("v2_future") == "1"
-
-
-# ---------------------------------------------------------------------------
-# Test: generate_deployment_commands and other command hooks
-# ---------------------------------------------------------------------------
-
-
-class TestRustCommandHooks:
-    """Test various command generation hooks."""
-
-    def test_deployment_commands(self, server_manager: ConcreteRustQuicManager) -> None:
-        """generate_deployment_commands returns the expected string."""
-        cmd = server_manager.generate_deployment_commands()
-        assert "rust-quic-bin" in cmd
-        assert "--server" in cmd
-        assert "--port 4443" in cmd
-
-    def test_pre_compile_command_default_empty(
-        self, server_manager: ConcreteRustQuicManager
-    ) -> None:
-        """Default pre-compile command is empty."""
-        cmd = server_manager.generate_pre_compile_command()
-        assert cmd == ""
-
-    def test_post_compile_command_default_empty(
-        self, server_manager: ConcreteRustQuicManager
-    ) -> None:
-        """Default post-compile command is empty."""
-        cmd = server_manager.generate_post_compile_command()
-        assert cmd == ""
-
-    def test_post_run_command_default_empty(
-        self, server_manager: ConcreteRustQuicManager
-    ) -> None:
-        """Default post-run command is empty."""
-        cmd = server_manager.generate_post_run_command()
-        assert cmd == ""
-
-
-# ---------------------------------------------------------------------------
-# Test: server/client arg building (base class methods)
-# ---------------------------------------------------------------------------
-
-
-class TestArgBuilding:
-    """Test _build_server_args and _build_client_args from base class."""
-
-    def test_server_args_include_cert_key_port(
-        self, server_manager: ConcreteRustQuicManager
-    ) -> None:
-        """Server args include -c, -k, and -p flags."""
-        params = {
-            "cert_file": "/certs/cert.pem",
-            "key_file": "/certs/key.pem",
-            "port": 4443,
-            "log_file": None,
-        }
-        args = server_manager._build_server_args(params)
-        assert "-c" in args
-        assert "/certs/cert.pem" in args
-        assert "-k" in args
-        assert "/certs/key.pem" in args
-        assert "-p" in args
-        assert "4443" in args
-
-    def test_server_args_with_log_file(
-        self, server_manager: ConcreteRustQuicManager
-    ) -> None:
-        """Server args include -l when log_file is present."""
-        params = {
-            "cert_file": None,
-            "key_file": None,
-            "port": 4443,
-            "log_file": "/logs/server.log",
-        }
-        args = server_manager._build_server_args(params)
-        assert "-l" in args
-        assert "/logs/server.log" in args
-
-    def test_client_args_include_host_port_version(
-        self, client_manager: ConcreteRustQuicManager
-    ) -> None:
-        """Client args include host, port, and version flag."""
-        params = {
-            "host": "example.com",
-            "port": 443,
-            "version": "rfc9000",
-            "log_file": None,
-        }
-        args = client_manager._build_client_args(params)
-        assert "example.com" in args
-        assert "443" in args
-        assert "-v" in args
-
-    def test_client_args_with_log_file(
-        self, client_manager: ConcreteRustQuicManager
-    ) -> None:
-        """Client args include -l when log_file is present."""
-        params = {
-            "host": "localhost",
-            "port": 4443,
-            "version": "rfc9000",
-            "log_file": "/logs/client.log",
-        }
-        args = client_manager._build_client_args(params)
-        assert "-l" in args
-        assert "/logs/client.log" in args
-
-
-# ---------------------------------------------------------------------------
 # Test: output patterns (QUIC-specific)
 # ---------------------------------------------------------------------------
 
@@ -713,15 +615,6 @@ class TestOutputPatterns:
         assert "stdout" in pattern_types
         assert "stderr" in pattern_types
 
-    def test_add_custom_output_pattern(
-        self, server_manager: ConcreteRustQuicManager
-    ) -> None:
-        """Custom output patterns can be added."""
-        server_manager.add_output_pattern("flamegraph", "flamegraph.svg")
-        patterns = server_manager.get_output_patterns()
-        pattern_types = [p[0] for p in patterns]
-        assert "flamegraph" in pattern_types
-
 
 # ---------------------------------------------------------------------------
 # Test: integration scenarios
@@ -731,10 +624,15 @@ class TestOutputPatterns:
 class TestRustQUICIntegration:
     """Integration tests combining multiple real API calls."""
 
-    def test_full_server_command_pipeline(
+    def test_rust_env_vars_map_a_rust_log_parameter(
         self, server_manager: ConcreteRustQuicManager
     ) -> None:
-        """Full server pipeline: params -> args -> command."""
+        """_build_rust_env_vars maps a rust_log parameter to RUST_LOG.
+
+        No run passes the rust_log keyword: a run's RUST_LOG comes from the
+        service's YAML environment or its version configuration's env, else
+        the default info.
+        """
         params = server_manager._extract_common_params(
             host="0.0.0.0",
             port=4443,
@@ -747,61 +645,8 @@ class TestRustQUICIntegration:
         assert params["rust_log"] == "debug"
         assert params["rust_backtrace"] == "1"
 
-        # Build env vars
         env = server_manager._build_rust_env_vars(params)
         assert env["RUST_LOG"] == "debug"
-
-        # Build server args
-        args = server_manager._build_server_args(params)
-        assert "-c" in args
-        assert "-p" in args
-
-        # Full command
-        cmd = server_manager.generate_run_command(
-            role="server",
-            port=4443,
-            cert_file="/certs/cert.pem",
-            key_file="/certs/key.pem",
-        )
-        assert "rust-quic-bin" in cmd
-        assert isinstance(cmd, str)
-
-    def test_full_client_command_pipeline(
-        self, client_manager: ConcreteRustQuicManager
-    ) -> None:
-        """Full client pipeline: params -> args -> command."""
-        params = client_manager._extract_common_params(
-            host="quic.example.com",
-            port=443,
-            version="rfc9000",
-        )
-
-        # Build client args
-        args = client_manager._build_client_args(params)
-        assert "quic.example.com" in args
-        assert "443" in args
-
-        # Full command
-        cmd = client_manager.generate_run_command(
-            role="client",
-            host="quic.example.com",
-            port=443,
-            request_path="/api/test",
-        )
-        assert "rust-quic-bin" in cmd
-        assert "quic.example.com" in cmd
-        assert "--path" in cmd
-
-    def test_compile_and_run_commands_differ(
-        self, server_manager: ConcreteRustQuicManager
-    ) -> None:
-        """Compile command uses cargo, run command uses the binary."""
-        compile_cmd = server_manager.generate_compile_command()
-        run_cmd = server_manager.generate_run_command(role="server")
-
-        assert "cargo build" in compile_cmd
-        assert "rust-quic-bin" in run_cmd
-        assert "cargo" not in run_cmd
 
     def test_features_combine_base_and_rust(
         self, server_manager: ConcreteRustQuicManager
@@ -820,19 +665,6 @@ class TestRustQUICIntegration:
 
         # Total features should be > base features alone
         assert len(features) >= 10
-
-    def test_validation_then_command(
-        self, server_manager: ConcreteRustQuicManager
-    ) -> None:
-        """Validate config, then generate command if valid."""
-        errors = server_manager.validate_configuration(
-            role="server", port=4443, version="rfc9000"
-        )
-        assert errors == []
-
-        cmd = server_manager.generate_run_command(role="server", port=4443)
-        assert "rust-quic-bin" in cmd
-        assert "4443" in cmd
 
 
 # ---------------------------------------------------------------------------

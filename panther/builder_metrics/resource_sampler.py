@@ -8,10 +8,7 @@ import psutil
 
 
 class ResourceSampler:
-    """
-
-    from typing import Dict, List, Optional, OptionalSamples system resources (CPU, memory) during operation.
-    """
+    """Samples system resources (CPU, memory) during operation."""
 
     def __init__(self, interval: float = 1.0):
         """Initialize the resource sampler.

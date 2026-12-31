@@ -39,21 +39,43 @@ class PluginManagerUtils(LoggerMixin):
             return ".".join(parts)
         return None
 
+    @staticmethod
+    def _forget_module(module_name: str, module: Any) -> None:
+        """Take a module out of ``sys.modules``, unless another took its place.
+
+        Args:
+            module_name: The name the module was put in under
+            module: The module that was put in
+        """
+        if sys.modules.get(module_name) is module:
+            del sys.modules[module_name]
+
     @classmethod
     def load_module_from_file(
         cls, file_path: Path, module_name: Optional[str] = None
     ) -> Any:
         """Load a Python module from a file path.
 
+        A file inside a package is loaded, and registered in ``sys.modules``,
+        under its fully-qualified dotted name only.
+
+        A file that raises while it runs leaves no module behind, as with
+        Python's own import, so the next call runs it again and finds it
+        repaired. The same holds then for its package, when this call loaded
+        that and it failed too. A module that the file imported whole stays
+        loaded: a repair in that one is read once the process restarts.
+
         Args:
             file_path: Path to the Python file
-            module_name: Optional module name (defaults to file stem)
+            module_name: Module name for a file outside any package (defaults
+                to the file stem); ignored for a file inside a package
 
         Returns:
             The loaded module
 
         Raises:
             ImportError: If module cannot be loaded
+            BaseException: What the file raises while it runs, unchanged
         """
         if not file_path.exists():
             raise ImportError(f"Module file not found: {file_path}")
@@ -79,6 +101,7 @@ class PluginManagerUtils(LoggerMixin):
         module = importlib.util.module_from_spec(spec)
 
         # Set __package__ to enable relative imports within plugin packages
+        failed_parent = None
         if package_path:
             module.__package__ = package_path
             # Ensure parent package is in sys.modules for import resolution
@@ -102,22 +125,24 @@ class PluginManagerUtils(LoggerMixin):
                                 package_path,
                                 exc,
                             )
+                            failed_parent = parent_mod
+                        except BaseException:
+                            cls._forget_module(package_path, parent_mod)
+                            raise
 
         # After parent loading, check if module was already loaded as side effect
         # (e.g., parent __init__.py did "from .quic import QUICProtocol")
         if fq_module_name in sys.modules:
-            already_loaded = sys.modules[fq_module_name]
-            # Also register under simple name for compatibility
-            if module_name != fq_module_name:
-                sys.modules[module_name] = already_loaded
-            return already_loaded
+            return sys.modules[fq_module_name]
 
-        # Register under both simple and qualified names for compatibility
-        sys.modules[module_name] = module
-        if fq_module_name != module_name:
-            sys.modules[fq_module_name] = module
-
-        spec.loader.exec_module(module)
+        sys.modules[fq_module_name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            cls._forget_module(fq_module_name, module)
+            if failed_parent is not None:
+                cls._forget_module(package_path, failed_parent)
+            raise
 
         return module
 
@@ -179,7 +204,6 @@ class PluginManagerUtils(LoggerMixin):
             plugin_name = plugin_path.stem
             file_path = plugin_path
 
-        # Load the module
         module = cls.load_module_from_file(file_path, plugin_name)
 
         # Determine class name
@@ -190,7 +214,6 @@ class PluginManagerUtils(LoggerMixin):
             class_name = "".join(word.capitalize() for word in plugin_name.split("_"))
             class_name += class_suffix
 
-        # Get the class
         return cls.get_class_from_module(module, class_name, base_class)
 
     @classmethod

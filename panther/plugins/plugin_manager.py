@@ -7,10 +7,9 @@ caching, Docker integration, and event coordination.
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 from panther.plugins.core.plugin_discovery import PluginDiscovery
-from panther.plugins.core.structures.plugin_manifest import PluginManifest
 from panther.plugins.core.structures.plugin_registration import PluginRegistration
 
 if TYPE_CHECKING:
@@ -37,11 +36,26 @@ from panther.plugins.services.services_interface import IServiceManager
 class PluginManager(LoggerMixin):
     """Central orchestrator for PANTHER's plugin ecosystem.
 
-    Thread-safe singleton managing plugin discovery, lifecycle, dependency
-    resolution, Docker integration, and multi-level caching with TTL.
+    Singleton managing plugin discovery, lifecycle, dependency resolution,
+    Docker integration, and multi-level caching with TTL.
 
-    Subsequent instantiation attempts update configuration parameters
-    rather than creating new instances.
+    A later instantiation updates the parameters it is given on the one
+    instance rather than creating another; a parameter it is not given stays
+    as it is. When it changes the plugin folders, it checks the new list before
+    it returns, and scans the folders when they hold a plugin main file that the
+    last scan did not record.
+
+    Construction is thread-safe: a caller that arrives during the first build
+    waits for it to finish. A later instantiation scans its new folders after it
+    has released the construction lock, so another caller may construct
+    meanwhile and does not wait for that scan. ``discover_plugins`` runs one
+    fresh discovery at a time: a caller that finds the cached list out of date
+    while another thread discovers waits, and takes that thread's list when it
+    is up to date. The other methods take no lock.
+
+    A plugin module must not construct a manager as it is imported: the first
+    build imports plugin modules under the construction lock, so it would wait
+    for itself.
 
     Example:
         >>> manager = PluginManager()
@@ -54,12 +68,20 @@ class PluginManager(LoggerMixin):
     _instance_lock = threading.Lock()
 
     def __new__(cls, *args, **kwargs):
-        """Create or return the singleton instance (thread-safe)."""
-        if cls._instance is None:
+        """Create or return the singleton instance (thread-safe).
+
+        The instance is read into a local and returned from it, so a
+        reset_singleton() that lands just before the return cannot make the
+        call return None.
+        """
+        instance = cls._instance
+        if instance is None:
             with cls._instance_lock:
-                if cls._instance is None:
-                    cls._instance = super().__new__(cls)
-        return cls._instance
+                instance = cls._instance
+                if instance is None:
+                    instance = super().__new__(cls)
+                    cls._instance = instance
+        return instance
 
     def __init__(
         self,
@@ -67,8 +89,8 @@ class PluginManager(LoggerMixin):
         event_manager: Optional[EventManager] = None,
         global_config: Optional[GlobalConfig] = None,
         fast_fail_handler: Optional[FastFailHandler] = None,
-        enable_cache: bool = True,
-        cache_ttl: int = 3600,  # 1 hour TODO add parameters
+        enable_cache: Optional[bool] = None,
+        cache_ttl: Optional[int] = None,
         experiment_context: Optional[Any] = None,
     ):
         """Initialize the unified plugin manager.
@@ -76,146 +98,205 @@ class PluginManager(LoggerMixin):
         Args:
             plugin_directories: Directories to scan for plugins
             event_manager: Event manager for plugin events
-            global_config: Global configuration for Docker and other settings
+            global_config: Global configuration for Docker and other settings.
+                Each one given moves the Docker connection to the server its
+                docker.docker_host_override names, or back to the usual one.
             fast_fail_handler: Fast fail handler for critical error management
-            enable_cache: Enable plugin metadata caching
-            cache_ttl: Cache time-to-live in seconds
+            enable_cache: Enable plugin metadata caching. None enables it when
+                the instance is built and keeps the setting on a later call.
+            cache_ttl: Cache time-to-live in seconds. None is 3600, one hour,
+                when the instance is built and keeps the setting on a later
+                call.
             experiment_context: Reference to the ExperimentManager instance for
                 lifecycle coordination. Creates a circular reference by design.
+                ``create_service_manager`` replaces it by the context it is
+                given.
 
-        Note: Configuration parameters can be updated on subsequent calls.
+        Note: Configuration parameters can be updated on subsequent calls; one
+        that is None then leaves the instance's value as it is.
         """
-        # Allow parameter updates even for existing instances
-        if getattr(self, "_initialized", False):
-            # Update parameters on existing instance
-            updated_params = []
+        directories_changed = False
+        with self.__class__._instance_lock:
+            # Allow parameter updates once this object's own build has
+            # finished. The mark is the object's, not the class's: a caller
+            # that got this object before a reset_singleton() dropped it, and
+            # waited here for its build, then updates it as any later caller
+            # does, instead of building it a second time.
+            if getattr(self, "_built", False):
+                # Update parameters on existing instance
+                updated_params = []
 
-            if (
-                plugin_directories is not None
-                and getattr(self, "plugin_directories", None) != plugin_directories
-            ):
-                self.plugin_directories = plugin_directories
-                # Update plugin discovery with new directories
-                self.plugin_discovery.plugin_directories = plugin_directories
-                updated_params.append(f"plugin_directories={plugin_directories}")
+                if (
+                    plugin_directories is not None
+                    and getattr(self, "plugin_directories", None) != plugin_directories
+                ):
+                    # Update plugin discovery with new directories first: a
+                    # discovery another thread is making then never records the
+                    # files of a folder it does not scan
+                    self.plugin_discovery.plugin_directories = plugin_directories
+                    self.plugin_directories = plugin_directories
+                    directories_changed = True
+                    updated_params.append(f"plugin_directories={plugin_directories}")
 
-            if (
-                global_config is not None
-                and getattr(self, "global_config", None) != global_config
-            ):
-                self.global_config = global_config
-                updated_params.append("global_config=<updated>")
+                if (
+                    global_config is not None
+                    and getattr(self, "global_config", None) != global_config
+                ):
+                    self.global_config = global_config
+                    updated_params.append("global_config=<updated>")
 
-            if (
-                fast_fail_handler is not None
-                and getattr(self, "fast_fail_handler", None) != fast_fail_handler
-            ):
-                self.fast_fail_handler = fast_fail_handler
-                updated_params.append("fast_fail_handler=<updated>")
+                # Also for a configuration equal to the stored one: a named
+                # Docker server that did not answer is tried again for each run
+                if self.docker_builder:
+                    self.docker_builder.follow_docker_host(global_config)
 
-            if hasattr(self, "enable_cache") and self.enable_cache != enable_cache:
-                self.enable_cache = enable_cache
-                # Update plugin discovery cache setting
-                if hasattr(self, "plugin_discovery"):
-                    self.plugin_discovery.enable_cache = enable_cache
-                updated_params.append(f"enable_cache={enable_cache}")
+                if (
+                    fast_fail_handler is not None
+                    and getattr(self, "fast_fail_handler", None) != fast_fail_handler
+                ):
+                    self.fast_fail_handler = fast_fail_handler
+                    updated_params.append("fast_fail_handler=<updated>")
 
-            if hasattr(self, "cache_ttl") and self.cache_ttl != cache_ttl:
-                self.cache_ttl = cache_ttl
-                # Update plugin discovery cache TTL
-                if hasattr(self, "plugin_discovery"):
-                    self.plugin_discovery.cache_ttl = cache_ttl
-                updated_params.append(f"cache_ttl={cache_ttl}")
+                if enable_cache is not None and self.enable_cache != enable_cache:
+                    self.enable_cache = enable_cache
+                    # Update plugin discovery cache setting
+                    if hasattr(self, "plugin_discovery"):
+                        self.plugin_discovery.enable_cache = enable_cache
+                    updated_params.append(f"enable_cache={enable_cache}")
 
-            if updated_params:
-                self.logger.debug(
-                    f"Updated PluginManager parameters: {', '.join(updated_params)}"
-                )
+                if cache_ttl is not None and self.cache_ttl != cache_ttl:
+                    self.cache_ttl = cache_ttl
+                    # Update plugin discovery cache TTL
+                    if hasattr(self, "plugin_discovery"):
+                        self.plugin_discovery.cache_ttl = cache_ttl
+                    updated_params.append(f"cache_ttl={cache_ttl}")
+
+                if (
+                    event_manager is not None
+                    and event_manager is not self.event_manager
+                ):
+                    self.event_manager = event_manager
+                    self.plugin_factory.event_manager = event_manager
+                    self._setup_event_system()
+                    updated_params.append("event_manager=<updated>")
+
+                if (
+                    experiment_context is not None
+                    and experiment_context is not self.experiment_context
+                ):
+                    self.set_experiment_context(experiment_context)
+                    updated_params.append("experiment_context=<updated>")
+
+                if updated_params:
+                    self.logger.debug(
+                        f"Updated PluginManager parameters: {', '.join(updated_params)}"
+                    )
+                else:
+                    self.logger.debug("PluginManager parameters unchanged.")
             else:
-                self.logger.debug("PluginManager parameters unchanged.")
-            return
+                # First-time initialization
+                super().__init__()
+                self.logger.info("Initializing PluginManager singleton instance")
 
-        # First-time initialization
-        super().__init__()
-        self.__class__._initialized = True
-        self.logger.info("Initializing PluginManager singleton instance")
+                # Configuration
+                self.plugin_directories = (
+                    plugin_directories or self._get_default_directories()
+                )
+                # Use provided event_manager or get the singleton instance
+                self.event_manager = event_manager or EventManager.get_instance()
+                self.global_config = global_config
+                self.fast_fail_handler = fast_fail_handler
+                self.enable_cache = True if enable_cache is None else enable_cache
+                self.cache_ttl = 3600 if cache_ttl is None else cache_ttl
+                self.experiment_context = experiment_context
+                # Core components
+                self.plugin_discovery = PluginDiscovery(
+                    plugin_directories=self.plugin_directories,
+                    enable_cache=self.enable_cache,
+                    cache_ttl=self.cache_ttl,
+                )  # Use PluginDiscovery for discovery
+                self.plugin_catalog = PluginCatalog(self.plugin_directories)
+                self.plugin_factory = PluginFactory(
+                    plugin_manager=self,
+                    event_manager=self.event_manager,
+                    fast_fail_handler=fast_fail_handler,
+                )
 
-        # Configuration
-        self.plugin_directories = plugin_directories or self._get_default_directories()
-        # Use provided event_manager or get the singleton instance
-        self.event_manager = event_manager or EventManager.get_instance()
-        self.global_config = global_config
-        self.fast_fail_handler = fast_fail_handler
-        self.enable_cache = enable_cache
-        self.cache_ttl = cache_ttl
-        self.experiment_context = experiment_context
-        # Core components
-        self.plugin_discovery = PluginDiscovery(
-            plugin_directories=self.plugin_directories,
-            enable_cache=enable_cache,
-            cache_ttl=cache_ttl,
-        )  # Use PluginDiscovery for discovery
-        self.plugin_catalog = PluginCatalog(self.plugin_directories)
-        self.plugin_factory = PluginFactory(
-            plugin_manager=self,
-            event_manager=event_manager,
-            fast_fail_handler=fast_fail_handler,
-        )
+                # Plugin registry and metadata cache
+                self.plugins: Dict[str, PluginMetadata] = {}
+                self.registrations: Dict[str, PluginRegistration] = {}
 
-        # Plugin registry and metadata cache
-        self.plugins: Dict[str, PluginMetadata] = {}
-        self.registrations: Dict[str, PluginRegistration] = {}
+                # Caches with TTL
+                self._cache_timestamp = 0
+                # Each plugin main file's modification time at the last fresh
+                # discovery
+                self._main_file_times: Dict[Path, int] = {}
+                self._discovery_cache: Optional[Dict[str, PluginMetadata]] = None
+                self._version_cache: Dict[str, List[str]] = {}
+                # Held by the one thread that makes a fresh discovery. Reentrant:
+                # the preload at its end asks for the plugins again.
+                self._discovery_lock = threading.RLock()
 
-        # Caches with TTL
-        self._cache_timestamp = 0
-        self._discovery_cache: Optional[Dict[str, PluginMetadata]] = None
-        self._version_cache: Dict[str, List[str]] = {}
-        self._dependency_graph: Dict[str, Set[str]] = {}
+                # Statistics
+                self._discovery_count = 0
+                self._last_discovery_time = 0
 
-        # Statistics
-        self._discovery_count = 0
-        self._last_discovery_time = 0
+                # Event system setup
+                self.plugin_observer = None
+                self.plugin_event_emitter = None
+                if self.event_manager:
+                    self._setup_event_system()
 
-        # Event system setup
-        self.plugin_observer = None
-        self.plugin_event_emitter = None
-        if self.event_manager:
-            self._setup_event_system()
+                # Docker management - Initialize singleton with configuration
+                try:
+                    # PluginManager initializes DockerBuilder singleton with
+                    # global config
+                    build_log_file = (
+                        global_config.docker.log_docker_image_build
+                        if global_config and hasattr(global_config, "docker")
+                        else False
+                    )
+                    builder_is_older = DockerBuilder.is_built()
+                    self.docker_builder = DockerBuilder.get_instance(
+                        build_log_file=build_log_file,
+                        global_config=self.global_config,
+                        experiment_context=self.experiment_context,
+                    )
+                    # One built just now has connected to the Docker server the
+                    # configuration names
+                    if builder_is_older:
+                        self.docker_builder.follow_docker_host(self.global_config)
+                except Exception as e:
+                    self.logger.warning("Failed to initialize DockerBuilder: %s", e)
+                    self.docker_builder = None
+                    raise RuntimeError(
+                        "DockerBuilder initialization failed. "
+                        "Ensure Docker is configured correctly in global config."
+                    ) from e
 
-        # Docker management - Initialize singleton with configuration
-        try:
-            # PluginManager initializes DockerBuilder singleton with global config
-            build_log_file = (
-                global_config.docker.log_docker_image_build
-                if global_config and hasattr(global_config, "docker")
-                else False
-            )
-            self.docker_builder = DockerBuilder.get_instance(
-                build_log_file=build_log_file,
-                enable_cache=True,
-                global_config=self.global_config,
-                experiment_context=self.experiment_context,
-            )
-        except Exception as e:
-            self.logger.warning("Failed to initialize DockerBuilder: %s", e)
-            self.docker_builder = None
-            raise RuntimeError(
-                "DockerBuilder initialization failed. "
-                "Ensure Docker is configured correctly in global config."
-            ) from e
+                # Auto-discover on initialization
+                self.logger.info("Initializing unified plugin manager")
+                self.discover_plugins()
 
-        # Auto-discover on initialization
-        self.logger.info("Initializing unified plugin manager")
-        self.discover_plugins()
+                # Last: a caller that sees this object's mark sees every
+                # attribute above. The class's flag says less: a
+                # reset_singleton() that lands between the check below and the
+                # flag write leaves the flag set beside no instance, or beside a
+                # newer instance not yet built.
+                self._built = True
+                # While this build holds the lock no other instance can be
+                # registered (__new__ registers under the lock), so the class's
+                # instance is this object or None. None means a reset_singleton()
+                # during this build has dropped this instance, so the class's flag
+                # is left unset for the next instance.
+                if self.__class__._instance is self:
+                    self.__class__._initialized = True
 
-    @property
-    def experiment_context_for_plugins(self):
-        """Provide experiment context access for plugin instances.
-
-        This allows service managers and environments that use this
-        plugin manager to access experiment context for Docker operations.
-        """
-        return self.experiment_context
+        # Last, so that the discovery runs with this call's settings, and with
+        # the lock released: a scan imports plugin modules, and one that
+        # constructs a manager needs the lock
+        if directories_changed:
+            self.discover_plugins()
 
     def _get_default_directories(self) -> List[str]:
         """Get default plugin directories."""
@@ -249,7 +330,6 @@ class PluginManager(LoggerMixin):
     def _setup_event_system(self) -> None:
         """Set up the event system for plugin management."""
         try:
-            # Import event emitter
             from panther.core.events.plugin.emitter import PluginEventEmitter
 
             # Create plugin observer
@@ -268,9 +348,8 @@ class PluginManager(LoggerMixin):
             return False
 
         # Check TTL first (fastest check)
-        adaptive_ttl = self._get_adaptive_cache_ttl()
-        if time.time() - self._cache_timestamp >= adaptive_ttl:
-            self.logger.debug("Cache expired based on adaptive TTL: %ds", adaptive_ttl)
+        if time.time() - self._cache_timestamp >= self.cache_ttl:
+            self.logger.debug("Cache expired based on TTL: %ds", self.cache_ttl)
             return False
 
         # Check for filesystem changes (more expensive but necessary)
@@ -280,84 +359,39 @@ class PluginManager(LoggerMixin):
 
         return True
 
-    def _get_adaptive_cache_ttl(self) -> int:
-        """Get cache TTL based on recent filesystem activity."""
-        base_ttl = self.cache_ttl
+    def _read_main_file_times(self) -> Dict[Path, int]:
+        """Read the modification time of each plugin's main file.
 
-        # Check for recent changes in last hour
-        recent_changes = self._count_recent_plugin_changes(3600)  # 1 hour
+        Folder times are not read: an import that writes ``__pycache__`` into a
+        plugin folder moves them. A main file whose time cannot be read, or
+        whose folder cannot be listed, is left out.
 
-        if recent_changes > 5:
-            # High activity - reduce cache to 5 minutes
-            return 300
-        elif recent_changes > 0:
-            # Some activity - reduce cache to 15 minutes
-            return 900
-        else:
-            # No recent activity - use full TTL
-            return base_ttl
-
-    def _count_recent_plugin_changes(self, time_window: int) -> int:
-        """Count number of files changed in plugin directories within time window."""
-        changes = 0
-        cutoff_time = time.time() - time_window
-
+        Returns:
+            The time of each main file, in nanoseconds.
+        """
+        times: Dict[Path, int] = {}
         for directory in self.plugin_directories:
-            dir_path = Path(directory)
-            if dir_path.exists():
+            try:
+                main_files = self.plugin_discovery.list_plugin_main_files(directory)
+            except OSError:
+                continue
+            for main_file in main_files:
                 try:
-                    for file_path in dir_path.rglob("*.py"):
-                        if file_path.stat().st_mtime > cutoff_time:
-                            changes += 1
-                except (OSError, PermissionError):
-                    # Skip directories we can't access
+                    times[main_file] = main_file.stat().st_mtime_ns
+                except OSError:
+                    # Gone since it was listed
                     continue
-
-        return changes
+        return times
 
     def _check_plugin_directories_changed(self) -> bool:
-        """Check if any plugin directories have been modified since last cache."""
-        if not hasattr(self, "_dir_mtimes"):
-            # First time - record directory modification times
-            self._dir_mtimes = {}
-            for directory in self.plugin_directories:
-                dir_path = Path(directory)
-                if dir_path.exists():
-                    try:
-                        # Get most recent modification time in directory tree
-                        newest_mtime = max(
-                            (
-                                p.stat().st_mtime
-                                for p in dir_path.rglob("*.py")
-                                if p.is_file()
-                            ),
-                            default=0,
-                        )
-                        self._dir_mtimes[directory] = newest_mtime
-                    except (OSError, PermissionError):
-                        self._dir_mtimes[directory] = 0
-            return False
+        """Check for a plugin main file that is new or modified since last cache.
 
-        # Check if any directories have newer files
-        for directory in self.plugin_directories:
-            dir_path = Path(directory)
-            if dir_path.exists():
-                try:
-                    newest_mtime = max(
-                        (
-                            p.stat().st_mtime
-                            for p in dir_path.rglob("*.py")
-                            if p.is_file()
-                        ),
-                        default=0,
-                    )
-                    if newest_mtime > self._dir_mtimes.get(directory, 0):
-                        self.logger.debug(f"Directory {directory} has newer files")
-                        # Update cache
-                        self._dir_mtimes[directory] = newest_mtime
-                        return True
-                except (OSError, PermissionError):
-                    continue
+        A main file that is gone is not a change.
+        """
+        for main_file, modified in self._read_main_file_times().items():
+            if self._main_file_times.get(main_file) != modified:
+                self.logger.debug("Plugin file %s is new or modified", main_file)
+                return True
 
         return False
 
@@ -369,10 +403,24 @@ class PluginManager(LoggerMixin):
         This method delegates to PluginDiscovery for actual discovery,
         following DRY and SOLID principles.
 
+        The cached list is served while it is valid. Once it is not (the cache
+        is off, its time-to-live has passed, or a plugin's main file is new or
+        modified), the plugin folders are scanned again, by one thread for all
+        that ask meanwhile. A scan imports the plugin modules the process has
+        not imported yet: a plugin added since is listed, while an edited one
+        keeps the metadata it was first imported with, and a removed one stays
+        listed, until the process restarts. A scan also reads every plugin's
+        version configuration files again; an edit to one starts no scan.
+
+        Args:
+            force_refresh: Scan the plugin folders even if the cache is valid.
+
         Returns:
             Dict mapping plugin names to metadata
         """
-        start_time = time.time()
+        # Each discovery that ends replaces this record, so another one under
+        # the lock below means that a discovery has ended since this line
+        record_before = self._main_file_times
 
         # Check cache
         if self._is_cache_valid() and not force_refresh:
@@ -382,6 +430,30 @@ class PluginManager(LoggerMixin):
             )
             return self._discovery_cache.copy()
 
+        with self._discovery_lock:
+            if (
+                not force_refresh
+                and self._main_file_times is not record_before
+                and self._is_cache_valid()
+            ):
+                self.logger.debug("Using the discovery another thread just made")
+                return self._discovery_cache.copy()
+            return self._discover_afresh(force_refresh)
+
+    def _discover_afresh(self, force_refresh: bool) -> Dict[str, PluginMetadata]:
+        """Scan the plugin folders and replace the cached list by what is found.
+
+        The caller holds ``_discovery_lock``.
+
+        Args:
+            force_refresh: Whether the caller of ``discover_plugins`` forced the
+                refresh, for the loading event; the folders are scanned either
+                way.
+
+        Returns:
+            Dict mapping plugin names to metadata
+        """
+        start_time = time.time()
         self.logger.info("Starting fresh plugin discovery")
         self._discovery_count += 1
         self.logger.debug(
@@ -407,13 +479,12 @@ class PluginManager(LoggerMixin):
             if self.global_config
             else None
         )
+        # Read before the discovery, so that a file edited while it runs differs
+        # from the record
+        main_file_times = self._read_main_file_times()
         discovered_plugins = self.plugin_discovery.discover_plugins(
-            force_refresh=force_refresh, external_plugin_paths=external_paths
+            force_refresh=True, external_plugin_paths=external_paths
         )
-
-        # Update cache
-        self._discovery_cache = discovered_plugins
-        self._cache_timestamp = time.time()
         self.plugins.update(discovered_plugins)
 
         # Update catalog discovery paths for external plugins
@@ -465,8 +536,19 @@ class PluginManager(LoggerMixin):
             plugin_id = f"{metadata.type}:{metadata.name}"
             self.plugin_catalog.catalog[plugin_id] = manifest
 
+        # Update cache, before the preload below asks for the plugins again, and
+        # after the catalog above: a caller that is served the cached list may
+        # validate an experiment against the catalog next. The record goes last,
+        # because discover_plugins takes a new one for a discovery that has ended.
+        self._discovery_cache = discovered_plugins
+        self._cache_timestamp = time.time()
+        self._main_file_times = main_file_times
+
         # Preload plugin classes for faster first access
-        if self.enable_cache:
+        # An empty result is never a valid cache (_is_cache_valid), and
+        # preload_plugins asks discover_plugins again, so preloading nothing would
+        # re-enter discovery until RecursionError.
+        if self.enable_cache and discovered_plugins:
             try:
                 self.plugin_factory.preload_plugins()
             except Exception as e:
@@ -492,60 +574,6 @@ class PluginManager(LoggerMixin):
             )
 
         return discovered_plugins.copy()
-
-    def _merge_metadata(
-        self, existing: PluginMetadata, new: PluginMetadata
-    ) -> PluginMetadata:
-        """Merge two metadata objects, preferring more complete information."""
-        # Create a copy of existing
-        merged_data = existing.to_dict()
-        new_data = new.to_dict()
-
-        # Merge fields, preferring non-empty values
-        for key, value in new_data.items():
-            if value and (
-                not merged_data.get(key)
-                or (
-                    isinstance(value, list)
-                    and len(value) > len(merged_data.get(key, []))
-                )
-            ):
-                merged_data[key] = value
-
-        return PluginMetadata.from_dict(merged_data)
-
-    def _manifest_to_metadata(
-        self, manifest: PluginManifest
-    ) -> Optional[PluginMetadata]:
-        """Convert PluginManifest from decorator to PluginMetadata."""
-        try:
-            # Convert dependencies to list of strings
-            deps = []
-            if manifest.dependencies:
-                for dep in manifest.dependencies:
-                    if hasattr(dep, "name"):
-                        deps.append(dep.name)
-                    else:
-                        deps.append(str(dep))
-
-            return PluginMetadata(
-                name=manifest.name,
-                version=manifest.version,
-                type=(
-                    manifest.type.value
-                    if hasattr(manifest.type, "value")
-                    else str(manifest.type)
-                ),
-                supported_protocols=manifest.supported_protocols or [],
-                path=Path(manifest.file_path) if manifest.file_path else None,
-                dependencies=deps,
-                description=manifest.description or "",
-                author=manifest.author or "",
-                capabilities=manifest.capabilities or [],
-            )
-        except Exception as e:
-            self.logger.error(f"Failed to convert manifest to metadata: {e}")
-            return None
 
     def get_plugin(self, name: str) -> Optional[PluginMetadata]:
         """Get plugin metadata by name.
@@ -766,7 +794,6 @@ class PluginManager(LoggerMixin):
             self.refresh_plugins()
             return True
 
-        # Validate metadata consistency
         if not self._validate_plugin_metadata_consistency(plugin_metadata):
             self.logger.info(
                 f"Invalidating cache due to stale metadata for {plugin_name}"
@@ -821,7 +848,11 @@ class PluginManager(LoggerMixin):
         )
 
         # Update experiment_context for runtime_mode detection in downstream code
-        if experiment_context and not self.experiment_context:
+        # and for the folder of the build logs: it follows the test being set up
+        if (
+            experiment_context is not None
+            and experiment_context is not self.experiment_context
+        ):
             self.set_experiment_context(experiment_context)
 
         service_mgr = self.plugin_factory.create_service_manager(

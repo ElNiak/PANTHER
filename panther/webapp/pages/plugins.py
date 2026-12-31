@@ -1,5 +1,7 @@
 """Plugins page -- card-based browser for discovering and inspecting plugins.
 
+It includes search result highlighting.
+
 Presents PANTHER (Protocol ANalysis and Testing Harness for Extensible
 Research) plugins in a filterable card grid.
 
@@ -16,13 +18,40 @@ opens a right-side drawer with detailed metadata.
 **Search:**
     A dense text input matches against the plugin name, description,
     supported protocols, and capabilities fields (case-insensitive
-    substring match).
+    substring match).  While the input holds a query, each matching
+    card renders those four texts through ``HighlightLabel``, so every
+    occurrence of the query inside one shown text is highlighted.
+
+    The filter matches one string, the four texts joined with spaces
+    (the protocols and the capabilities each joined with spaces too),
+    while the card highlights each text it shows on its own.  So a
+    selected card can show a match unhighlighted, or nothing
+    highlighted at all, when the match:
+
+    * is not shown: past the description's 80-character cut, or in a
+      fourth or later protocol or capability;
+    * is shown only in part: it runs across the 80-character cut;
+    * crosses a joining space: it spans any two neighbouring texts, such
+      as the name and the description (``ivy formal``), the description
+      and the first protocol, two protocols (``quic http3``), the last
+      protocol and the first capability, or two capabilities; or the
+      query starts or ends with a space (``quic `` matches ``quic`` and
+      the space after it);
+    * is made of spaces alone: it matches a joining space, or highlights
+      spaces inside a text, which show as nothing;
+    * is found only by the filter's lower-casing: a letter whose lower
+      case is longer than itself (``İ`` lower-cases to ``i`` plus a
+      combining dot) matches a query the highlighting does not find.
+
+    The ``...`` the cut appends is not plugin text: it is never
+    highlighted, and a query of ``...`` does not select a card for it.
 
 **Card grid:**
-    Each plugin is rendered by the ``plugin_card`` component in a
-    responsive column layout (``col-12 / col-sm-6 / col-md-4``).
-    The grid is fully re-rendered on every filter change via
-    ``_refresh_grid()``.
+    Without a query, each plugin is rendered by the ``plugin_card``
+    component; with one, by ``_search_match_card``, which keeps
+    ``plugin_card``'s layout.  Both sit in a responsive column layout
+    (``col-12 / col-sm-6 / col-md-4``).  The grid is fully re-rendered
+    on every filter change via ``_refresh_grid()``.
 
 **Detail drawer:**
     A ``ui.right_drawer`` (420 px wide) hosts the
@@ -45,10 +74,15 @@ NiceGUI patterns used:
 """
 
 import logging
+from typing import Callable
 
 from nicegui import ui
 
-from panther.webapp.components.display.plugin_card import plugin_card
+from panther.webapp.components.display.highlight_label import HighlightLabel
+from panther.webapp.components.display.plugin_card import (
+    PLUGIN_STATUS_COLORS,
+    plugin_card,
+)
 from panther.webapp.components.display.plugin_detail_panel import render_plugin_detail
 from panther.webapp.services.plugin_service import PluginService
 
@@ -63,6 +97,66 @@ _TYPE_TABS = {
     "Exec Env": "execution_environment",
     "Protocol": "protocol",
 }
+
+
+def _highlighted_badges(items: list, query: str, color: str) -> None:
+    """Render up to three outline badges with *query* highlighted, plus ``+N``."""
+    with ui.row().classes("gap-1 q-mt-xs"):
+        for item in items[:3]:
+            with ui.badge(color=color).props("outline"):
+                HighlightLabel.render(item, query)
+        if len(items) > 3:
+            ui.badge(f"+{len(items) - 3}", color=color).props("outline")
+
+
+def _search_match_card(plugin, query: str, on_click: Callable) -> ui.card:
+    """Render a plugin card, as ``plugin_card`` does, with *query* highlighted.
+
+    The name, the description (cut to 80 characters), the first three
+    protocols and the first three capabilities go through ``HighlightLabel``;
+    the status badge is not searched and stays plain.  A cut description
+    is highlighted before the cut's ``...`` is appended, so the ``...``
+    is never highlighted.
+
+    Args:
+        plugin: A ``PluginMetadata`` instance (or compatible duck-typed
+            object) that matched the search.
+        query: The search input's text, the same string the filter used.
+        on_click: Callback invoked with the ``plugin`` object when the
+            card is clicked.
+
+    Returns:
+        The NiceGUI ``ui.card`` element.
+    """
+    status_val = (
+        plugin.status.value if hasattr(plugin.status, "value") else plugin.status
+    )
+    status_color = PLUGIN_STATUS_COLORS.get(status_val.lower(), "grey")
+
+    with (
+        ui.card()
+        .classes("w-full q-pa-sm cursor-pointer plugin-card")
+        .on("click", lambda: on_click(plugin)) as card
+    ):
+        with ui.row().classes("items-center justify-between w-full"):
+            HighlightLabel.render(plugin.name, query, "text-subtitle1 font-bold")
+            ui.badge(status_val.capitalize(), color=status_color)
+
+        desc = plugin.description or ""
+        if desc:
+            label = HighlightLabel.render(desc[:80], query, "text-body2 text-grey-7")
+            if len(desc) > 80:
+                label.content += "..."
+
+        protocols = getattr(plugin, "supported_protocols", None) or []
+        if protocols:
+            _highlighted_badges(protocols, query, "indigo")
+
+        capabilities = getattr(plugin, "capabilities", None) or []
+        if capabilities:
+            _highlighted_badges(capabilities, query, "blue-grey")
+
+    return card
 
 
 def content():
@@ -196,7 +290,10 @@ def content():
             else:
                 for p in filtered:
                     with ui.column().classes("col-12 col-sm-6 col-md-4"):
-                        plugin_card(p, on_click=_on_card_click)
+                        if query:
+                            _search_match_card(p, query, on_click=_on_card_click)
+                        else:
+                            plugin_card(p, on_click=_on_card_click)
 
     tabs.on_value_change(lambda _: _refresh_grid())
     search_input.on_value_change(lambda _: _refresh_grid())

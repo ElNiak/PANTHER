@@ -23,23 +23,25 @@ class GperfCpuConfig(ExecutionEnvironmentConfig):
     memory is allocated*. They use different libraries (``libprofiler`` vs.
     ``libtcmalloc``) and produce different output formats.
 
+    gperftools writes the CPU profile when the program exits by itself. A
+    service that the run timeout or the teardown ends, as a server normally is,
+    leaves an empty CPU profile and no usable PDF.
+
     Related execution environments:
         - GPerf Heap: Memory allocation profiling (also gperftools-based).
         - Memcheck: Memory error detection (Valgrind, much slower).
         - Strace: Syscall-level tracing for I/O bottleneck analysis.
 
     Inherited fields from ``ExecutionEnvironmentConfig``:
-        - ``enabled``: Whether the plugin is enabled (default: True).
-        - ``collect_metrics``: Whether to collect metrics (default: True).
+        - ``enabled``: false leaves this entry out of its test at load (default: True).
 
     Example YAML::
 
-        execution_environments:
+        execution_environment:
           - type: gperf_cpu
             sampling_frequency: 200
             generate_pdf: true
             profile_children: true
-            output_format: prof
     """
 
     # Plugin type identifier -- do not change.
@@ -53,9 +55,10 @@ class GperfCpuConfig(ExecutionEnvironmentConfig):
     profiler_library: Optional[str] = Field(
         default=None,
         description=(
-            "Absolute path to libprofiler.so. When None, the system "
-            "default location is used (typically discovered via "
-            "LD_LIBRARY_PATH). Default: None."
+            "Absolute path to libprofiler.so. When None, "
+            "/usr/lib/x86_64-linux-gnu/libprofiler.so.0 is preloaded (the "
+            "x86_64 Debian/Ubuntu path; set this on other architectures). "
+            "Default: None."
         ),
     )
 
@@ -88,21 +91,14 @@ class GperfCpuConfig(ExecutionEnvironmentConfig):
             "to /tmp/cpu_profile.prof at runtime. Default: None."
         ),
     )
-    output_format: str = Field(
-        default="prof",
-        description=(
-            "Output format for the CPU profile. Options: 'prof' "
-            "(binary protobuf, viewable with pprof), 'text' "
-            "(human-readable), 'pdf' (graphical call graph). "
-            "Default: 'prof'."
-        ),
-    )
     generate_pdf: bool = Field(
         default=True,
         description=(
             "Generate a PDF call-graph visualization from the profile "
             "data using pprof after profiling completes. Requires "
-            "graphviz to be installed. Default: True."
+            "graphviz to be installed. A service that the run timeout or "
+            "the teardown ends, as a server normally is, leaves an empty "
+            "CPU profile and no usable PDF. Default: True."
         ),
     )
 
@@ -111,15 +107,16 @@ class GperfCpuConfig(ExecutionEnvironmentConfig):
     profile_children: bool = Field(
         default=True,
         description=(
-            "Also profile child processes forked by the main service. " "Default: True."
-        ),
-    )
-    start_profiling_delay: int = Field(
-        default=0,
-        description=(
-            "Delay in seconds before starting CPU profiling. Use to "
-            "skip initialization overhead and focus on steady-state "
-            "behavior. Default: 0 (start immediately)."
+            "Keep the CPU profiles of child processes. The main profile is "
+            "written by the first process that loads the profiler, the service "
+            "command itself. A child that inherits the profiler writes its own "
+            "profile beside the main one; gperftools names it "
+            "'<profile>_<pid>'. When False, a post-run step removes those "
+            "child profiles and keeps only the main profile. When the command "
+            "is a launcher (a shell script or an interpreter that starts the "
+            "program as a child, or that execs it), the program's own profile "
+            "is written under a child profile's name, so False can remove it. "
+            "Default: True."
         ),
     )
 
@@ -129,8 +126,9 @@ class GperfCpuConfig(ExecutionEnvironmentConfig):
         default_factory=list,
         description=(
             "List of function names (or patterns) to exclude from "
-            "profiling output during pprof post-processing. "
-            "Default: [] (empty)."
+            "profiling output during pprof post-processing. The names are "
+            "joined with '|' into one regular expression (pprof's "
+            "--ignore). Default: [] (empty)."
         ),
     )
     include_only_functions: List[str] = Field(
@@ -138,11 +136,23 @@ class GperfCpuConfig(ExecutionEnvironmentConfig):
         description=(
             "List of function names (or patterns) to include "
             "exclusively in profiling output. When non-empty, only "
-            "matching functions appear. Default: [] (include all)."
+            "matching functions appear. The names are joined with '|' "
+            "into one regular expression (pprof's --focus). "
+            "Default: [] (include all)."
         ),
     )
 
     # -- Post-processing options --
+
+    pprof_binary: str = Field(
+        default="google-pprof",
+        description=(
+            "Name or absolute path of the pprof program run inside the "
+            "service's container after profiling completes. "
+            "Default: 'google-pprof' (the name under which the profile "
+            "image's google-perftools package installs it)."
+        ),
+    )
 
     pprof_options: List[str] = Field(
         default_factory=list,

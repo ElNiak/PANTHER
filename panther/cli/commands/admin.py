@@ -3,7 +3,7 @@
 Administrative and system management commands with enhanced user experience.
 """
 
-import logging
+from datetime import timedelta
 from pathlib import Path
 
 import click
@@ -19,10 +19,65 @@ from panther.cli.core.base import (
 )
 
 
+def _teardown_docker_step(list_args, act_args, together=False):
+    """Run a docker command on each object that carries PANTHER's project label.
+
+    The objects are listed here, so that each step sees what the one before it
+    left. With none, the docker command is not run.
+
+    Args:
+        list_args: The docker arguments that list one kind of object.
+        act_args: The docker arguments that act on the ids given after them.
+        together: Give every id to one command instead of one id to each.
+
+    Returns:
+        How many objects docker was done with, and the error line of the first
+        refusal whose object is still there, None when there is none. A run that
+        teardown stops may remove its objects itself meanwhile.
+
+    Raises:
+        OSError: docker cannot be run.
+    """
+    import subprocess
+
+    from panther.core.docker_builder.caching.docker_image_cache import (
+        PANTHER_PROJECT_LABEL,
+    )
+    from panther.plugins.environments.network_environment.utils import first_error_line
+
+    list_command = ["docker", *list_args, "-q"]
+    list_command += ["--filter", f"label={PANTHER_PROJECT_LABEL}"]
+    listing = subprocess.run(list_command, capture_output=True, text=True)
+    if listing.returncode != 0:
+        return 0, first_error_line(listing)
+    found = listing.stdout.split()
+    if not found:
+        return 0, None
+
+    done = 0
+    refusals = []
+    for batch in [found] if together else [[one] for one in found]:
+        result = subprocess.run(
+            ["docker", *act_args, *batch], capture_output=True, text=True
+        )
+        if result.returncode == 0:
+            done += len(batch)
+        else:
+            # Docker prints each id it is done with, also when it refuses another
+            done += len(set(batch) & set(result.stdout.split()))
+            refusals.append((batch, first_error_line(result)))
+    if not refusals:
+        return done, None
+
+    listing = subprocess.run(list_command, capture_output=True, text=True)
+    left = set(listing.stdout.split() if listing.returncode == 0 else found)
+    return done, next((error for batch, error in refusals if left & set(batch)), None)
+
+
 @featured_example("panther admin status")
 @click.group()
 def admin():
-    r"""Administrative and system management commands.
+    """Administrative and system management commands.
 
     Provides comprehensive system management capabilities including:
     • System teardown and cleanup
@@ -33,11 +88,13 @@ def admin():
 
     \b
     Examples:
-      panther admin status                    # Show system status
-      panther admin teardown --force         # Clean up everything
-      panther admin clean --all              # Clean temporary files
-      panther admin docker --images-all      # Remove Docker images
-    """
+
+    \b
+        panther admin status                    # Show system status
+        panther admin teardown --force         # Clean up PANTHER's Docker resources
+        panther admin clean --all              # Clean temporary files
+        panther admin docker --images-all      # Remove Docker images
+    """  # noqa: D301
     pass
 
 
@@ -46,27 +103,28 @@ def admin():
 @handle_errors
 @pass_context_and_setup_logging
 def teardown(ctx, force):
-    r"""Clean up system resources and temporary files.
+    """Clean up PANTHER's Docker resources.
 
-    Performs comprehensive system cleanup including:
-    • Docker containers and networks
-    • Temporary directories and files
-    • PANTHER-specific resources
+    Removes the Docker objects PANTHER made, those of a run still going too:
+    • Containers; the running ones are stopped first
+    • Networks
+    • Volumes, with what they hold
 
     \b
     Examples:
-      panther admin teardown              # Interactive cleanup
-      panther admin teardown --force     # Force cleanup without prompts
-    """
-    try:
-        import subprocess
 
+    \b
+        panther admin teardown              # Interactive cleanup
+        panther admin teardown --force     # Force cleanup without prompts
+    """  # noqa: D301
+    try:
         info_message("Starting system teardown and cleanup...")
 
         if not force:
             if not click.confirm(
                 colored(
-                    "This will clean up Docker containers and networks. Continue?",
+                    "This will stop PANTHER's running Docker containers and remove "
+                    "its containers, networks and volumes. Continue?",
                     "yellow",
                 )
             ):
@@ -76,55 +134,54 @@ def teardown(ctx, force):
         cleanup_steps = [
             (
                 "Stopping containers",
-                ["docker", "stop", '$(docker ps -q --filter "label=panther")'],
+                "containers stopped",
+                lambda: _teardown_docker_step(["ps"], ["stop"], together=True),
             ),
             (
                 "Removing containers",
-                ["docker", "rm", '$(docker ps -aq --filter "label=panther")'],
+                "containers removed",
+                lambda: _teardown_docker_step(["ps", "-a"], ["rm"]),
             ),
             (
                 "Removing networks",
-                ["docker", "network", "prune", "-f", "--filter", "label=panther"],
+                "networks removed",
+                lambda: _teardown_docker_step(["network", "ls"], ["network", "rm"]),
             ),
             (
                 "Cleaning volumes",
-                ["docker", "volume", "prune", "-f", "--filter", "label=panther"],
-            ),
-            (
-                "Removing temp files",
-                ["find", "/tmp", "-name", "*panther*", "-type", "f", "-delete"],
+                "volumes removed",
+                lambda: _teardown_docker_step(["volume", "ls"], ["volume", "rm"]),
             ),
         ]
+        counts = []
+        unfinished = []
 
         with click.progressbar(
             length=len(cleanup_steps), label="Cleaning system", show_eta=True
         ) as bar:
-            for step_name, cmd in cleanup_steps:
+            for step_name, counted, run_step in cleanup_steps:
                 click.echo(f"\n🧹 {step_name}...")
 
                 try:
-                    # Handle shell commands with variable substitution
-                    if "$(" in " ".join(cmd):
-                        result = subprocess.run(
-                            ["bash", "-c", " ".join(cmd)],
-                            capture_output=True,
-                            text=True,
-                        )
-                    else:
-                        result = subprocess.run(cmd, capture_output=True, text=True)
-
-                    if result.returncode == 0:
-                        click.echo(f"  ✅ {step_name} completed")
-                    else:
-                        click.echo(f"  ⚠️ {step_name} completed with warnings")
-
+                    done, problem = run_step()
                 except Exception as e:
-                    click.echo(f"  ⚠️ {step_name} failed: {e}")
+                    done, problem = 0, e
+
+                counts.append(f"{counted}: {done}")
+                if problem is None:
+                    click.echo(f"  ✅ {step_name} completed")
+                else:
+                    unfinished.append(step_name)
+                    click.echo(f"  ⚠️ {step_name} not finished: {problem}")
 
                 bar.update(1)
 
-        success_message("System teardown completed successfully")
-        info_message("All PANTHER resources have been cleaned up")
+        # Echoed, since success_message shows only with --verbose
+        summary = ", ".join(counts)
+        if unfinished:
+            click.echo(f"\nTeardown not finished ({', '.join(unfinished)}). {summary}")
+        else:
+            click.echo(f"\nTeardown completed successfully. {summary}")
 
     except Exception as e:
         error_message(f"Teardown failed: {e}")
@@ -139,7 +196,7 @@ def teardown(ctx, force):
 @handle_errors
 @pass_context_and_setup_logging
 def status(ctx):
-    r"""Show comprehensive system status and health information.
+    """Show comprehensive system status and health information.
 
     Displays:
     • Python and Docker versions
@@ -149,11 +206,17 @@ def status(ctx):
 
     \b
     Examples:
-      panther admin status    # Show complete system status
-    """
+
+    \b
+        panther admin status    # Show complete system status
+    """  # noqa: D301
     try:
         import subprocess
         import sys
+
+        from panther.core.docker_builder.caching.docker_image_cache import (
+            PANTHER_PROJECT_LABEL,
+        )
 
         info_message("Checking PANTHER system status...")
 
@@ -180,7 +243,7 @@ def status(ctx):
                         "docker",
                         "ps",
                         "--filter",
-                        "label=panther",
+                        f"label={PANTHER_PROJECT_LABEL}",
                         "--format",
                         "table {{.Names}}\t{{.Status}}",
                     ],
@@ -218,7 +281,7 @@ def status(ctx):
 
         # Check PANTHER installation
         try:
-            import panther
+            import panther  # noqa: F401 - the import is the check
 
             click.echo(f"🐾 PANTHER: Installed and importable")
         except ImportError:
@@ -258,7 +321,7 @@ def status(ctx):
 @handle_errors
 @pass_context_and_setup_logging
 def clean(ctx, logs, cache, all):
-    r"""Clean up temporary files, logs, and cache.
+    """Clean up temporary files, logs, and cache.
 
     Removes various temporary files and directories to free up space:
     • Log files and directories
@@ -269,11 +332,13 @@ def clean(ctx, logs, cache, all):
 
     \b
     Examples:
-      panther admin clean --all           # Clean everything
-      panther admin clean --logs          # Clean only logs
-      panther admin clean --cache         # Clean only cache files
-      panther admin clean --logs --cache  # Clean logs and cache
-    """
+
+    \b
+        panther admin clean --all           # Clean everything
+        panther admin clean --logs          # Clean only logs
+        panther admin clean --cache         # Clean only cache files
+        panther admin clean --logs --cache  # Clean logs and cache
+    """  # noqa: D301
     if not any([logs, cache, all]):
         error_message("No cleanup options specified")
         info_message("Available options: --logs, --cache, --all")
@@ -282,7 +347,6 @@ def clean(ctx, logs, cache, all):
     try:
         import glob
         import shutil
-        import subprocess
 
         info_message("Starting cleanup operations...")
 
@@ -405,32 +469,40 @@ def clean(ctx, logs, cache, all):
 @click.option(
     "--images-all",
     is_flag=True,
-    help="Remove all Docker images with 'panther' in the name",
+    help="Remove every Docker image PANTHER built",
 )
 @click.option(
     "--images-services",
     is_flag=True,
-    help="Remove Docker images with '_panther' in the name",
+    help="Remove the tagged images PANTHER built, except its base service image",
 )
 @click.option(
     "--system-all",
     is_flag=True,
-    help="Remove images and prune system data with 'panther' label",
+    help="Remove PANTHER's stopped containers, volumes and all its images",
 )
 @click.option(
     "--system-services",
     is_flag=True,
-    help="Remove images and prune system data with '_panther' label",
+    help="Remove PANTHER's stopped containers, volumes and the tagged images "
+    "PANTHER built, except its base service image",
 )
 @click.option(
-    "--volumes", is_flag=True, help="Remove Docker volumes with 'panther' in the name"
+    "--volumes",
+    is_flag=True,
+    help="Remove the unused Docker volumes PANTHER made; a run still going is not "
+    "spared",
 )
 @click.option(
-    "--containers", is_flag=True, help="Remove stopped containers with 'panther' label"
+    "--containers",
+    is_flag=True,
+    help="Remove the stopped containers PANTHER made; a run still going is not spared",
 )
 @click.option("--show-registry", is_flag=True, help="Show Docker registry statistics")
 @click.option(
-    "--prune-cache", is_flag=True, help="Prune old Docker build cache entries"
+    "--prune-cache",
+    is_flag=True,
+    help="Prune PANTHER's Docker data and registry entries older than --cache-max-age",
 )
 @click.option(
     "--export-registry", type=click.Path(), help="Export Docker registry to file"
@@ -439,7 +511,7 @@ def clean(ctx, logs, cache, all):
     "--cache-max-age",
     type=int,
     default=7,
-    help="Maximum age in days for cache entries (default: 7)",
+    help="Maximum age in days for --prune-cache (default: 7)",
 )
 @handle_errors
 @pass_context_and_setup_logging
@@ -456,7 +528,7 @@ def docker(
     export_registry,
     cache_max_age,
 ):
-    r"""Manage Docker resources and cleanup.
+    """Manage Docker resources and cleanup.
 
     Comprehensive Docker resource management including:
     • Image cleanup and removal
@@ -466,31 +538,39 @@ def docker(
     • Registry operations
     • Cache management
 
+    The cleanups see only what carries PANTHER's label. An image, container or
+    volume made before PANTHER set that label stays.
+
     \b
     Image Management:
-      --images-all          Remove all images with 'panther' in name
-      --images-services     Remove images with '_panther' in name
-      --system-all          Full system cleanup with 'panther' label
-      --system-services     Service system cleanup with '_panther' label
+      --images-all          Remove every image PANTHER built
+      --images-services     Remove the tagged images PANTHER built, except its
+                            base service image
+      --system-all          --containers, --volumes and --images-all
+      --system-services     --containers, --volumes and --images-services
 
     \b
     Resource Management:
-      --volumes             Remove volumes with 'panther' in name
-      --containers          Remove stopped containers with 'panther' label
+      --volumes             Remove the unused volumes PANTHER made
+      --containers          Remove the stopped containers PANTHER made
+      Neither spares a run that is still going.
 
     \b
     Registry Operations:
       --show-registry       Display registry statistics
       --export-registry     Export registry to file
-      --prune-cache         Clean old cache entries
+      --prune-cache         Prune PANTHER's Docker data and registry entries
+                            older than --cache-max-age days (default: 7)
 
     \b
     Examples:
-      panther admin docker --images-all          # Remove all PANTHER images
-      panther admin docker --system-all          # Full system cleanup
-      panther admin docker --show-registry       # Show registry stats
-      panther admin docker --prune-cache         # Clean build cache
-    """
+
+    \b
+        panther admin docker --images-all          # Remove all PANTHER images
+        panther admin docker --system-all          # Full system cleanup
+        panther admin docker --show-registry       # Show registry stats
+        panther admin docker --prune-cache         # Prune old Docker data
+    """  # noqa: D301
     # Check if any options are specified
     operations = [
         images_all,
@@ -514,8 +594,13 @@ def docker(
         from docker.errors import APIError, DockerException
 
         from panther.core.docker_builder import DockerBuilder
+        from panther.core.docker_builder.caching.docker_image_cache import (
+            PANTHER_BUILT_LABEL,
+            PANTHER_PROJECT_LABEL,
+            is_older_than,
+        )
 
-        builder = DockerBuilder.get_instance(enable_cache=False)
+        builder = DockerBuilder.get_instance()
         if not builder.is_docker_available():
             raise RuntimeError("Docker not available")
     except (RuntimeError, DockerException) as exc:
@@ -530,15 +615,15 @@ def docker(
 
         info_message("Starting Docker resource management...")
 
+        # What PANTHER built, and the containers and volumes it made
+        built = {"label": f"{PANTHER_BUILT_LABEL}=true"}
+        ours = {"label": PANTHER_PROJECT_LABEL}
+
         def _show_docker_registry():
             """Show Docker registry statistics."""
             try:
                 all_images = builder.client.images.list()
-                panther_images = [
-                    img
-                    for img in all_images
-                    if any("panther" in tag.lower() for tag in (img.tags or []))
-                ]
+                panther_images = builder.client.images.list(filters=built)
 
                 click.echo(f"\n📊 Docker Registry Statistics:")
                 click.echo(f"   🐳 Total images: {len(all_images)}")
@@ -568,6 +653,8 @@ def docker(
                             "Tags": img.tags or [],
                             "Size": img.attrs.get("Size", 0),
                             "Created": img.attrs.get("Created", ""),
+                            "Architecture": img.attrs.get("Architecture", ""),
+                            "Os": img.attrs.get("Os", ""),
                         }
                     )
                 with open(path, "w") as f:
@@ -576,60 +663,53 @@ def docker(
             except (DockerException, APIError, OSError):
                 return 0
 
+        def _remove_images(images):
+            """Remove ``images`` and their registry entries; return how many went."""
+            removed = 0
+            for img in images:
+                try:
+                    builder.client.images.remove(img.id, force=True)
+                    removed += 1
+                    builder.docker_registry.unregister_resource(img.id)
+                except (DockerException, APIError) as e:
+                    click.echo(f"  Warning: Could not remove image {img.id[:12]}: {e}")
+            return removed
+
         def _remove_panther_images_all():
-            """Remove all Docker images with 'panther' in name."""
+            """Remove every Docker image PANTHER built."""
             try:
-                all_images = builder.client.images.list()
-                panther_images = [
-                    img
-                    for img in all_images
-                    if any("panther" in tag.lower() for tag in (img.tags or []))
-                ]
-                removed = 0
-                for img in panther_images:
-                    try:
-                        builder.client.images.remove(img.id, force=True)
-                        removed += 1
-                    except (DockerException, APIError) as e:
-                        click.echo(
-                            f"  Warning: Could not remove image {img.id[:12]}: {e}"
-                        )
-                return removed
+                return _remove_images(builder.client.images.list(filters=built))
             except (DockerException, APIError):
                 return 0
 
         def _remove_panther_images_services():
-            """Remove Docker images with '_panther' in name."""
+            """Remove the tagged images PANTHER built, except its base service image."""
             try:
-                all_images = builder.client.images.list()
-                service_images = [
-                    img
-                    for img in all_images
-                    if any("_panther" in tag.lower() for tag in (img.tags or []))
-                ]
-                removed = 0
-                for img in service_images:
-                    try:
-                        builder.client.images.remove(img.id, force=True)
-                        removed += 1
-                    except (DockerException, APIError) as e:
-                        click.echo(
-                            f"  Warning: Could not remove image {img.id[:12]}: {e}"
-                        )
-                return removed
+                return _remove_images(
+                    [
+                        img
+                        for img in builder.client.images.list(filters=built)
+                        if img.tags
+                        and "panther_base_service"
+                        not in [tag.rpartition(":")[0] for tag in img.tags]
+                    ]
+                )
             except (DockerException, APIError):
                 return 0
 
         def _remove_panther_containers():
-            """Remove containers with 'panther' label."""
+            """Remove the stopped containers PANTHER made."""
             try:
-                panther_containers = builder.client.containers.list(
-                    all=True, filters={"label": "panther"}
+                stopped = builder.client.containers.list(
+                    all=True,
+                    ignore_removed=True,
+                    filters={**ours, "status": ["exited", "dead"]},
                 )
                 removed = 0
-                for container in panther_containers:
+                for container in stopped:
                     try:
-                        container.remove(force=True)
+                        # No force: Docker refuses one that has started again since
+                        container.remove()
                         removed += 1
                     except (DockerException, APIError) as e:
                         click.echo(f"  Warning: Could not remove container: {e}")
@@ -638,35 +718,66 @@ def docker(
                 return 0
 
         def _remove_panther_volumes():
-            """Remove Docker volumes with 'panther' in name."""
+            """Remove the volumes PANTHER made; Docker refuses one in use."""
             try:
-                panther_volumes = builder.client.volumes.list(
-                    filters={"name": "panther"}
-                )
-                removed = 0
-                for volume in panther_volumes:
-                    try:
-                        volume.remove()
-                        removed += 1
-                    except (DockerException, APIError) as e:
-                        click.echo(f"  Warning: Could not remove volume: {e}")
-                return removed
+                return _remove_volumes(builder.client.volumes.list(filters=ours))
             except (DockerException, APIError):
                 return 0
+
+        def _remove_volumes(panther_volumes):
+            """Remove ``panther_volumes``; return how many went."""
+            removed = 0
+            for volume in panther_volumes:
+                try:
+                    volume.remove()
+                    removed += 1
+                except (DockerException, APIError) as e:
+                    click.echo(f"  Warning: Could not remove volume: {e}")
+            return removed
 
         def _prune_docker_cache(max_age):
-            """Prune old Docker build cache entries."""
-            try:
-                age_filter = {"until": f"{max_age * 24}h"}
-                builder.client.containers.prune(filters=age_filter)
-                builder.client.images.prune(filters=age_filter)
-                builder.client.volumes.prune(filters=age_filter)
-                return 1
-            except (DockerException, APIError):
-                return 0
+            """Prune PANTHER's old Docker data and stale registry entries.
+
+            Args:
+                max_age: The age in days above which they go.
+
+            Returns:
+                1, or 0 when Docker refused to prune one of the three kinds.
+            """
+            stale = builder.docker_registry.cleanup_stale_resources(max_age)
+            click.echo(
+                f"  Registry: {len(stale)} entries older than {max_age} days removed"
+            )
+            client = builder.client
+            old = {"until": f"{max_age * 24}h"}
+            limit = timedelta(days=max_age)
+            prunes = [
+                (
+                    "containers",
+                    lambda: client.containers.prune(filters={**old, **ours}),
+                ),
+                ("images", lambda: client.images.prune(filters={**old, **built})),
+                # Not by "until", so each volume's age is compared here
+                (
+                    "volumes",
+                    lambda: _remove_volumes(
+                        volume
+                        for volume in client.volumes.list(filters=ours)
+                        if is_older_than(volume.attrs.get("CreatedAt"), limit)
+                    ),
+                ),
+            ]
+            pruned_all = 1
+            for kind, prune in prunes:
+                try:
+                    prune()
+                except (DockerException, APIError) as e:
+                    click.echo(f"  Warning: Could not prune {kind}: {e}")
+                    pruned_all = 0
+            return pruned_all
 
         def _system_cleanup_all():
-            """Full system cleanup with 'panther' label."""
+            """Remove PANTHER's stopped containers, all its images and its volumes."""
             operations = [
                 _remove_panther_containers,
                 _remove_panther_images_all,
@@ -675,7 +786,7 @@ def docker(
             return sum(op() for op in operations)
 
         def _system_cleanup_services():
-            """Service system cleanup with '_panther' label."""
+            """Do the system cleanup, but keep the base and the untagged images."""
             operations = [
                 _remove_panther_containers,
                 _remove_panther_images_services,
@@ -792,16 +903,18 @@ def docker(
 @handle_errors
 @pass_context_and_setup_logging
 def archive_outputs(ctx, output_dir):
-    r"""Create a zip archive of the outputs directory and clean it.
+    """Create a zip archive of the outputs directory and clean it.
 
     Archives experiment outputs to a timestamped zip file, then clears the
     outputs directory.
 
     \b
     Examples:
-      panther admin archive-outputs
-      panther admin archive-outputs --output-dir custom_outputs
-    """
+
+    \b
+        panther admin archive-outputs
+        panther admin archive-outputs --output-dir custom_outputs
+    """  # noqa: D301
     import shutil
     from datetime import datetime
 

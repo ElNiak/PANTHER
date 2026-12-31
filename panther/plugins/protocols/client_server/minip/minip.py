@@ -1,10 +1,8 @@
-"""
-MiniP Protocol Manager
-This class manages the MiniP protocol configurations and provides
-version-specific parameters for MiniP implementations.
-"""
+"""MiniP Protocol Manager.
 
-import logging
+This class manages the MiniP protocol configurations and its default
+server and client ports.
+"""
 
 from panther.plugins.core.plugin_decorators import register_protocol
 from panther.plugins.protocols.protocol_interface import IProtocolManager
@@ -18,18 +16,18 @@ from panther.plugins.protocols.protocol_interface import IProtocolManager
     license="MIT",
     tags=["transport", "secure", "multiplexed"],
     versions=["flaky", "fail", "functional", "random", "vulnerable"],
+    default_version="functional",
 )
 class MiniPProtocol(IProtocolManager):
-    """
-    MiniP Protocol Manager
+    """MiniP Protocol Manager.
 
-    This class manages MiniP protocol configurations and provides
-    version-specific parameters for MiniP implementations.
+    This class manages MiniP protocol configurations and provides the
+    default server and client ports for MiniP implementations.
     """
 
     def __init__(self):
+        """Initialize MiniP protocol manager."""
         # Skip parent init since we don't need the old YAML loading
-        self.logger = logging.getLogger("MiniPProtocol")
 
     def validate_config(self):
         """Validate protocol configuration."""
@@ -41,57 +39,31 @@ class MiniPProtocol(IProtocolManager):
         # Return the default config from decorator
         return self.get_protocol_metadata().get("default_config", {})
 
-    def get_version_parameters(self, version: str) -> dict:
-        """
-        Get version-specific parameters.
-
-        Args:
-            version: Protocol version identifier
-
-        Returns:
-            Version-specific parameters
-        """
-        # Version-specific parameters that might differ
-        version_params = {
-            "rfc9000": {
-                "initial_version": "00000001",
-                "version_negotiation": True,
-                "compatible_versions": ["rfc9000"],
-            },
-            "draft-29": {
-                "initial_version": "ff00001d",  # 0xFF00001D
-                "version_negotiation": True,
-                "compatible_versions": ["draft-29"],
-            },
-            "draft-27": {
-                "initial_version": "ff00001b",  # 0xFF00001B
-                "version_negotiation": True,
-                "compatible_versions": ["draft-27"],
-            },
-            "draft-27-vuln1": {
-                "initial_version": "ff00001b",
-                "version_negotiation": True,
-                "compatible_versions": ["draft-27"],
-                # Specific parameters for vulnerability testing
-                "enable_vuln_test": "vuln1",
-            },
-            "draft-27-vuln2": {
-                "initial_version": "ff00001b",
-                "version_negotiation": True,
-                "compatible_versions": ["draft-27"],
-                # Specific parameters for vulnerability testing
-                "enable_vuln_test": "vuln2",
-            },
-        }
-
-        return version_params.get(version, {})
-
     @classmethod
     def get_default_server_port(cls) -> int:
-        """Get the default server port for QUIC."""
+        """Get the default MiniP server port.
+
+        Returns:
+            int: Default MiniP server port (4443), the port the ping_pong
+            version configs listen on.
+        """
         return 4443
 
     @classmethod
     def get_default_client_port(cls) -> int:
-        """Get the default client port for QUIC (usually ephemeral)."""
+        """Get the default MiniP client port.
+
+        Returns:
+            int: Ephemeral port (0), assigned by the OS.
+        """
         return 0  # Ephemeral port
+
+    @classmethod
+    def get_transport(cls) -> str:
+        """Get the transport MiniP runs over.
+
+        Returns:
+            str: ``"udp"``, the datagram sockets the MiniP implementations
+            open, so a MiniP service's default port mapping ends in ``/udp``.
+        """
+        return "udp"

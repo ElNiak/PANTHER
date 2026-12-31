@@ -1,6 +1,6 @@
 """Regression tests for FRR BGP neighbour discovery.
 
-The IUT's bgpd.conf needs the *peer's* address. `entrypoint.sh.jinja:470` writes
+The IUT's bgpd.conf needs the *peer's* address. `entrypoint.sh.jinja:508` writes
 each service's address to ``/app/coordination/${SERVICE_NAME}_ip.txt``, but
 ``frr_bgp.py`` used to read a hardcoded ``ivy_tester_ip.txt``. Any experiment
 whose tester service was named something else matched nothing, and the

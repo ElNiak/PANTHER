@@ -1,3 +1,4 @@
+// Copied from https://github.com/quinn-rs/quinn, quinn-proto/src/lib.rs of version 0.7.0, and changed for PANTHER. License: MIT OR Apache-2.0, see THIRD_PARTY_NOTICES.md.
 //! Low-level protocol logic for the QUIC protoocol
 //!
 //! quinn-proto contains a fully deterministic implementation of QUIC protocol logic. It contains

@@ -30,7 +30,7 @@ from pathlib import Path
 from panther.tools.build_paths import CLEAN_DIRS
 
 
-def _rmtree_onerror(func, path, exc_info):
+def _rmtree_onerror(func, path, _exc_info):
     """Handle permission errors during shutil.rmtree."""
     try:
         os.chmod(path, stat.S_IRWXU)
@@ -51,6 +51,11 @@ def _run(cmd, cwd=None):
     except FileNotFoundError:
         print(f"Error: Command not found: {cmd[0]}")
         return 1
+
+
+def _pip(project_root, *args):
+    """Run pip in PANTHER's folder, whatever folder this script is started in."""
+    return _run([sys.executable, "-m", "pip", *args], cwd=project_root)
 
 
 def _clean(project_root):
@@ -92,7 +97,8 @@ def _try_forward_to_cli(command):
 
 def main():
     """Main entry point for the bootstrap build script."""
-    project_root = Path(__file__).parent
+    # A link to this script may lie in another project, whose files are not ours.
+    project_root = Path(__file__).resolve().parent
 
     parser = argparse.ArgumentParser(
         description="PANTHER Build Script (bootstrap)",
@@ -111,10 +117,16 @@ Bootstrap commands:
         nargs="?",
         default="help",
         choices=[
-            "package", "package-dev", "package-test",
-            "clean", "install-local",
-            "docs", "serve-docs", "deploy-docs",
-            "zip-outputs", "help",
+            "package",
+            "package-dev",
+            "package-test",
+            "clean",
+            "install-local",
+            "docs",
+            "serve-docs",
+            "deploy-docs",
+            "zip-outputs",
+            "help",
         ],
         help="Command to execute",
     )
@@ -146,30 +158,37 @@ Bootstrap commands:
             return result
 
         # Install build deps + editable install
-        result = _run([sys.executable, "-m", "pip", "install", "build", "wheel", "setuptools"])
+        result = _pip(project_root, "install", "build", "wheel", "setuptools")
         if result != 0:
             return result
-        result = _run([sys.executable, "-m", "pip", "install", "--upgrade", "pip"])
+        result = _pip(project_root, "install", "--upgrade", "pip")
         if result != 0:
             return result
-        result = _run([sys.executable, "-m", "pip", "install", "."])
+        result = _pip(project_root, "install", ".")
         if result != 0:
             return result
-        result = _run([sys.executable, "-m", "pip", "uninstall", "--yes", "panther-net"])
+        result = _pip(project_root, "uninstall", "--yes", "panther-net")
         if result != 0:
             return result
-        result = _run([sys.executable, "-m", "pip", "install", "--force-reinstall", "--editable", "."])
+        result = _pip(project_root, "install", "--force-reinstall", "--editable", ".")
         if result != 0:
             return result
 
         # Install ivy submodule if present
-        ivy_path = project_root / "panther" / "plugins" / "services" / "testers" / "panther_ivy"
+        ivy_path = (
+            project_root
+            / "panther"
+            / "plugins"
+            / "services"
+            / "testers"
+            / "panther_ivy"
+        )
         if (ivy_path / "setup.py").exists() or (ivy_path / "pyproject.toml").exists():
             print("Installing panther_ivy submodule...")
             old_val = os.environ.get("CMAKE_POLICY_VERSION_MINIMUM")
             os.environ["CMAKE_POLICY_VERSION_MINIMUM"] = "3.5"
             try:
-                _run([sys.executable, "-m", "pip", "install", "--editable", str(ivy_path)])
+                _pip(project_root, "install", "--editable", str(ivy_path))
             finally:
                 if old_val is None:
                     os.environ.pop("CMAKE_POLICY_VERSION_MINIMUM", None)

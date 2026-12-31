@@ -4,13 +4,10 @@ Uses NiceGUI's ``screen`` fixture (real Chrome via Selenium).
 Run with: pytest tests/integration/test_dashboard_browser.py -m integration -x
 """
 
-import pytest
 from nicegui import app, ui
 from nicegui.testing.screen import Screen
 
 from tests.integration.conftest import FakePluginMetadata
-
-pytestmark = [pytest.mark.integration]
 
 
 def _setup_dashboard(mock_plugin_service, mock_results_service, screen):

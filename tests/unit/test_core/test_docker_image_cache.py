@@ -4,7 +4,7 @@ Tests the real CachedImage dataclass, DockerImageCache, and integration
 with DockerBuilder. All PANTHER classes are imported directly -- no fake
 class fallbacks.
 
-IO boundaries mocked: Docker daemon (docker.from_env, client.api.images),
+IO boundaries mocked: Docker daemon (docker.from_env, client.images.get),
 filesystem writes (via tmp_path).
 """
 
@@ -22,7 +22,38 @@ from panther.core.docker_builder.caching.docker_image_cache import (
 )
 from panther.core.docker_builder.docker_builder import DockerBuilder
 
-pytestmark = [pytest.mark.unit, pytest.mark.docker_cache]
+pytestmark = [pytest.mark.docker_cache]
+
+# Two images (id, tags, size), as the cache file holds them
+TWO_IMAGES = [
+    ("sha256:abc123", ["python:3.11", "python:latest"], 500 * 1024 * 1024),
+    ("sha256:def456", ["alpine:3.18"], 5 * 1024 * 1024),
+]
+
+
+def write_cache_file(path, images, last_refresh=None):
+    """Write a version 1.0 cache file of `images` (id, tags, size), refreshed now."""
+    now = time.time()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "images": {
+                    image_id: {
+                        "id": image_id,
+                        "tags": tags,
+                        "size": size,
+                        "created": "2025-06-24T10:00:00Z",
+                        "last_seen": now,
+                    }
+                    for image_id, tags, size in images
+                },
+                "last_refresh": now if last_refresh is None else last_refresh,
+                "saved_at": now,
+                "version": "1.0",
+            }
+        )
+    )
 
 
 def _make_docker_errors_module():
@@ -115,30 +146,11 @@ class TestDockerImageCache:
 
     @pytest.fixture
     def mock_cache_docker_client(self):
-        """Create mock Docker client with low-level API response format.
+        """Create a mock Docker client.
 
         Named to avoid shadowing conftest's mock_docker_client.
-        Uses client.api.images() which is the real cache's API path.
         """
         client = Mock()
-
-        # Mock api.images() return value (raw dicts from low-level Docker API)
-        raw_images = [
-            {
-                "Id": "sha256:abc123",
-                "RepoTags": ["python:3.11", "python:latest"],
-                "Size": 500 * 1024 * 1024,
-                "Created": "2025-06-24T10:00:00Z",
-            },
-            {
-                "Id": "sha256:def456",
-                "RepoTags": ["alpine:3.18"],
-                "Size": 5 * 1024 * 1024,
-                "Created": "2025-06-24T09:00:00Z",
-            },
-        ]
-
-        client.api.images.return_value = raw_images
         client.ping.return_value = True
 
         return client
@@ -153,15 +165,16 @@ class TestDockerImageCache:
         cache_file = cache_dir / "test_cache.json"
         return DockerImageCache(cache_file=cache_file, **kwargs)
 
+    def _loaded_cache(self, cache_dir, **kwargs):
+        """Write the two images to the cache file; return a cache that loads it."""
+        write_cache_file(self._make_cache(cache_dir).cache_file, TWO_IMAGES)
+        return self._make_cache(cache_dir, **kwargs)
+
     def test_docker_image_cache_initialization(self, cache_dir):
         """Test DockerImageCache initialization with custom parameters."""
-        cache = self._make_cache(
-            cache_dir, cache_ttl=600, retry_count=5, retry_delay=2.0
-        )
+        cache = self._make_cache(cache_dir, cache_ttl=600)
 
         assert cache.cache_ttl == 600
-        assert cache.retry_count == 5
-        assert cache.retry_delay == 2.0
         assert cache._docker_client is None
         assert len(cache._cache) == 0
         # cache_file gets a platform suffix, but should be inside cache_dir
@@ -175,82 +188,10 @@ class TestDockerImageCache:
 
         assert cache._docker_client == mock_cache_docker_client
 
-    def test_cache_refresh_from_docker(self, cache_dir, mock_cache_docker_client):
-        """Test cache refresh from Docker daemon via low-level API."""
-        cache = self._make_cache(cache_dir)
-        cache.set_docker_client(mock_cache_docker_client)
-
-        # Refresh cache
-        result = cache._refresh_cache_from_docker()
-
-        assert result is True
-        assert len(cache._cache) == 2
-        assert "sha256:abc123" in cache._cache
-        assert "sha256:def456" in cache._cache
-
-        # Verify image data parsed from raw API dict format
-        python_image = cache._cache["sha256:abc123"]
-        assert "python:3.11" in python_image.tags
-        assert python_image.size == 500 * 1024 * 1024
-
-        # Verify the low-level API was used (not images.list)
-        mock_cache_docker_client.api.images.assert_called_with(all=False)
-
-    def test_cache_refresh_docker_failure(self, cache_dir):
-        """Test cache refresh when Docker is unavailable."""
-        cache = self._make_cache(cache_dir, retry_count=1, retry_delay=0.01)
-
-        # Mock Docker client that fails on the low-level API
-        mock_client = Mock()
-        mock_client.api.images.side_effect = DockerException("Connection refused")
-        cache.set_docker_client(mock_client)
-
-        # Refresh should fail but not raise exception
-        result = cache._refresh_cache_from_docker()
-
-        assert result is False
-        assert len(cache._cache) == 0
-
-    def test_get_cached_images_fresh_cache(self, cache_dir, mock_cache_docker_client):
-        """Test getting cached images with fresh cache."""
-        cache = self._make_cache(cache_dir, cache_ttl=300)
-        cache.set_docker_client(mock_cache_docker_client)
-
-        # First call should refresh cache
-        images = cache.get_cached_images()
-
-        assert len(images) == 2
-        mock_cache_docker_client.api.images.assert_called_with(all=False)
-
-        # Second call should use cache (no additional Docker call)
-        mock_cache_docker_client.api.images.reset_mock()
-        images = cache.get_cached_images()
-
-        assert len(images) == 2
-        mock_cache_docker_client.api.images.assert_not_called()
-
-    def test_get_cached_images_force_refresh(self, cache_dir, mock_cache_docker_client):
-        """Test forced cache refresh."""
-        cache = self._make_cache(cache_dir)
-        cache.set_docker_client(mock_cache_docker_client)
-
-        # Initial cache
-        cache.get_cached_images()
-        mock_cache_docker_client.api.images.reset_mock()
-
-        # Force refresh should call Docker API again
-        images = cache.get_cached_images(force_refresh=True)
-
-        assert len(images) == 2
-        mock_cache_docker_client.api.images.assert_called_with(all=False)
-
-    def test_image_exists_in_cache(self, cache_dir, mock_cache_docker_client):
+    def test_image_exists_in_cache(self, cache_dir):
         """Test image existence checking from cache."""
-        cache = self._make_cache(cache_dir)
-        cache.set_docker_client(mock_cache_docker_client)
-
-        # Populate cache (makes it fresh)
-        cache.get_cached_images()
+        # A cache loaded from a file refreshed now is fresh
+        cache = self._loaded_cache(cache_dir)
 
         # Test existing images -- returns True when found in fresh cache
         assert cache.image_exists_in_cache("python:3.11") is True
@@ -260,32 +201,22 @@ class TestDockerImageCache:
         # Test non-existing image -- returns False when fresh cache has no match
         assert cache.image_exists_in_cache("nonexistent:tag") is False
 
-    def test_cache_ttl_expiration(self, cache_dir, mock_cache_docker_client):
+    def test_cache_ttl_expiration(self, cache_dir):
         """Test cache TTL expiration behavior."""
-        cache = self._make_cache(cache_dir, cache_ttl=1)  # 1 second TTL
-        cache.set_docker_client(mock_cache_docker_client)
-
-        # Initial cache
-        cache.get_cached_images()
+        cache = self._loaded_cache(cache_dir, cache_ttl=1)  # 1 second TTL
         assert cache._is_cache_fresh() is True
 
         # Wait for TTL expiration
         time.sleep(1.1)
         assert cache._is_cache_fresh() is False
+        assert cache.image_exists_in_cache("nonexistent:tag") is None
 
-        # Next call should refresh cache
-        mock_cache_docker_client.api.images.reset_mock()
-        cache.get_cached_images()
-        mock_cache_docker_client.api.images.assert_called_with(all=False)
-
-    def test_cache_persistence(self, cache_dir, mock_cache_docker_client):
+    def test_cache_persistence(self, cache_dir):
         """Test cache persistence to file."""
-        # Create cache and populate it
-        cache = self._make_cache(cache_dir)
-        cache.set_docker_client(mock_cache_docker_client)
-        cache.get_cached_images()
+        # Load the two images, drop one, and save
+        cache = self._loaded_cache(cache_dir)
+        assert cache.remove_image("sha256:def456") is True
 
-        # Force save
         cache._save_cache()
 
         # Verify file exists and contains data
@@ -296,7 +227,7 @@ class TestDockerImageCache:
 
         assert "images" in data
         assert "last_refresh" in data
-        assert len(data["images"]) == 2
+        assert set(data["images"]) == {"sha256:abc123"}
 
     def test_cache_loading(self, cache_dir):
         """Test cache loading from persistent file."""
@@ -318,6 +249,7 @@ class TestDockerImageCache:
             },
             "last_refresh": time.time(),
             "saved_at": time.time(),
+            "version": "1.0",
         }
 
         with open(actual_cache_file, "w") as f:
@@ -345,6 +277,37 @@ class TestDockerImageCache:
 
         assert len(cache._cache) == 0
         assert cache._last_refresh == 0.0
+
+    @pytest.mark.parametrize(
+        ("version", "expected_images"),
+        [(None, 0), ("unknown", 0), ("2.0", 0), ("1.0", 1)],
+    )
+    def test_cache_file_version_gate(self, cache_dir, version, expected_images):
+        """Only a version '1.0' cache file is read; any other loads empty."""
+        cache_file = self._make_cache(cache_dir).cache_file
+        cache_data = {
+            "images": {
+                "sha256:versioned": {
+                    "id": "sha256:versioned",
+                    "tags": ["versioned:latest"],
+                    "size": 1024,
+                    "created": "2025-06-24T10:00:00Z",
+                    "last_seen": time.time(),
+                }
+            },
+            "last_refresh": time.time(),
+            "saved_at": time.time(),
+        }
+        if version is not None:
+            cache_data["version"] = version
+        cache_file.write_text(json.dumps(cache_data))
+
+        cache = self._make_cache(cache_dir)
+
+        assert cache.get_cache_stats()["total_images"] == expected_images
+        assert (cache.image_exists_in_cache("versioned:latest") is True) == (
+            expected_images == 1
+        )
 
     def test_get_images_by_filter_dangling(self, cache_dir):
         """Test filtering dangling images."""
@@ -414,33 +377,27 @@ class TestDockerImageCache:
         assert len(alpine_images) == 1
         assert "alpine:3.18" in alpine_images[0].tags
 
-    def test_cache_invalidation(self, cache_dir, mock_cache_docker_client):
+    def test_cache_invalidation(self, cache_dir):
         """Test cache invalidation."""
-        cache = self._make_cache(cache_dir)
-        cache.set_docker_client(mock_cache_docker_client)
-
-        # Populate cache
-        cache.get_cached_images()
+        cache = self._loaded_cache(cache_dir)
         assert len(cache._cache) == 2
 
-        # Invalidate cache
         cache.invalidate_cache()
 
         assert len(cache._cache) == 0
         assert cache._last_refresh == 0.0
 
-    def test_get_cache_stats(self, cache_dir, mock_cache_docker_client):
+    def test_get_cache_stats(self, cache_dir):
         """Test cache statistics."""
         cache = self._make_cache(cache_dir, cache_ttl=300)
-        cache.set_docker_client(mock_cache_docker_client)
 
         # Get stats with empty cache
         stats = cache.get_cache_stats()
         assert stats["total_images"] == 0
         assert stats["cache_fresh"] is False
 
-        # Populate cache and get stats
-        cache.get_cached_images()
+        # A cache loaded from a file refreshed now
+        cache = self._loaded_cache(cache_dir, cache_ttl=300)
         stats = cache.get_cache_stats()
 
         assert stats["total_images"] == 2
@@ -474,7 +431,7 @@ class TestDockerImageCacheThreadSafety:
             try:
                 # Simulate various cache operations
                 cache.invalidate_cache()
-                cache.get_cached_images()
+                cache.get_images_by_filter(dangling=False)
                 stats = cache.get_cache_stats()
                 results.append(f"Thread {thread_id}: {stats['total_images']} images")
             except Exception as e:
@@ -494,37 +451,6 @@ class TestDockerImageCacheThreadSafety:
         # Check results
         assert len(errors) == 0, f"Thread safety errors: {errors}"
         assert len(results) == 5
-
-    def test_concurrent_cache_refresh(self, tmp_path):
-        """Test concurrent cache refresh operations."""
-        cache_dir = tmp_path / "refresh"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        cache_file = cache_dir / "refresh_cache.json"
-        cache = DockerImageCache(cache_file=cache_file)
-
-        # Mock Docker client using the real API path (api.images)
-        mock_client = Mock()
-        mock_client.api.images.return_value = []
-        cache.set_docker_client(mock_client)
-
-        refresh_results = []
-
-        def refresh_cache(thread_id):
-            result = cache._refresh_cache_from_docker()
-            refresh_results.append(result)
-
-        # Run multiple refresh operations concurrently
-        threads = []
-        for i in range(3):
-            thread = threading.Thread(target=refresh_cache, args=(i,))
-            threads.append(thread)
-            thread.start()
-
-        for thread in threads:
-            thread.join()
-
-        # All refreshes should succeed (though some may be redundant)
-        assert len(refresh_results) == 3
 
 
 # ---------------------------------------------------------------------------
@@ -559,19 +485,8 @@ class TestDockerBuilderCacheIntegration:
             mock_docker_client.images.get.return_value = mock_image
             mock_docker_client.images.list.return_value = [mock_image]
 
-            # Also configure the low-level API for cache refresh
-            mock_docker_client.api.images.return_value = [
-                {
-                    "Id": "sha256:test123",
-                    "RepoTags": ["python:3.11"],
-                    "Size": 100 * 1024 * 1024,
-                    "Created": "2025-06-24T10:00:00Z",
-                },
-            ]
-
             builder = DockerBuilder(
                 build_log_file=False,
-                enable_cache=True,
             )
 
         # Redirect cache file to tmp_path
@@ -607,7 +522,6 @@ class TestDockerBuilderCacheIntegration:
             # Builder should initialize without throwing exception
             builder = DockerBuilder(
                 build_log_file=False,
-                enable_cache=True,
             )
 
         # Write a pre-populated cache file at the platform-aware path
@@ -627,6 +541,7 @@ class TestDockerBuilderCacheIntegration:
             },
             "last_refresh": time.time() - 100,  # Slightly stale but usable
             "saved_at": time.time(),
+            "version": "1.0",
         }
 
         with open(actual_cache_file, "w") as f:
@@ -666,58 +581,6 @@ class TestDockerCacheErrorHandling:
 
         # Clean up
         readonly_dir.chmod(0o755)
-
-    def test_docker_client_retry_logic(self, tmp_path):
-        """Test retry logic for Docker client failures.
-
-        Real _refresh_cache_from_docker uses client.api.images() via
-        ThreadPoolExecutor, and retries on DockerException.
-        """
-        cache_dir = tmp_path / "retry"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        cache = DockerImageCache(
-            cache_file=cache_dir / "retry_cache.json",
-            retry_count=3,
-            retry_delay=0.01,  # Fast retry for testing
-        )
-
-        # Mock client that fails first two times, succeeds third time
-        mock_client = Mock()
-        call_count = [0]
-
-        def failing_api_images(**kwargs):
-            call_count[0] += 1
-            if call_count[0] <= 2:
-                raise DockerException("Temporary failure")
-            return []  # Success on third call
-
-        mock_client.api.images = failing_api_images
-        cache.set_docker_client(mock_client)
-
-        # Should succeed after retries
-        result = cache._refresh_cache_from_docker()
-        assert result is True
-        assert call_count[0] == 3  # Called 3 times
-
-    def test_docker_client_total_failure(self, tmp_path):
-        """Test handling when Docker client always fails."""
-        cache_dir = tmp_path / "failure"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        cache = DockerImageCache(
-            cache_file=cache_dir / "failure_cache.json",
-            retry_count=2,
-            retry_delay=0.01,
-        )
-
-        # Mock client that always fails via low-level API
-        mock_client = Mock()
-        mock_client.api.images.side_effect = DockerException("Persistent failure")
-        cache.set_docker_client(mock_client)
-
-        # Should fail gracefully after all retries
-        result = cache._refresh_cache_from_docker()
-        assert result is False
-        assert mock_client.api.images.call_count == 2
 
 
 # ---------------------------------------------------------------------------

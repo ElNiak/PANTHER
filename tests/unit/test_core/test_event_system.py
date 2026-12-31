@@ -1,5 +1,4 @@
-"""
-Unit tests for PANTHER Event System components.
+"""Unit tests for PANTHER Event System components.
 
 This module tests the core event-driven architecture including event emitters,
 observers, and the event management system.
@@ -53,11 +52,7 @@ class MockEventManager:
     def publish(self, event):
         self.events.append(event)
         for observer in self.observers:
-            try:
-                observer.handle_event(event)
-            except Exception:
-                # Gracefully handle observer exceptions in tests
-                pass
+            observer.handle_event(event)
 
     def register_observer(self, observer):
         self.observers.append(observer)
@@ -153,7 +148,7 @@ class EventManager:
         self.emit_event(event)
 
 
-pytestmark = [pytest.mark.unit, pytest.mark.event_system]
+pytestmark = [pytest.mark.event_system]
 
 
 class TestEventEmitter:
@@ -503,12 +498,10 @@ class TestEventSystemIntegration:
         metrics_observer = Mock()
         logger_observer = Mock()
 
-        # Register observers with manager
         manager.register_observer(storage_observer)
         manager.register_observer(metrics_observer)
         manager.register_observer(logger_observer)
 
-        # Register emitter with registry
         registry.register_emitter("workflow_emitter", emitter)
 
         # Emit test events
@@ -554,34 +547,21 @@ class TestEventSystemErrorHandling:
     """Test error handling in event system."""
 
     def test_observer_exception_handling(self):
-        """Test handling of observer exceptions."""
-        emitter = EventEmitter()
+        """An observer's exception reaches the caller of emit: none is hidden."""
+        # A manager of its own, so the failing observer reaches no other test.
+        emitter = EventEmitter(MockEventManager())
 
-        # Create an observer that raises an exception
         failing_observer = Mock()
-        failing_observer.handle_event.side_effect = Exception("Observer failed")
-
-        # Create a normal observer
-        normal_observer = Mock()
-
+        failing_observer.handle_event.side_effect = RuntimeError("Observer failed")
         emitter.register_observer(failing_observer)
-        emitter.register_observer(normal_observer)
 
-        # Emit event - should not raise exception
-        try:
-            event_dict = emitter.emit("error.test", entity_id="test-123")
-            # In a real implementation, failing observer should not prevent
-            # normal observer from receiving the event
-            assert event_dict is not None
-            assert event_dict["entity_id"] == "test-123"
-        except Exception:
-            pytest.fail("Event emission should handle observer exceptions gracefully")
+        with pytest.raises(RuntimeError, match="Observer failed"):
+            emitter.emit("error.test", entity_id="test-123")
 
     def test_invalid_event_data_handling(self):
         """Test handling of invalid event data."""
         emitter = EventEmitter()
 
-        # Test with None data
         event1 = emitter.emit("test.none", data=None, entity_id="test-1")
         assert event1["data"] == {}
 

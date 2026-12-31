@@ -1,5 +1,4 @@
-"""
-Functional tests for Shadow NS placeholder resolution.
+"""Functional tests for Shadow NS placeholder resolution.
 
 Tests end-to-end placeholder resolution scenarios that demonstrate
 the solution to the original "empty parameters" problem for Shadow NS environment.
@@ -20,7 +19,6 @@ class TestShadowPlaceholderResolutionFunctional:
 
     def setup_method(self):
         """Set up test environment."""
-        # Mock configuration
         self.mock_env_config = Mock()
         self.mock_env_config.shadow = {"duration": "120s", "topology": "simple"}
         self.mock_event_manager = Mock()
@@ -65,7 +63,6 @@ class TestShadowPlaceholderResolutionFunctional:
             ]
         }
 
-        # Resolve placeholders
         resolved_commands = self.environment._resolve_network_placeholders_in_commands(
             placeholder_commands, mock_ivy_server
         )

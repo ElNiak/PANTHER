@@ -1,27 +1,34 @@
-from typing import Any, Dict
-
 """Base class for Rust QUIC implementations (quiche, quinn)."""
 
 from abc import abstractmethod
-from typing import Any, Dict, List, Optional, Protocol
+from typing import Any, Dict
 
 from .quic_service_base import BaseQUICServiceManager
 
 
 class RustQUICServiceManager(BaseQUICServiceManager):
     """Provides common functionality for Rust implementations like quiche and quinn.
-    that share similar command patterns and capabilities.
+
+    They share similar command patterns and capabilities.
     """
 
-    def generate_compile_command(self, **kwargs) -> str:
-        """Generate Rust-specific compile command."""
-        build_type = kwargs.get("build_type", "release")
-        jobs = kwargs.get("jobs", "$(nproc)")
+    def __init__(self, *args, **kwargs):
+        """Initialize the manager and give its container the Rust runtime defaults.
 
-        if build_type.lower() == "debug":
-            return f"cargo build --jobs {jobs}"
-        else:
-            return f"cargo build --release --jobs {jobs}"
+        After the base initialization, each variable that
+        ``_build_rust_env_vars`` returns (``RUST_LOG=info``,
+        ``RUST_BACKTRACE=1``) is added to ``environments`` unless it is already
+        set there, so a value from the version configuration's ``env`` or the
+        service's YAML ``environment`` wins.
+
+        Args:
+            *args: Positional arguments for ``BaseQUICServiceManager``.
+            **kwargs: Keyword arguments for ``BaseQUICServiceManager``.
+        """
+        super().__init__(*args, **kwargs)
+        rust_env = self._build_rust_env_vars(self._extract_common_params())
+        for name, value in rust_env.items():
+            self.environments.setdefault(name, value)
 
     def _extract_common_params(self, **kwargs) -> Dict[str, Any]:
         """Extract Rust-specific common parameters."""
@@ -56,7 +63,12 @@ class RustQUICServiceManager(BaseQUICServiceManager):
 
     @abstractmethod
     def _get_cargo_bin_name(self) -> str:
-        """Get the cargo binary name for this implementation."""
+        """Get the cargo binary name for this implementation.
+
+        This is the binary hook of a Rust manager: ``_get_binary_name``
+        returns it, and ``_get_binary_path`` joins it to the working_dir when
+        one is set.
+        """
         pass
 
     def _get_binary_name(self) -> str:

@@ -1,5 +1,4 @@
-"""
-Unit tests for the enhanced event system.
+"""Unit tests for the enhanced event system.
 
 This module contains tests for the EventManager and ResultsManager
 components of the enhanced event system.
@@ -64,12 +63,10 @@ class EventManagerTests(unittest.TestCase):
         self.observer2 = TestObserver()
         self.observer2.priority = 10  # Higher priority
 
-        # Register observers
         self.manager.register_observer(self.observer1)
         self.manager.register_observer(self.observer2, ["test"])
 
     def tearDown(self):
-        # Clear observers
         self.manager.observers.clear()
 
     def test_basic_notification(self):
@@ -177,21 +174,11 @@ class ResultsManagerTests(unittest.TestCase):
         for event in self.result_events:
             self.results_manager.on_event(event)
 
-        # Export to JSON
         json_path = self.results_manager.export_results("json", "test_results.json")
         self.assertTrue(os.path.exists(json_path))
 
-        # Export to CSV
         csv_path = self.results_manager.export_results("csv", "test_results.csv")
         self.assertTrue(os.path.exists(csv_path))
-
-        # Export to all formats
-        all_exports = self.results_manager.export_all_formats("all_formats")
-        self.assertEqual(len(all_exports), 4)  # json, csv, html, md
-
-        # Verify all files exist
-        for path in all_exports.values():
-            self.assertTrue(os.path.exists(path))
 
     def test_result_callbacks(self):
         """Test result callbacks."""

@@ -15,8 +15,6 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-pytestmark = [pytest.mark.unit]
-
 from panther.core.metrics.enums import MetricType
 
 # ---------------------------------------------------------------------------

@@ -2,10 +2,10 @@
 
 > [!NOTE]
 > "Quick Navigation"
-> - :material-file-tree: [Project Structure](#open_file_folder-project-structure)
-> - :material-book-open: [Documentation Guidelines](#contributing-to-panther-documentation)
-> - :material-palette: [Admonitions Guide](#admonitions-usage-guide)
-> - :material-workflow: [Review Process](#documentation-review-process)
+> - [Project Structure](#open_file_folder-project-structure)
+> - [Documentation Guidelines](#contributing-to-panther-documentation)
+> - [Admonitions Guide](#admonitions-usage-guide)
+> - [Review Process](#documentation-review-process)
 
 ## :open_file_folder: Project Structure
 
@@ -13,10 +13,11 @@ The PANTHER project is organized into the following key directories:
 
 ```text
 experiment-config/      # Experiments configurations files
-tests/                  # Unit tests
+tests/                  # Test suite
 outputs/                # Experiment results and logs
 panther/
-├── config/              # Configuration files and schemas
+├── cli/                 # Command-line interface
+├── config/              # Configuration models, loading and validation
 ├── core/                # Core experiment logic
 ├── plugins/             # Plugin implementations for protocols, environments, etc.
 ├──── services/          # Protocol implementations
@@ -38,7 +39,7 @@ panther/
 ├────────── gperf_heap/         # Gperf Heap profiling configurations
 ├────────── gperf_cpu/          # Gperf CPU profiling configurations
 ├──── protocols/         # Protocol definitions
-└── __main__.py          # Command-line interface for PANTHER
+└── __main__.py          # Entry point of `python -m panther`
 ```
 
 ---
@@ -59,10 +60,10 @@ This guide provides standards and procedures for contributing to PANTHER documen
 
 PANTHER's documentation is organized into several categories:
 
-1. **Core Documentation**: Main project documents like README.md, CONTRIBUTING.md, and WORKFLOW.md
+1. **Core Documentation**: Main project documents like README.md, CONTRIBUTING.md, and workflow.md
 2. **Code-as-Docs**: Package documentation lives in `__init__.py` module docstrings, rendered by mkdocstrings/Griffe
 3. **API Documentation**: Generated from Python docstrings
-4. **User Guides**: Step-by-step tutorials in the docs directory
+4. **User Guides**: Tutorials and how-to guides in `docs_src/`
 5. **Development Guides**: Technical information for contributors
 
 All documentation should follow the established hierarchy and use relative links to reference other documents.
@@ -76,14 +77,13 @@ All documentation should follow the established hierarchy and use relative links
 > Before creating a new plugin, ensure you understand the plugin architecture by reading the [Plugin System docs](panther/plugins/__init__.py) and the relevant type-specific `__init__.py` files. All plugins must implement the required interfaces and follow naming conventions.
 
 1. Add documentation as a module docstring in your plugin's `__init__.py` (see [Plugin System docs](panther/plugins/__init__.py) for examples).
-2. Add a corresponding entry in the appropriate MkDocs nav section.
+2. Leave the MkDocs nav as it is: the documentation build generates the code reference and the plugin inventory from the code.
 3. Ensure all examples are tested and functional.
 
 ### For Existing Components
 
-1. Use the appropriate template from the templates directory.
-2. Include source references for all technical statements.
-3. Keep overview files concise, linking to detailed documentation.
+1. Include source references for all technical statements.
+2. Keep overview files concise, linking to detailed documentation.
 
 ## Source Verification
 
@@ -104,21 +104,19 @@ The system can handle multiple concurrent test runs.
 
 ## Documentation CI Pipeline
 
-The documentation CI pipeline will:
+On a pull request to `production`, the documentation workflow (`.github/workflows/pr-generate-docs.yaml`):
 
-1. Check all links for validity
-2. Flag unverified statements (TODO:VERIFY)
-3. Validate source references against the current codebase
-4. Check markdown formatting compliance
+1. Builds the documentation with `panther docs build`
+2. Builds the site again with `mkdocs build --strict`, which fails on any warning
 
-Documentation generation tools are located in `panther/tools/docs_gen/`.
+It does not check source references or statements marked for verification: a reviewer does.
 
 ## Documentation Tools and Workflow
 
 PANTHER provides documentation generation tools in `panther/tools/docs_gen/`:
 
-1. **Source Discovery** - `panther/tools/docs_gen/discover_sources.py`: Discovers documentation source files
-2. **Build Mapping** - `panther/tools/docs_gen/generate_build_mapping.py`: Generates build mapping for documentation
+1. **Plugin Inventory** - `panther/tools/docs_gen/generate_plugin_inventory.py`: Writes the plugin inventory from the plugin registry
+2. **Docstring Coverage** - `panther/tools/docs_gen/check_docstring_coverage.py`: Checks that the packages' `__init__.py` files have a module docstring
 
 ## Writing Style
 
@@ -132,11 +130,11 @@ General formatting guidelines:
 
 ## Admonitions Usage Guide
 
-PANTHER documentation uses Material for MkDocs admonitions (call-out blocks) to highlight important information. Use admonitions strategically to improve readability and user experience.
+PANTHER documentation uses call-out blocks to highlight important information: GitHub callouts in the Markdown files outside `docs_src/`, which the documentation build turns into Material for MkDocs admonitions, and MkDocs admonitions (`!!! note`) in `docs_src/`. Use admonitions strategically to improve readability and user experience.
 
 ### Admonition Types Reference
 
-The most commonly used admonition types in PANTHER documentation:
+The admonition types of MkDocs (a GitHub callout is one of `NOTE`, `TIP`, `IMPORTANT`, `WARNING` and `CAUTION`):
 
 | Type | Purpose | Use Cases |
 |------|---------|-----------|
@@ -161,7 +159,7 @@ The most commonly used admonition types in PANTHER documentation:
 ```markdown
 > [!NOTE]
 > "Descriptive Title"
-> Content goes here with proper 4-space indentation.
+> Content goes here, each line after a `>`.
 >
 > Can include multiple paragraphs and code blocks.
 ```
@@ -203,4 +201,4 @@ The most commonly used admonition types in PANTHER documentation:
 
 - [MkDocs Material Theme Reference](https://squidfunk.github.io/mkdocs-material/reference/)
 - [Markdown Lint Rules](https://github.com/DavidAnson/markdownlint/blob/main/doc/Rules.md)
-- [Plugin Documentation Template](panther/plugins/plugin_template.md)
+- [Plugin Development Guide](panther/plugins/__init__.py) (module docstring); `panther create plugin` writes a new plugin's files

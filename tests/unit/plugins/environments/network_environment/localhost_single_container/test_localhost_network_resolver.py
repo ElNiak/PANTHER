@@ -34,7 +34,7 @@ class TestLocalhostNetworkResolver:
     def test_service_registration(self):
         """Test service registration creates consistent indices."""
         self.resolver.register_services(self.test_services)
-        registry = self.resolver.get_service_registry()
+        registry = self.resolver.service_registry
 
         assert len(registry) == 3
         assert registry["ivy_service"] == 0
@@ -49,18 +49,16 @@ class TestLocalhostNetworkResolver:
 
     def test_service_index_assignment(self):
         """Test service index assignment is consistent."""
-        context = NetworkResolutionContext(environment_type="localhost")
-
         # First call should assign index 0
-        index1 = self.resolver._get_service_index("service1", context)
+        index1 = self.resolver._get_service_index("service1")
         assert index1 == 0
 
         # Second call should assign index 1
-        index2 = self.resolver._get_service_index("service2", context)
+        index2 = self.resolver._get_service_index("service2")
         assert index2 == 1
 
         # Calling again with same service should return same index
-        index1_again = self.resolver._get_service_index("service1", context)
+        index1_again = self.resolver._get_service_index("service1")
         assert index1_again == 0
 
     def test_ip_format_conversion(self):
@@ -69,13 +67,11 @@ class TestLocalhostNetworkResolver:
         assert self.resolver._format_ip_address(NetworkFormat.DOTTED) == "127.0.0.1"
         assert self.resolver._format_ip_address(NetworkFormat.STRING) == "127.0.0.1"
 
-        # Decimal format
         assert self.resolver._format_ip_address(NetworkFormat.DECIMAL) == "2130706433"
 
         # Integer format (same as decimal)
         assert self.resolver._format_ip_address(NetworkFormat.INTEGER) == "2130706433"
 
-        # Hostname format
         assert self.resolver._format_ip_address(NetworkFormat.HOSTNAME) == "127.0.0.1"
 
     def test_create_resolution_context(self):

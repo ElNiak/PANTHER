@@ -48,37 +48,13 @@ class MockServiceManager(IServiceManager):
     def prepare(self, plugin_loader=None):
         pass
 
-    def generate_deployment_commands(self, service_params=None, environment=None):
-        return {}
-
     def handle_event(self, event):
         pass
-
-    def build_command_args(self, command_args):
-        """Implementation of build_command_args from IServiceManager"""
-        import shlex
-
-        if isinstance(command_args, str):
-            try:
-                args = [arg for arg in shlex.split(command_args) if arg.strip()]
-            except ValueError:
-                args = [command_args]
-        elif isinstance(command_args, list):
-            args = command_args
-        else:
-            args = [str(command_args)]
-        return args
-
-    def build_env_vars(self, env_dict):
-        """Implementation of build_env_vars from IServiceManager"""
-        if not isinstance(env_dict, dict):
-            return {}
-        return {k: str(v) for k, v in env_dict.items()}
 
 
 @pytest.fixture
 def docker_compose_env():
-    """Create a test Docker Compose environment"""
+    """Create a test Docker Compose environment."""
     env_config = MagicMock()
     output_dir = tempfile.mkdtemp()
     env_type = "network_environment"

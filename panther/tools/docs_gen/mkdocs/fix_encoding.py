@@ -2,27 +2,35 @@
 """Script to check and fix encoding issues in markdown files."""
 
 from pathlib import Path
+from typing import List, Optional, Tuple
 
 import chardet
 
 
-def fix_file_encoding(file_path):
-    """
-    Detect the encoding of a file and convert it to UTF-8 if needed.
+def fix_file_encoding(file_path: Path) -> Optional[Tuple[str, float]]:
+    """Detect the encoding of a file and convert it to UTF-8 if needed.
 
     Args:
-        file_path (str): Path to the file to fix
+        file_path: Path to the file to fix.
 
     Returns:
-        bool: True if the file was fixed, False otherwise
+        The encoding the file was converted from, as chardet guessed it, and
+        the guess's confidence from 0 to 1; None for a file that already reads
+        as UTF-8.
+
+    Raises:
+        OSError: If the file cannot be read or written.
+        LookupError: If Python does not know the guessed encoding.
+        ValueError: If chardet names no encoding, or the file is not text in
+            the one it names. The file then keeps its bytes.
     """
     print(f"Checking {file_path}")
 
     try:
         # Try to read as UTF-8 first
         with open(file_path, encoding="utf-8") as f:
-            content = f.read()
-        return False  # No need to fix
+            f.read()
+        return None  # No need to fix
     except UnicodeDecodeError:
         # If that fails, detect encoding and convert
         with open(file_path, "rb") as f:
@@ -36,37 +44,58 @@ def fix_file_encoding(file_path):
             f"  Detected encoding: {encoding} with {confidence * 100:.1f}% confidence"
         )
 
-        if encoding and encoding.lower() != "utf-8":
-            try:
-                content = raw_data.decode(encoding)
-                with open(file_path, "w", encoding="utf-8") as f:
-                    f.write(content)
-                print(f"  Fixed: Converted from {encoding} to UTF-8")
-                return True
-            except Exception as e:
-                print(f"  Error converting {file_path}: {e}")
-                return False
-        return False
+        if not encoding:
+            raise ValueError("its encoding could not be guessed")
+
+        # chardet's guess is written whatever its confidence; the docs build
+        # runs this only on its generated copy, never the source, and warns
+        # with the guess. Run as a script, the module's own __main__ entry point
+        # runs it in place on every markdown file under the current directory.
+        # Encoded before the file is opened, so that a failure leaves its bytes.
+        content = raw_data.decode(encoding).encode("utf-8")
+        with open(file_path, "wb") as f:
+            f.write(content)
+        print(f"  Fixed: Converted from {encoding} to UTF-8")
+        return encoding, confidence
 
 
-def main():
-    """Find and fix all markdown files with encoding issues."""
-    repo_dir = Path.cwd()
+def fix_tree_encoding(
+    root: Path,
+) -> Tuple[List[Path], List[Tuple[Path, str, float]], List[Tuple[Path, str]]]:
+    """Convert every non-UTF-8 markdown file under a directory to UTF-8.
 
-    # Find all markdown files
-    md_files = list(repo_dir.glob("**/*.md"))
+    Each ``.md`` file under ``root`` goes through ``fix_file_encoding``, so a
+    file that already reads as UTF-8 is left byte-identical.
+
+    Args:
+        root: Directory searched recursively for ``.md`` files.
+
+    Returns:
+        The files checked, each file converted with the encoding guessed for it
+        and the guess's confidence from 0 to 1, and each file that could not be
+        processed with its error message.
+    """
+    # Find all markdown files; a folder can carry the suffix too
+    md_files = [path for path in root.glob("**/*.md") if not path.is_dir()]
     fixed_files = []
     error_files = []
 
     for md_file in md_files:
         try:
-            if fix_file_encoding(md_file):
-                fixed_files.append(md_file)
+            guess = fix_file_encoding(md_file)
+            if guess is not None:
+                fixed_files.append((md_file, *guess))
         except Exception as e:
             print(f"Error processing {md_file}: {e}")
             error_files.append((md_file, str(e)))
 
-    # Print report
+    return md_files, fixed_files, error_files
+
+
+def main():
+    """Find and fix all markdown files with encoding issues."""
+    md_files, fixed_files, error_files = fix_tree_encoding(Path.cwd())
+
     print("\nEncoding Fix Report:")
     print(f"Total files checked: {len(md_files)}")
     print(f"Files fixed: {len(fixed_files)}")
@@ -74,7 +103,7 @@ def main():
 
     if fixed_files:
         print("\nFixed files:")
-        for file in fixed_files:
+        for file, _encoding, _confidence in fixed_files:
             print(f"  {file}")
 
     if error_files:

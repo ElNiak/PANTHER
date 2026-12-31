@@ -1,5 +1,4 @@
-"""
-Quick verification test for the logging system.
+"""Quick verification test for the logging system.
 
 This test verifies that the logging system works correctly
 with the recent changes.
@@ -46,7 +45,6 @@ def test_logging_system_works():
         LoggerFactory._initialized = False
         LoggerFactory._config = {}
 
-        # Initialize LoggerFactory
         LoggerFactory.initialize(
             {
                 "level": "INFO",
@@ -63,7 +61,6 @@ def test_logging_system_works():
         component.work()
         observer.logger.info("Observer is ready")
 
-        # Direct logger
         direct_logger = LoggerFactory.get_logger("DirectLogger")
         direct_logger.info("Direct logger message")
 

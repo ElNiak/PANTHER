@@ -1,12 +1,11 @@
-"""
-Unit tests for Shadow NS network resolver.
+"""Unit tests for Shadow NS network resolver.
 
 This module tests the Shadow NS-specific implementation of network
 placeholder resolution using static IP assignment patterns.
 """
 
-from typing import Dict, List
-from unittest.mock import Mock, patch
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -14,16 +13,16 @@ from panther.config.core.models.network_resolution import (
     NetworkAttribute,
     NetworkFormat,
     NetworkResolutionContext,
-    NetworkResolutionResult,
     NetworkServiceInfo,
     PlaceholderInfo,
 )
+from panther.config.core.models.service import ProtocolRole
 from panther.core.exceptions.network_resolution_exceptions import (
     EnvironmentResolutionException,
     NetworkDiscoveryException,
     ServiceResolutionException,
 )
-from panther.plugins.environments.network_environment.shadow_ns.shadow_network_resolver import (
+from panther.plugins.environments.network_environment.shadow_ns.shadow_network_resolver import (  # noqa: E501
     ShadowNetworkResolver,
 )
 
@@ -57,16 +56,6 @@ class TestShadowNetworkResolver:
 
         assert self.resolver.service_roles == service_roles
         assert len(self.resolver.service_roles) == 3
-
-    def test_get_service_roles(self):
-        """Test getting service roles copy."""
-        original_roles = {"service1": "client", "service2": "server"}
-        self.resolver.service_roles = original_roles
-
-        roles_copy = self.resolver.get_service_roles()
-
-        assert roles_copy == original_roles
-        assert roles_copy is not self.resolver.service_roles  # Should be a copy
 
     def test_get_service_ip_by_role_server(self):
         """Test IP assignment for server role."""
@@ -146,10 +135,13 @@ class TestShadowNetworkResolver:
             "hostname_resolution": True,
             "port_resolution": True,
             "service_name_resolution": True,
+            "secondary_endpoint_resolution": False,
             "decimal_ip_format": True,
             "dotted_ip_format": True,
             "string_ip_format": True,
             "integer_ip_format": True,
+            "hostname_ip_format": True,
+            "hex_ip_format": False,
             "role_based_assignment": True,
         }
 
@@ -221,8 +213,6 @@ class TestShadowNetworkResolver:
 
     def test_populate_service_network_info_exception_handling(self):
         """Test network discovery exception handling during population."""
-        context = NetworkResolutionContext(environment_type="shadow_ns")
-
         # Make available_services a property that raises an exception when iterated
         # Use a mock context that raises on .items() call
         mock_context = Mock(spec=NetworkResolutionContext)
@@ -266,29 +256,69 @@ class TestShadowNetworkResolver:
         client_info = context.get_service_info("test_client")
         assert client_info.ip_address == "11.0.0.2"
 
-    def test_create_resolution_context_role_fallback(self):
-        """Test creating resolution context with role fallback."""
-        # Mock service manager without role
-        mock_service = Mock()
-        mock_service.role = None
+    def test_create_resolution_context_reads_no_role_as_client(self):
+        """A None role registers as client, as the role property reads it."""
+        manager = SimpleNamespace(role=None)
 
-        service_managers = {"test_service": mock_service}
+        context = self.resolver.create_resolution_context(
+            "shadow_ns", {"test_service": manager}
+        )
 
-        context = self.resolver.create_resolution_context("shadow_ns", service_managers)
+        assert self.resolver.service_roles["test_service"] == "client"
+        service_info = context.get_service_info("test_service")
+        assert service_info.ip_address == "11.0.0.2"
 
-        # Should default to server role
+    @pytest.mark.parametrize(
+        "manager",
+        [
+            pytest.param(SimpleNamespace(role=""), id="empty-role"),
+            pytest.param(SimpleNamespace(), id="no-role-attribute"),
+        ],
+    )
+    def test_create_resolution_context_reads_an_empty_or_absent_role_as_server(
+        self, manager
+    ):
+        context = self.resolver.create_resolution_context(
+            "shadow_ns", {"test_service": manager}
+        )
+
         assert self.resolver.service_roles["test_service"] == "server"
-
         service_info = context.get_service_info("test_service")
         assert service_info.ip_address == "11.0.0.1"
 
+    @pytest.mark.parametrize(
+        "role, expected_role, expected_ip",
+        [
+            pytest.param("client", "client", "11.0.0.2", id="str-client"),
+            pytest.param("server", "server", "11.0.0.1", id="str-server"),
+            pytest.param(ProtocolRole.CLIENT, "client", "11.0.0.2", id="enum-client"),
+            pytest.param(ProtocolRole.SERVER, "server", "11.0.0.1", id="enum-server"),
+            pytest.param("Client", "client", "11.0.0.2", id="mixed-case-client"),
+            pytest.param("peer", "peer", "11.0.0.1", id="str-peer"),
+            pytest.param(ProtocolRole.PEER, "peer", "11.0.0.1", id="enum-peer"),
+        ],
+    )
+    def test_create_resolution_context_reads_a_str_role_as_well_as_an_enum(
+        self, role, expected_role, expected_ip
+    ):
+        # A manager's role is a lowercase str once its role environment is
+        # loaded, or the configured ProtocolRole member before that.
+        manager = SimpleNamespace(role=role)
+
+        context = self.resolver.create_resolution_context("shadow_ns", {"svc": manager})
+
+        assert self.resolver.service_roles["svc"] == expected_role
+        service_info = context.get_service_info("svc")
+        assert service_info.ip_address == expected_ip
+        assert service_info.additional_info["role"] == expected_role
+
     def test_resolve_network_placeholders_success(self):
         """Test successful network placeholder resolution."""
-        # Mock placeholder
         mock_placeholder = Mock()
         mock_placeholder.service = "test_service"
         mock_placeholder.attribute = NetworkAttribute.IP
         mock_placeholder.format_type = NetworkFormat.DOTTED
+        mock_placeholder.secondary_name = None
         mock_placeholder.raw_placeholder = "@{test_service:ip:dotted}"
 
         # Create resolver and mock its parser directly

@@ -5,19 +5,23 @@ inheritance-based architecture with decorator-based registration.
 
 Plugin Categories:
     - **Services** -- IUT (Implementation Under Test) protocol
-      implementations (picoquic, aioquic, quiche, quinn, lsquic, mvfst,
-      quant, quic-go) and testers (panther_ivy formal verification).
-    - **Protocols** -- Client-Server (HTTP, QUIC) and Peer-to-Peer
-      (BitTorrent) protocol definitions.
+      implementations (QUIC stacks such as picoquic, aioquic, quiche, quinn,
+      lsquic, mvfst, quant and quic_go; ping_pong for MiniP; frr_bgp for
+      BGP) and testers (panther_ivy formal verification).
+    - **Protocols** -- Client-Server (QUIC, MiniP, BGP; HTTP is an empty
+      placeholder) and Peer-to-Peer (BitTorrent, also an empty placeholder)
+      protocol definitions.
     - **Environments** -- Network topology (docker_compose, shadow_ns,
-      localhost) and Execution monitoring (gperf, strace, valgrind, gdb).
+      localhost_single_container) and Execution environments (gperf_cpu
+      and gperf_heap, strace, memcheck and helgrind under Valgrind, gdb,
+      and iterations, which repeats a service's command).
 
 Service Inheritance::
 
-    BaseQUICServiceManager           <- template method pattern
+    BaseQUICServiceManager           <- shared QUIC parameters and hooks
     +-- PythonQUICServiceManager     <- async/await (aioquic)
     +-- RustQUICServiceManager       <- Cargo integration (quiche, quinn)
-    +-- Direct inheritance           <- C/Go (picoquic, lsquic, etc.)
+    +-- Direct inheritance           <- C/C++/Go (picoquic, mvfst, etc.)
 
 Plugin Registration:
     Plugins use ``@register_plugin()`` for automatic discovery and validation.
@@ -29,26 +33,26 @@ Plugin Registration:
 Directory Layout::
 
     plugins/
+    +-- core/                 # Discovery, factory, decorators and loading utilities
     +-- environments/         # Network and execution environment plugins
     +-- protocols/            # Protocol definitions
     +-- services/             # IUT implementations and tester plugins
     +-- plugin_interface.py   # Base plugin interface
     +-- plugin_manager.py     # Plugin lifecycle management
-    +-- plugin_loader.py      # Plugin loading utilities
 
 Plugin Creation CLI:
     PANTHER provides CLI commands for scaffolding new plugins from templates::
 
         # Create a top-level plugin
-        panther create plugin <TYPE> <NAME>
-        # Types: service, environment, protocol
+        panther create plugin <TYPE> <NAME> [--kind <KIND>] [--protocol <PROTOCOL>]
+        # Types: service, environment, protocol; an iut service needs --protocol
 
         # Create a subplugin within an existing plugin
         panther create subplugin <PLUGIN_TYPE> <PLUGIN_NAME> <SUBPLUGIN_TYPE>
         # e.g.: panther create subplugin service my_protocol iut
 
         # Create a complete service plugin with all subplugins
-        panther create plugin service my_protocol --with-subplugins
+        panther create plugin service my_protocol --protocol quic --with-subplugins
 
         # Launch interactive tutorials for guided development
         panther tutorial run service
@@ -78,7 +82,7 @@ Per-Type Directory Structures:
 
         plugins/protocols/client_server/your_protocol/  # or peer_to_peer/
         +-- __init__.py
-        +-- protocol_plugin.py  # Inherits from ProtocolInterface
+        +-- your_protocol.py    # Inherits from ProtocolInterface
         +-- config_schema.py
 
     **IUT Service**::
@@ -92,7 +96,7 @@ Per-Type Directory Structures:
 
         plugins/services/testers/your_tester/
         +-- __init__.py
-        +-- plugin.py           # Inherits from IServiceManager
+        +-- your_tester.py      # Inherits from IServiceManager
         +-- config_schema.py
 
 Reference Implementations:
@@ -118,15 +122,29 @@ __all__ = [
 
 
 def __getattr__(name):  # pylint: disable=invalid-name
-    """Lazy import implementation to avoid circular imports."""
-    if name == "plugin_interface":
-        from . import plugin_interface  # pylint: disable=import-outside-toplevel
+    """Load a public submodule, or the plugin creator, on first access.
 
-        return plugin_interface
-    elif name == "plugin_manager":
-        from . import plugin_manager  # pylint: disable=import-outside-toplevel
+    Args:
+        name: The attribute looked up on ``panther.plugins``.
 
-        return plugin_manager
+    Returns:
+        The submodule ``panther.plugins.<name>`` for a name in ``__all__``, or
+        ``panther.tools.plugins.plugin_creator`` for ``plugin_creator``.
+
+    Raises:
+        AttributeError: For any other name, and for ``plugin_creator`` when
+            importing ``panther.tools.plugins`` raises ImportError.
+        ImportError: When the submodule named in ``__all__``, or a module it
+            imports, fails to import. ``hasattr`` does not catch it. Any
+            other exception such an import raises, for either name, reaches
+            the caller as it is.
+    """
+    if name in __all__:
+        import importlib  # pylint: disable=import-outside-toplevel
+
+        # import_module, not ``from . import``: a from-import first asks this
+        # package for the name, which calls this function again.
+        return importlib.import_module(f"{__name__}.{name}")
     elif name == "plugin_creator":
         try:
             from ..tools.plugins import (  # pylint: disable=import-outside-toplevel
@@ -134,8 +152,24 @@ def __getattr__(name):  # pylint: disable=invalid-name
             )
 
             return plugin_creator
-        except ImportError:
+        except ImportError as exc:
             # Fallback if tools.plugins doesn't exist or doesn't have plugin_creator
-            raise AttributeError(f"module '{__name__}' has no attribute '{name}'")
+            raise AttributeError(
+                f"module '{__name__}' has no attribute '{name}'"
+            ) from exc
     else:
         raise AttributeError(f"module '{__name__}' has no attribute '{name}'")
+
+
+def __dir__():
+    """List the package's names, the two submodules included before either loads.
+
+    ``dir()`` lists both submodules of ``__all__`` without loading either; the
+    ``plugin_creator`` alias is not listed. Introspection that reads each
+    listed name, such as ``inspect.getmembers`` or ``help()``, then loads both
+    through ``__getattr__``, so an ImportError from a submodule reaches it.
+
+    Returns:
+        The sorted names of the package's globals and of ``__all__``.
+    """
+    return sorted(set(globals()) | set(__all__))

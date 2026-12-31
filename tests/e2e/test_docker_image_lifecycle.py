@@ -1,45 +1,16 @@
-"""
-End-to-end tests for complete Docker image lifecycle in PANTHER.
+"""End-to-end tests for complete Docker image lifecycle in PANTHER.
 
 This module tests the complete lifecycle from service configuration through
 image building, validation, and deployment to prevent issues like:
 "unknown (ceacda77-b5b4-56d6-a95f-ec764bb37357)"
 """
 
-import json
-import tempfile
-import time
 import uuid
-from dataclasses import asdict
-from pathlib import Path
-from unittest.mock import MagicMock, Mock, call, patch
+from unittest.mock import Mock
 
 import pytest
 
-# Test imports with fallback to mocks
-try:
-    import docker
-    from docker.errors import DockerException, NotFound
-
-    from panther.core.docker_builder.docker_builder import DockerBuilder
-    from panther.core.exceptions.fast_fail import DockerComposeException
-
-    DOCKER_SYSTEM_AVAILABLE = True
-except ImportError:
-    DOCKER_SYSTEM_AVAILABLE = False
-
-    # Mock implementations
-    class DockerException(Exception):
-        pass
-
-    class NotFound(DockerException):
-        pass
-
-    class DockerComposeException(Exception):
-        pass
-
-
-pytestmark = [pytest.mark.e2e, pytest.mark.docker_lifecycle]
+pytestmark = [pytest.mark.docker_lifecycle]
 
 
 class TestCompleteDockerImageLifecycle:
@@ -342,6 +313,8 @@ class TestDockerImageValidationWorkflows:
             },
             {"name": "temp-build", "image_override": f"temp:{uuid.uuid4()}"},
             {"name": "sha-build", "image_override": "sha256:" + "a" * 64},
+            {"name": "temp-latest", "image_override": "temp:latest"},
+            {"name": "sha-short", "image_override": "sha256:abc123"},
         ]
 
         # Mock validation system
@@ -375,14 +348,15 @@ class TestDockerImageValidationWorkflows:
         # All should be flagged as invalid
         assert all(not result["valid"] for result in validation_results)
 
-        # Check specific messages
-        uuid_result = validation_results[0]
-        assert "UUID-like tag" in uuid_result["message"]
+        # A tag too long for a version is named as such, whatever precedes it
+        for uuid_result in validation_results[:3]:
+            assert "UUID-like tag" in uuid_result["message"]
 
-        temp_result = validation_results[1]
+        # A short tag is refused for the pattern the image name starts with
+        temp_result = validation_results[3]
         assert "temp:" in temp_result["message"]
 
-        sha_result = validation_results[2]
+        sha_result = validation_results[4]
         assert "sha256:" in sha_result["message"]
 
     def test_image_build_validation_pipeline(self):
@@ -612,7 +586,6 @@ class TestDockerImageValidationWorkflows:
             },
         ]
 
-        # Check readiness
         report = checker.check_deployment_readiness(service_configs)
 
         assert report["total_services"] == 4

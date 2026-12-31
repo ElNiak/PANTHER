@@ -1,6 +1,7 @@
-"""Integration test: MetricsCollector -> MetricsExporter -> MetricsDataLoader roundtrip."""
+"""Roundtrip test: MetricsCollector -> MetricsExporter -> MetricsDataLoader."""
 
 import json
+import types
 
 import pytest
 
@@ -8,8 +9,6 @@ from panther.core.metrics.data_loader import MetricsDataLoader
 from panther.core.metrics.enums import Phase
 from panther.core.metrics.metrics_collector import MetricsCollector, MetricType
 from panther.core.metrics.metrics_exporter import MetricsExporter
-
-pytestmark = [pytest.mark.unit]
 
 
 @pytest.fixture
@@ -147,7 +146,7 @@ class TestExperimentManagerCleanupMetricsExport:
     """Test that ExperimentManager.cleanup() exports metrics to disk."""
 
     def test_cleanup_exports_metrics_json(self, tmp_path):
-        """cleanup() with a real MetricsCollector writes metrics/metrics.json to experiment_dir."""
+        """cleanup() with a real collector writes metrics/metrics.json."""
         from unittest.mock import MagicMock, patch
 
         # Create a real MetricsCollector with some recorded data
@@ -178,14 +177,21 @@ class TestExperimentManagerCleanupMetricsExport:
 
         manager.logger = logging.getLogger("test_cleanup")
 
-        # Make log_statistics_display falsy so it's skipped
-        manager.log_statistics_display = None
-
         # Provide workflow_tracker with clear_workflow_state
         manager.workflow_tracker = MagicMock()
 
+        # No export path: the metrics stay in the experiment dir only
+        manager.global_config.observers.metrics.export_path = None
+
         # Call the real cleanup method, but patch out the parts we don't need
+        from panther.core.exceptions.error_handler_mixin import ErrorHandlerMixin
         from panther.core.experiment_manager import ExperimentManager
+
+        # cleanup runs its steps through handle_multiple_errors: bind the real
+        # one, or the mock's stand-in would run no step at all
+        manager.handle_multiple_errors = types.MethodType(
+            ErrorHandlerMixin.handle_multiple_errors, manager
+        )
 
         with (
             patch.object(
@@ -258,6 +264,79 @@ class TestPhaseMetricsFix:
             "total_time"
         ] == pytest.approx(3.2)
         assert phase_data[Phase.ENVIRONMENT_TEARDOWN.value]["count"] == 1
+
+    def test_the_whole_runs_time_belongs_to_no_phase(self, tmp_path):
+        """The cleanup phase holds its own steps, not the time of the whole run."""
+        c = MetricsCollector("run", tmp_path, collection_interval=60.0)
+        c.finalize()
+        cleanup = Phase.EXPERIMENT_CLEANUP.value
+
+        assert "total_execution_time" in [m.name for m in c.metrics]
+        assert MetricsExporter(c)._get_phase_metrics()[cleanup] == {
+            "total_time": 0,
+            "count": 0,
+            "errors": 0,
+        }
+        # The run's time itself is still written.
+        assert MetricsExporter(c).export_to_json(tmp_path / "metrics.json")
+        written = json.loads((tmp_path / "metrics.json").read_text())
+        assert "total_execution_time" in written["timing_metrics"]
+
+        c = MetricsCollector("steps", tmp_path, collection_interval=60.0)
+        c.record_metric(
+            "timing.close", MetricType.TIMING, 2.5, phase=Phase.EXPERIMENT_CLEANUP
+        )
+        c.finalize()
+        assert MetricsExporter(c)._get_phase_metrics()[cleanup] == {
+            "total_time": 2.5,
+            "count": 1,
+            "errors": 0,
+            "success_rate": 1.0,
+        }
+
+    def test_a_phase_that_nothing_timed_has_its_errors_and_no_rate(self, tmp_path):
+        """A rate of 0 read as a failure of everything, after a clean run too."""
+        c = MetricsCollector("untimed", tmp_path, collection_interval=60.0)
+        c.record_error("refused", phase=Phase.ENVIRONMENT_SETUP)
+        c.record_error("refused", phase=Phase.ENVIRONMENT_SETUP)
+        c.finalize()
+
+        phases = MetricsExporter(c)._get_phase_metrics()
+
+        assert phases.pop(Phase.ENVIRONMENT_SETUP.value) == {
+            "total_time": 0,
+            "count": 0,
+            "errors": 2,
+        }
+        assert len(phases) == len(Phase) - 1
+        for phase in phases.values():
+            assert phase == {"total_time": 0, "count": 0, "errors": 0}
+
+    @pytest.mark.parametrize(
+        ("errors", "rate"), [(0, 1.0), (1, 0.5), (2, 0.0), (3, 0.0)]
+    )
+    def test_a_timed_phases_rate_is_never_below_zero(self, tmp_path, errors, rate):
+        """Three errors in two timed tests gave a success rate of -0.5."""
+        c = MetricsCollector("timed", tmp_path, collection_interval=60.0)
+        for name in ("a", "b"):
+            c.record_metric(
+                f"test_case_{name}_duration",
+                MetricType.TIMING,
+                1.0,
+                phase=Phase.TEST_EXECUTION,
+            )
+        for _ in range(errors):
+            c.record_error("assertion", phase=Phase.TEST_EXECUTION)
+        c.finalize()
+
+        phases = MetricsExporter(c)._get_phase_metrics()
+
+        assert phases[Phase.TEST_EXECUTION.value] == {
+            "total_time": 2.0,
+            "count": 2,
+            "errors": errors,
+            "success_rate": rate,
+        }
 
     def test_summary_nonzero_after_counter_increments(self, tmp_path):
         """Summary data returns non-zero values after counters are incremented."""

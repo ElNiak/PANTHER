@@ -96,7 +96,6 @@ class MetricsExporter:
 
             timestamp_str = self.export_timestamp.strftime("%Y%m%d_%H%M%S")
 
-            # Export timing metrics
             self._export_timing_csv(output_dir / f"timing_metrics_{timestamp_str}.csv")
 
             # Export resource metrics
@@ -104,7 +103,6 @@ class MetricsExporter:
                 output_dir / f"resource_metrics_{timestamp_str}.csv"
             )
 
-            # Export error metrics
             self._export_error_csv(output_dir / f"error_metrics_{timestamp_str}.csv")
 
             # Export summary metrics
@@ -122,12 +120,9 @@ class MetricsExporter:
     @staticmethod
     def _get_panther_version() -> str:
         """Get PANTHER version dynamically from package metadata."""
-        try:
-            from panther import __version__
+        from panther import __version__
 
-            return __version__
-        except Exception:
-            return "unknown"
+        return __version__
 
     def _get_summary_data(self) -> Dict[str, Any]:
         """Get summary metrics data."""
@@ -168,38 +163,28 @@ class MetricsExporter:
             if not resource_metrics:
                 return {}
 
-            # Filter metrics by type with error handling
+            # Filter metrics by type
             cpu_metrics = []
             memory_metrics = []
 
             for m in resource_metrics:
-                try:
-                    if hasattr(m, "name"):
-                        if m.name == "cpu_percent":
-                            cpu_metrics.append(m)
-                        elif m.name == "memory_percent":
-                            memory_metrics.append(m)
-                except Exception:
-                    # Skip problematic metrics
-                    continue
+                if hasattr(m, "name"):
+                    if m.name == "cpu_percent":
+                        cpu_metrics.append(m)
+                    elif m.name == "memory_percent":
+                        memory_metrics.append(m)
 
-            # Extract values with error handling
+            # Extract values
             cpu_values = []
             memory_values = []
 
             for m in cpu_metrics:
-                try:
-                    if hasattr(m, "value"):
-                        cpu_values.append(m.value)
-                except Exception:
-                    continue
+                if hasattr(m, "value"):
+                    cpu_values.append(m.value)
 
             for m in memory_metrics:
-                try:
-                    if hasattr(m, "value"):
-                        memory_values.append(m.value)
-                except Exception:
-                    continue
+                if hasattr(m, "value"):
+                    memory_values.append(m.value)
 
             # Calculate statistics safely
             cpu_avg = sum(cpu_values) / len(cpu_values) if cpu_values else 0
@@ -226,7 +211,14 @@ class MetricsExporter:
             }
 
     def _get_phase_metrics(self) -> Dict[str, Dict[str, Any]]:
-        """Get metrics broken down by execution phase."""
+        """Get metrics broken down by execution phase.
+
+        Every phase has its error count. The success rate counts an error
+        against a timing of the phase, so it is 0 when there are as many errors
+        or more, and a phase that nothing timed has no ``success_rate`` key. The
+        whole run's time is recorded under the cleanup phase and counts for no
+        phase.
+        """
         phase_data = {}
 
         for phase in Phase:
@@ -235,30 +227,31 @@ class MetricsExporter:
                 "total_time": 0,
                 "count": 0,
                 "errors": 0,
-                "success_rate": 0,
             }
 
         # Aggregate phase-specific metrics using the .phase field on each metric
         for metric in self.metrics_collector.metrics:
+            if metric.name == "total_execution_time":
+                continue
             if metric.metric_type == MetricType.TIMING and metric.phase is not None:
                 phase_key = metric.phase.value
                 if phase_key in phase_data:
                     phase_data[phase_key]["total_time"] += metric.value
                     phase_data[phase_key]["count"] += 1
 
-        # Calculate success rates
+        # Count the errors, and calculate the success rates of the timed phases
         for phase_key in phase_data:
-            if phase_data[phase_key]["count"] > 0:
-                error_count = sum(
-                    1
-                    for error in self.metrics_collector.errors
-                    if error.phase and phase_key.lower() in error.phase.value.lower()
-                )
-                phase_data[phase_key]["errors"] = error_count
-                success_count = phase_data[phase_key]["count"] - error_count
-                phase_data[phase_key]["success_rate"] = (
-                    success_count / phase_data[phase_key]["count"]
-                )
+            error_count = sum(
+                1
+                for error in self.metrics_collector.errors
+                if error.phase and phase_key.lower() in error.phase.value.lower()
+            )
+            phase_data[phase_key]["errors"] = error_count
+            timing_count = phase_data[phase_key]["count"]
+            if timing_count > 0:
+                # One failing test can record several errors against one timing
+                success_count = max(0, timing_count - error_count)
+                phase_data[phase_key]["success_rate"] = success_count / timing_count
 
         return phase_data
 

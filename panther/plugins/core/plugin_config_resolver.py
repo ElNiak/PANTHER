@@ -21,6 +21,10 @@ from panther.config.core.models.service import ServiceConfig
 
 logger = logging.getLogger(__name__)
 
+# The plugin type a service's plugin is registered under, for each
+# implementation type a service may write (in upper or lower case).
+_SERVICE_PLUGIN_TYPES = {"iut": "iut", "testers": "tester"}
+
 
 class PluginConfigResolver:
     """Dynamically resolves plugin configuration classes based on plugin type and name.
@@ -79,6 +83,13 @@ class PluginConfigResolver:
     ) -> Optional[Type[BaseModel]]:
         """Resolve environment configuration class based on type and category.
 
+        The plugin registry is asked first, for a plugin of that name registered
+        under ``env_category``. A plugin of the same name registered under
+        another type, such as a service or the other kind of environment, gives
+        no class. When the registry gives none, the class is looked up in the
+        category's ``config_schema`` modules. Any other ``env_category``, None
+        included, gives None, and neither is asked.
+
         Args:
             env_type: Environment type (e.g., 'docker_compose', 'strace')
             env_category: Category ('network_environment' or 'execution_environment')
@@ -86,6 +97,15 @@ class PluginConfigResolver:
         Returns:
             Configuration class or None if not found
         """
+        # Determine base class based on category
+        if env_category == "network_environment":
+            base_class = NetworkEnvironmentConfig
+        elif env_category == "execution_environment":
+            base_class = ExecutionEnvironmentConfig
+        else:
+            logger.warning(f"Unknown environment category: {env_category}")
+            return None
+
         cache_key = f"{env_category}:{env_type}"
 
         # Check cache first
@@ -96,23 +116,12 @@ class PluginConfigResolver:
         try:
             from panther.plugins.core.plugin_decorators import get_config_model
 
-            config_class = get_config_model(env_type)
+            config_class = get_config_model(env_type, env_category)
             if config_class is not None:
                 self._config_cache[cache_key] = config_class
                 return config_class
         except ImportError:
             pass
-
-        # Determine base class based on category
-        if env_category == "network_environment":
-            plugin_base_class = NetworkEnvironmentConfig
-            runtime_base_class = NetworkEnvironmentConfig
-        elif env_category == "execution_environment":
-            plugin_base_class = ExecutionEnvironmentConfig
-            runtime_base_class = ExecutionEnvironmentConfig
-        else:
-            logger.warning(f"Unknown environment category: {env_category}")
-            return None
 
         # Try to find config in plugin directory
         config_paths = [
@@ -123,25 +132,11 @@ class PluginConfigResolver:
         ]
 
         for module_path in config_paths:
-            # First try plugin config base class
-            config_class = self._find_config_class_in_module(
-                module_path, plugin_base_class
-            )
+            config_class = self._find_config_class_in_module(module_path, base_class)
             if config_class:
                 self._config_cache[cache_key] = config_class
                 logger.debug(
                     f"Found plugin config {config_class.__name__} for {env_type}"
-                )
-                return config_class
-
-            # Then try runtime config base class (for backward compatibility)
-            config_class = self._find_config_class_in_module(
-                module_path, runtime_base_class
-            )
-            if config_class:
-                self._config_cache[cache_key] = config_class
-                logger.debug(
-                    f"Found runtime config {config_class.__name__} for {env_type}"
                 )
                 return config_class
 
@@ -153,14 +148,35 @@ class PluginConfigResolver:
     ) -> Optional[Type[BaseModel]]:
         """Resolve service configuration class.
 
+        The plugin registry is asked first, for a plugin of that name registered
+        as an IUT plugin when ``service_type`` is 'iut' and as a tester plugin
+        when it is 'testers', in upper or lower case. A plugin of the same name
+        registered under another type, such as a network or execution
+        environment, gives no class, and the registry is not asked for any other
+        ``service_type``. When it gives none, the class is looked up in a
+        ``config_schema`` module whose path is built from ``service_type`` and
+        ``protocol`` in lower case, as the plugin folders are named, and from
+        ``name`` as written; a tester's path leaves the protocol out.
+
         Args:
-            service_type: Service type ('iut' or 'testers')
-            protocol: Protocol name (e.g., 'quic', 'http')
+            service_type: Service type ('iut' or 'testers'), as text, in upper
+                or lower case; an ImplementationType member is text. Any other
+                value gives None
+            protocol: Protocol name (e.g., 'quic', 'minip', 'bgp'), in upper
+                or lower case
             name: Service implementation name
 
         Returns:
             Configuration class or None if not found
         """
+        if not isinstance(service_type, str):
+            return None
+
+        # The plugin folders are named in lower case
+        service_type = service_type.lower()
+        if isinstance(protocol, str):
+            protocol = protocol.lower()
+
         cache_key = f"service:{service_type}:{protocol}:{name}"
 
         if cache_key in self._config_cache:
@@ -170,7 +186,8 @@ class PluginConfigResolver:
         try:
             from panther.plugins.core.plugin_decorators import get_config_model
 
-            config_class = get_config_model(name)
+            plugin_type = _SERVICE_PLUGIN_TYPES.get(service_type)
+            config_class = get_config_model(name, plugin_type) if plugin_type else None
             if config_class is not None:
                 self._config_cache[cache_key] = config_class
                 return config_class

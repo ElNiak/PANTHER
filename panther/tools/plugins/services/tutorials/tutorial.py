@@ -1,19 +1,82 @@
 #!/usr/bin/env python3
-"""Interactive service plugin tutorial for creating PANTHER service plugins."""
+"""Interactive service plugin tutorial for creating PANTHER service plugins.
+
+The tutorial writes the plugin that ``panther create plugin service`` writes:
+``plugin_creator.create_plugin`` renders its importable, registered base file
+into the folder plugin discovery scans, and the tutorial adds a Dockerfile, a
+README and an example test configuration beside it.
+"""
 import argparse
+import shlex
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+
+import yaml
+
+from panther.plugins.core.plugin_discovery import is_skipped_plugin_folder
+from panther.tools.plugins import plugin_creator
+
+#: For a protocol, the shipped implementation that is the client of a new
+#: server in the sample test, the protocol version both name, and what the
+#: sample says of the client. An implementation counts when its version config
+#: has a client block; of several, the one whose config class states the
+#: shortest build time is taken.
+SHIPPED_CLIENTS = {
+    "quic": (
+        "aioquic",
+        "rfc9000",
+        """      # The client connects to port 4443 and offers the ALPN hq-interop;
+      # client_legacy_http: false in this service makes it offer h3 instead.
+""",
+    ),
+    "minip": ("ping_pong", "functional", ""),
+}
+
+#: For a protocol that no shipped implementation has client settings for, the
+#: shipped tester that is a client: its name, its test and other settings, the
+#: protocol version, and the shipped experiment that has them, with the wait, in
+#: seconds, that it gives that test. The key is the protocol's name to the
+#: tester, whose folders have it.
+SHIPPED_TESTERS = {
+    "bgp": (
+        "panther_ivy",
+        "test: bgp_speaker_test_update, z3_source: pip",
+        "rfc4271",
+        "experiment-config/protocols/bgp/experiment_config_bgp.yaml",
+        480,
+    ),
+}
+
+
+def _quoted(text):
+    """Return the text in quotes, on one line, so that YAML reads it as typed.
+
+    YAML would read a bare on, true or null as no text. In quotes it needs an
+    escape for a quote, a backslash and its own line ends, such as U+2028.
+    """
+    quoted = yaml.safe_dump(
+        text, default_style='"', allow_unicode=True, width=float("inf")
+    )
+    return quoted.rstrip("\n")
 
 
 class ServicePluginTutorial:
     """Interactive tutorial for creating PANTHER service plugins."""
 
-    def __init__(self):
-        """Initialize ServicePluginTutorial."""
+    def __init__(self, output_dir=None):
+        """Initialize ServicePluginTutorial.
+
+        Args:
+            output_dir: The folder that receives the plugin's folder; when
+                None, the plugin is written where ``panther create plugin``
+                writes it.
+        """
         self.tutorial_dir = Path(__file__).parent
+        # Absolute: the README names its folder, and is read from any other one
+        self.output_dir = Path(output_dir).absolute() if output_dir else None
         self.plugin_name = None
         self.plugin_type = None
+        self.protocol = None
         self.plugin_dir = None
 
     def welcome(self):
@@ -29,54 +92,49 @@ class ServicePluginTutorial:
         print("• Integration with PANTHER framework")
         print("\nLet's get started!\n")
 
-    def create_new_plugin(self, plugin_name):
-        """Creates a new service plugin with the specified name.
+    def create_new_plugin(self, plugin_name, kind="iut", protocol=None):
+        """Create a new service plugin with the specified name.
 
         Args:
             plugin_name: The name of the plugin to create
+            kind: The service kind, iut or tester
+            protocol: The protocol an IUT implements
+
+        Returns:
+            bool: True if the plugin was created, False otherwise.
         """
         print(f"Creating new service plugin: {plugin_name}")
 
-        # Set plugin attributes
         self.plugin_name = plugin_name
-        self.plugin_type = "service"
-
-        # Create the plugin directory in the appropriate location
-        base_dir = self.tutorial_dir.parent.parent / "services"
-        self.plugin_dir = base_dir / plugin_name
-
-        if self.plugin_dir.exists():
-            print(f"❌ Plugin already exists at {self.plugin_dir}")
-            return False
-
-        # Create the plugin directory and required files
+        self.plugin_type = kind
+        self.protocol = protocol
         return self.create_plugin_structure()
 
     def choose_plugin_type(self):
-        """Prompt the user to select a plugin type."""
+        """Prompt the user to select a plugin type.
+
+        The protocol an earlier IUT run chose is cleared: only an IUT takes
+        one, and ``get_plugin_details`` asks it again for an IUT.
+        """
+        self.protocol = None
         print("📋 Step 1: Choose Your Plugin Type")
         print("-" * 40)
         print("Service plugins can be:")
-        print("1. Top-level service plugin (contains both IUT and Tester)")
-        print("2. IUT (Implementation Under Test) subplugin")
-        print("3. Tester (Testing/Validation Tool) subplugin")
+        print("1. IUT (Implementation Under Test)")
+        print("2. Tester (Testing/Validation Tool)")
 
         while True:
-            choice = input("\nSelect plugin type (1, 2, or 3): ").strip()
+            choice = input("\nSelect plugin type (1 or 2): ").strip()
             if choice == "1":
-                self.plugin_type = "service"
-                print("✅ You selected: Top-level Service Plugin")
-                break
-            elif choice == "2":
                 self.plugin_type = "iut"
                 print("✅ You selected: IUT Plugin")
                 break
-            elif choice == "3":
+            elif choice == "2":
                 self.plugin_type = "tester"
                 print("✅ You selected: Tester Plugin")
                 break
             else:
-                print("❌ Invalid choice. Please enter 1, 2, or 3.")
+                print("❌ Invalid choice. Please enter 1 or 2.")
 
     def get_plugin_details(self):
         """Prompt the user to enter plugin configuration details."""
@@ -85,257 +143,72 @@ class ServicePluginTutorial:
 
         while True:
             name = input("Enter plugin name (lowercase, no spaces): ").strip()
-            if name and name.isalnum() and name.islower():
+            # The plugin creator refuses a name that is not a Python identifier,
+            # one that plugin discovery skips as a folder name, and one whose
+            # class Python stores under another name.
+            renamed = plugin_creator.renamed_class_message(name, self.plugin_type)
+            if not (name.isidentifier() and name.islower()):
+                print(
+                    "❌ Plugin name must be a lowercase Python identifier: "
+                    "letters, digits and underscores, not starting with a digit"
+                )
+            elif is_skipped_plugin_folder(name):
+                print(f"❌ {plugin_creator.skipped_folder_message(name)}")
+            elif renamed:
+                print(f"❌ {renamed}")
+            else:
                 self.plugin_name = name
                 break
-            else:
-                print("❌ Plugin name must be lowercase alphanumeric")
 
         print(f"✅ Plugin name: {self.plugin_name}")
 
+        if self.plugin_type == "iut":
+            while True:
+                protocol = input("Enter the protocol the IUT implements: ").strip()
+                # The protocol names the folder that holds the IUT's folder.
+                if not (protocol.isidentifier() and protocol.islower()):
+                    print("❌ Protocol name must be a lowercase folder name, e.g. quic")
+                elif is_skipped_plugin_folder(protocol):
+                    print(f"❌ {plugin_creator.skipped_folder_message(protocol)}")
+                else:
+                    self.protocol = protocol
+                    break
+            print(f"✅ Protocol: {self.protocol}")
+
     def create_plugin_structure(self):
-        """Create the plugin directory structure and required files."""
+        """Create the plugin with the plugin creator, then add its extras.
+
+        Returns:
+            bool: True if the plugin and its extras were written, False if
+            the plugin creator refused or failed.
+        """
         print("\n🏗️  Step 3: Creating Plugin Structure")
         print("-" * 40)
 
-        # Create plugin directory structure
-        plugin_dir = (
-            self.tutorial_dir / "generated" / self.plugin_type / self.plugin_name
+        if not plugin_creator.create_plugin(
+            "service",
+            self.plugin_name,
+            kind=self.plugin_type,
+            protocol=self.protocol,
+            output_dir=self.output_dir,
+        ):
+            return False
+
+        self.plugin_dir = plugin_creator.get_plugin_destination(
+            "service",
+            self.plugin_name,
+            kind=self.plugin_type,
+            protocol=self.protocol,
+            output_dir=self.output_dir,
         )
-        plugin_dir.mkdir(parents=True, exist_ok=True)
-
-        # Create files
-        files_to_create = [
-            "__init__.py",
-            f"{self.plugin_name}.py",
-            "config_schema.py",
-            "Dockerfile",
-            "README.md",
-            "version_configs/default.yaml",
-        ]
-
-        for file_name in files_to_create:
-            file_path = plugin_dir / file_name
-            file_path.parent.mkdir(exist_ok=True)
-
-            if not file_path.exists():
-                self.create_file_content(file_path, file_name)
-                print(f"✅ Created: {file_path.relative_to(self.tutorial_dir)}")
-
-        self.plugin_dir = plugin_dir
-
-    def create_file_content(self, file_path, file_name):
-        """Generate appropriate content for each file."""
-        if file_name == "__init__.py":
-            content = f'"""PANTHER {self.plugin_type} plugin: {self.plugin_name}"""\n'
-
-        elif file_name == f"{self.plugin_name}.py":
-            content = self.generate_main_plugin_file()
-
-        elif file_name == "config_schema.py":
-            content = self.generate_config_schema()
-
-        elif file_name == "Dockerfile":
-            content = self.generate_dockerfile()
-
-        elif file_name == "README.md":
-            content = self.generate_readme()
-
-        elif file_name == "default.yaml":
-            content = self.generate_version_config()
-
-        else:
-            content = f"# {file_name} for {self.plugin_name}\n"
-
-        file_path.write_text(content)
-
-    def generate_main_plugin_file(self):
-        """Generate the main plugin module source code."""
-        class_name = f"{self.plugin_name.title()}ServiceManager"
-        config_class = f"{self.plugin_name.title()}Config"
-
-        if self.plugin_type == "iut":
-            base_class = "IImplementationManager"
-            import_path = "panther.plugins.services.iut.implementation_interface"
-        else:
-            base_class = "ITesterManager"
-            import_path = "panther.plugins.services.testers.tester_interface"
-
-        return f'''"""
-{self.plugin_name.title()} Service Manager
-
-This module provides the service manager for the {self.plugin_name} {self.plugin_type} plugin.
-"""
-
-import subprocess
-import os
-import traceback
-from pathlib import Path
-
-from panther.plugins.services.{self.plugin_type}.{self.plugin_name}.config_schema import {config_class}
-# PluginManager functionality now integrated into PluginManager
-from {import_path} import {base_class}
-from panther.config.core.models import ProtocolConfig, ProtocolRole
-
-class {class_name}({base_class}):
-    """
-
-from typing import ListVersion-specific configuration for {self.plugin_name}"""
-    Service manager for {self.plugin_name} {self.plugin_type}.
-
-    This class handles the lifecycle of the {self.plugin_name} service including:
-    - Service initialization and configuration
-    - Command generation for different phases
-    - Integration with PANTHER framework
-    """
-
-    def __init__(
-        self,
-        service_config_to_test: {config_class},
-        service_type: str,
-        protocol: ProtocolConfig,
-        implementation_name: str):
-        super().__init__(
-            service_config_to_test, service_type, protocol, implementation_name
-        )
-        self.logger.debug(f"Initializing {{self.__class__.__name__}} for '{{implementation_name}}'")
-        # Use summarizer for concise config logging
-        from panther.core.utils import log_omega_config_summary
-        log_omega_config_summary(self.logger, "Configuration", self.service_config_to_test)
-        self.initialize_commands()
-
-    def get_service_name(self) -> str:
-        """Return the service name"""
-        return self.service_name
-
-    def generate_pre_compile_commands(self):
-        """Generate commands to run before compilation"""
-        self.logger.debug("Generating pre-compile commands")
-        # Add your pre-compilation steps here
-        return []
-
-    def generate_compile_commands(self):
-        """Generate compilation commands"""
-        self.logger.debug("Generating compile commands")
-        # Add your compilation steps here
-        compile_commands = [
-            "echo 'Compiling {self.plugin_name}...'",
-            "# Add actual compilation commands here"
-        ]
-        return compile_commands
-
-    def generate_pre_run_commands(self):
-        """Generate commands to run before service execution"""
-        self.logger.debug("Generating pre-run commands")
-        # Add your pre-run setup here
-        return []
-
-    def generate_run_command(self):
-        """Generate the main service execution command"""
-        self.logger.debug("Generating run command")
-
-        # Example command generation based on role
-        if self.protocol.role == ProtocolRole.CLIENT:
-            command = f"./{{self.plugin_name}}_client --server {{self.protocol.server_host}} --port {{self.protocol.port}}"
-        else:
-            command = f"./{{self.plugin_name}}_server --port {{self.protocol.port}}"
-
-        self.logger.debug(f"Generated run command: {{command}}")
-        return command
-
-    def generate_post_run_commands(self):
-        """Generate commands to run after service execution"""
-        self.logger.debug("Generating post-run commands")
-        # Add cleanup or post-processing steps here
-        return []
-
-    def prepare(self, plugin_manager: Optional[PluginManager] = None):
-        """Prepare the service for execution"""
-        self.logger.debug("Preparing service for execution")
-        # Add any preparation logic here
-        pass
-
-    def generate_deployment_commands(self) -> str:
-        """Generate deployment commands for the service"""
-        self.logger.debug("Generating deployment commands")
-        return "echo 'Deploying {self.plugin_name} service...'"
-'''
-
-    def generate_config_schema(self):
-        """Generate the configuration schema source code."""
-        config_class = f"{self.plugin_name.title()}Config"
-        version_class = f"{self.plugin_name.title()}Version"
-
-        return f'''"""
-Configuration schema for {self.plugin_name} plugin.
-
-This module defines the configuration structure and validation
-for the {self.plugin_name} {self.plugin_type} plugin.
-"""
-
-from dataclasses import dataclass, field
-import logging
-import os
-from pathlib import Path
-
-from omegaconf import OmegaConf
-
-from panther.plugins.services.{self.plugin_type}.config_schema import ImplementationConfig, VersionBase
-from panther.plugins.services.{self.plugin_type}.config_schema import ImplementationType
-
-@dataclass
-class {version_class}(VersionBase):
-    """
-
-    version: str = ""
-    commit: str = ""
-    dependencies: List[Dict[str, str]] = field(default_factory=list)
-    client: Optional[Dict] = field(default_factory=dict)
-    server: Optional[Dict] = field(default_factory=dict)
-
-@dataclass
-class {config_class}(ImplementationConfig):
-    """
-    Configuration class for {self.plugin_name} implementation.
-
-    Attributes:
-        name: Implementation name
-        type: Plugin type designation
-        custom_param: Example custom parameter
-        version: Version configuration loaded from YAML files
-    """
-
-    name: str = "{self.plugin_name}"
-    type: ImplementationType = ImplementationType.{self.plugin_type}
-
-    # Custom configuration parameters
-    custom_param: str = "default_value"
-    enable_feature: bool = True
-    timeout: int = 30
-
-    # Version configuration (loaded dynamically)
-    version: {version_class} = field(
-        default_factory=lambda: {config_class}.load_versions_from_files()
-    )
-
-    @staticmethod
-    def load_versions_from_files(
-        version_configs_dir: str = f"{{Path(os.path.dirname(__file__))}}/version_configs/") -> {version_class}:
-        """Load version configurations dynamically from YAML files."""
-        logging.debug(f"Loading {self.plugin_name} versions from {{version_configs_dir}}")
-
-        for version_file in os.listdir(version_configs_dir):
-            if version_file.endswith(".yaml"):
-                version_path = os.path.join(version_configs_dir, version_file)
-                try:
-                    config = OmegaConf.load(version_path)
-                    return {version_class}(**config)
-                except Exception as e:
-                    logging.warning(f"Failed to load version config {{version_file}}: {{e}}")
-
-        # Return default version if no config files found
-        return {version_class}()
-'''
+        for file_name, content in (
+            ("Dockerfile", self.generate_dockerfile()),
+            ("README.md", self.generate_readme()),
+        ):
+            file_path = self.plugin_dir / file_name
+            file_path.write_text(content)
+            print(f"✅ Created: {file_path}")
+        return True
 
     def generate_dockerfile(self):
         """Generate a Dockerfile for the plugin."""
@@ -348,6 +221,8 @@ ENV DEBIAN_FRONTEND=noninteractive
 # Define build arguments for version-specific configurations
 ARG VERSION=main
 ARG DEPENDENCIES="[]"
+# Define USER_N with default value
+ARG USER_N=root
 ENV VERSION=${{VERSION}}
 ENV DEPENDENCIES=${{DEPENDENCIES}}
 
@@ -372,16 +247,126 @@ RUN echo "Building {self.plugin_name}..." && \\
     # Add your build commands here
     echo "Build completed"
 
-# Set the entrypoint
-ENTRYPOINT ["./entrypoint.sh"]
+# Set the entrypoint: a login shell that runs the command it is given
+ENTRYPOINT [ "/bin/bash", "-l", "-c" ]
 """
 
+    def generate_test_config(self):
+        """Generate an experiment config with one test that names the plugin.
+
+        An IUT is the test's server, and the protocol's implementation in
+        ``SHIPPED_CLIENTS`` is its client. For another protocol the config
+        holds the server alone, which ``panther config validate`` refuses, and
+        a comment that says so and shows the client to add: the tester in
+        ``SHIPPED_TESTERS``, which may not be installed, or a plugin to write.
+        Without a protocol its name is ``my_protocol``. A tester is a client of
+        a picoquic QUIC server, its target.
+
+        Returns:
+            str: The config, with its services keyed by name.
+        """
+        name = self.plugin_name
+        if self.plugin_type == "iut":
+            protocol = f"name: {_quoted(self.protocol or 'my_protocol')}"
+            to_complete = """\
+      # To complete: panther config validate refuses a test with one service, and no
+      # implementation (type iut) that PANTHER ships has settings for a client of
+      # this protocol.
+"""
+            # The protocol given with --create may be in capitals, as in QUIC
+            known = (self.protocol or "").lower()
+            if known in SHIPPED_CLIENTS:
+                client, version, note = SHIPPED_CLIENTS[known]
+                protocol += f", version: {version}"
+                partner = f"""{note}      {client}_client:
+        implementation: {{ name: {client}, type: iut }}
+        protocol: {{ {protocol}, role: client, target: {name}_server }}
+"""
+            elif known in SHIPPED_TESTERS:
+                tester, settings, version, shipped, wait = SHIPPED_TESTERS[known]
+                protocol += f", version: {version}"
+                spoken = f"name: {known}, version: {version}"
+                partner = f"""{to_complete}\
+      # The tester {tester} can be that client. It is an optional part of
+      # PANTHER and may not be installed. More of its settings, and the time that
+      # it needs, steps: {{ wait: {wait} }} beside services, are in PANTHER's
+      # {shipped}
+      # To add the tester, take these lines out of the comment:
+      # {tester}_tester:
+      #   implementation: {{ name: {tester}, type: testers, {settings} }}
+      #   protocol: {{ {spoken}, role: client, target: {name}_server }}
+"""
+            else:
+                partner = f"""{to_complete}\
+      # Add a client of this server, for example:
+      # my_client:
+      #   implementation: {{ name: my_client_plugin, type: iut }}
+      #   protocol: {{ {protocol}, role: client, target: {name}_server }}
+"""
+            services = f"""      {name}_server:
+        implementation: {{ name: {_quoted(name)}, type: iut }}
+        protocol: {{ {protocol}, role: server }}
+{partner}"""
+        else:
+            services = f"""      quic_server:
+        implementation: {{ name: picoquic, type: iut }}
+        protocol: {{ name: quic, version: rfc9000, role: server }}
+      {name}_tester:
+        implementation: {{ name: {name}, type: testers }}
+        protocol: {{ name: quic, version: rfc9000, role: client, target: quic_server }}
+"""
+        return f"""# Test configuration for {name}
+tests:
+  - name: "{name}_test"
+    network_environment:
+      type: docker_compose
+    services:
+{services}"""
+
+    def _where_discovery_looks(self):
+        """Say whether plugin discovery scans the folder that holds the plugin.
+
+        Returns:
+            str: The README's sentence, or, for a folder that discovery does
+            not scan, ``plugin_creator.unscanned_folder_message``.
+        """
+        holder = self.plugin_dir.parent
+        if plugin_creator.is_scanned_folder(holder):
+            return (
+                f"Plugin discovery scans `{holder}`, which holds the plugin's folder."
+            )
+        return plugin_creator.unscanned_folder_message(
+            self.plugin_dir, "service", self.plugin_type, self.protocol
+        )
+
     def generate_readme(self):
-        """Generate a README for the plugin."""
+        """Generate a README for the plugin.
+
+        Its file table names ``test_config.yaml`` when the plugin's folder
+        holds one, and says that ``<name>.py`` is to be written when it does
+        not: without Jinja2 the creator writes none.
+
+        Returns:
+            str: The README's text.
+        """
+        base_file = f"{self.plugin_name}.py"
+        registered = f"registered as `{self.plugin_type}:{self.plugin_name}`"
+        plugin_row = (
+            f"| `{base_file}` | The plugin class, {registered}; each method you "
+            "have to write raises an error that names it |"
+            if (self.plugin_dir / base_file).is_file()
+            else f"| `{base_file}` | To be written: the plugin class, {registered} |"
+        )
+        test_config_row = (
+            "| `test_config.yaml` | An experiment config with one test that "
+            "names the plugin |\n"
+            if (self.plugin_dir / "test_config.yaml").is_file()
+            else ""
+        )
         return f"""# {self.plugin_name.title()} Plugin
 
 > **Plugin Type**: Service ({self.plugin_type.upper()})
-> **Verified Source Location**: `plugins/services/{self.plugin_type}/{self.plugin_name}/`
+> **Verified Source Location**: `{self.plugin_dir}`
 
 ## Purpose and Overview
 
@@ -396,59 +381,29 @@ This {self.plugin_type} plugin is valuable for:
 
 ### System Requirements
 - **Operating System**: Linux (Ubuntu 20.04+ recommended)
-- **Runtime**: Python 3.8+
+- **Runtime**: Python 3.10+
 - **Memory**: 512MB minimum
 
 ### Python Dependencies
 ```bash
 # Core dependencies
-omegaconf>=2.0
+omegaconf>=2.3.0,<3.0
 dataclasses-json
 ```
 
-## Configuration Options
+## Plugin Files
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `name` | String | `"{self.plugin_name}"` | Plugin identifier |
-| `type` | ImplementationType | `{self.plugin_type}` | Plugin type |
-| `custom_param` | String | `"default_value"` | Example parameter |
-| `enable_feature` | Boolean | `true` | Enable special feature |
-| `timeout` | Integer | `30` | Operation timeout in seconds |
-
+| File | Description |
+|------|-------------|
+| `__init__.py` | The plugin's package |
+{plugin_row}
+| `Dockerfile` | The image the service runs in |
+| `README.md` | This file |
+{test_config_row}
 ## Usage Examples
 
-### Basic Configuration
-
 ```yaml
-services:
-  - name: "{self.plugin_name}_service"
-    type: "{self.plugin_type}"
-    implementation: "{self.plugin_name}"
-    config:
-      custom_param: "example_value"
-      enable_feature: true
-      timeout: 60
-```
-
-### Advanced Configuration
-
-```yaml
-services:
-  - name: "{self.plugin_name}_advanced"
-    type: "{self.plugin_type}"
-    implementation: "{self.plugin_name}"
-    config:
-      custom_param: "advanced_value"
-      enable_feature: true
-      timeout: 120
-      version:
-        version: "latest"
-        client:
-          feature_x: true
-        server:
-          feature_y: true
-```
+{self.generate_test_config()}```
 
 ## Integration with Testing Framework
 
@@ -463,49 +418,38 @@ This plugin integrates with PANTHER's testing infrastructure through:
 ### Building from Source
 
 ```bash
-# Clone and build
-git clone [repository_url]
-cd {self.plugin_name}
+# Build the plugin's image
+cd {shlex.quote(str(self.plugin_dir))}
 docker build -t panther_{self.plugin_name} .
 ```
 
 ### Testing
 
 ```bash
-# Run plugin tests
-python -m pytest tests/
-
-# Integration testing
-panther test --plugin {self.plugin_name}
+# Check the plugin's structure
+panther plugins validate {shlex.quote(str(self.plugin_dir))}
 ```
+
+{self._where_discovery_looks()}
+
+```bash
+# Check that PANTHER finds the plugin
+panther plugins list --type {self.plugin_type}
+```
+
+To test it in an experiment, save the example under Usage Examples as a file and
+give that file to `panther run --config`.
 
 ## Related Documentation
 
-- [Plugin Development Guide](../../__init__.py) (module docstring)
-- [PANTHER Plugin System](../../README.md)
-- [Configuration Schema Documentation](../config_schema.py)
+- Plugin Development Guide: `python -m pydoc panther.plugins`
+- Configuration Schema Documentation:
+  `python -m pydoc panther.config.core.models.service`
+- [PANTHER Documentation](https://elniak.github.io/PANTHER/)
 
 ---
 
 *This plugin was generated using the PANTHER Plugin Development Tutorial.*
-"""
-
-    def generate_version_config(self):
-        """Generate a default version configuration YAML."""
-        return f"""# Default version configuration for {self.plugin_name}
-
-version: "main"
-commit: ""
-dependencies: []
-
-client:
-  default_port: 8080
-  max_connections: 100
-
-server:
-  bind_address: "0.0.0.0"
-  port: 8080
-  threads: 4
 """
 
     def demonstrate_integration(self):
@@ -513,24 +457,11 @@ server:
         print("\n🔗 Step 4: Testing Plugin Integration")
         print("-" * 40)
 
-        # Create a simple test configuration
-        test_config = f"""# Test configuration for {self.plugin_name}
-tests:
-  - name: "{self.plugin_name}_test"
-    services:
-      - name: "{self.plugin_name}_service"
-        type: "{self.plugin_type}"
-        implementation: "{self.plugin_name}"
-        config:
-          custom_param: "test_value"
-          enable_feature: true
-"""
-
         config_file = self.plugin_dir / "test_config.yaml"
-        config_file.write_text(test_config)
-        print(
-            f"✅ Created test configuration: {config_file.relative_to(self.tutorial_dir)}"
-        )
+        config_file.write_text(self.generate_test_config())
+        print(f"✅ Created test configuration: {config_file}")
+        # The README is written again, so that its file table names the config.
+        (self.plugin_dir / "README.md").write_text(self.generate_readme())
 
         # Show how to validate the plugin
         print("\n📋 Plugin Validation Steps:")
@@ -544,7 +475,7 @@ tests:
         print("\n🎉 Tutorial Complete!")
         print("=" * 60)
         print(f"Your {self.plugin_name} plugin has been created at:")
-        print(f"📁 {self.plugin_dir.relative_to(self.tutorial_dir)}")
+        print(f"📁 {self.plugin_dir}")
         print("\n📚 Next Steps:")
         print("1. Customize the plugin implementation")
         print("2. Add your specific business logic")
@@ -554,9 +485,8 @@ tests:
         print("6. Integrate with your protocol")
 
         print("\n🔧 Development Commands:")
-        print(f"cd {self.plugin_dir}")
+        print(f"cd {shlex.quote(str(self.plugin_dir))}")
         print(f"# Edit {self.plugin_name}.py to add your implementation")
-        print("# Update config_schema.py for your configuration needs")
         print("# Modify Dockerfile for your build requirements")
 
         print("\n📖 Additional Resources:")
@@ -566,18 +496,32 @@ tests:
         print("• Testing Framework Integration")
 
     def run(self, args=None):
-        """Run the interactive tutorial."""
+        """Run the interactive tutorial, or create a plugin directly.
+
+        Args:
+            args: Parsed arguments; ``create`` names a plugin to create
+                directly, as the ``kind`` (default iut) with ``protocol``.
+
+        Returns:
+            int: 0 when the tutorial ends or the plugin is created, 1 when
+            the plugin is not created or the tutorial fails.
+        """
         try:
             # Check if we're creating a new plugin directly
             if args and args.create:
-                plugin_name = args.create
-                return 0 if self.create_new_plugin(plugin_name) else 1
+                created = self.create_new_plugin(
+                    args.create,
+                    kind=getattr(args, "kind", None) or "iut",
+                    protocol=getattr(args, "protocol", None),
+                )
+                return 0 if created else 1
 
             # Otherwise, run the interactive tutorial
             self.welcome()
             self.choose_plugin_type()
             self.get_plugin_details()
-            self.create_plugin_structure()
+            if not self.create_plugin_structure():
+                return 1
             self.demonstrate_integration()
             self.show_next_steps()
 
@@ -598,7 +542,23 @@ if __name__ == "__main__":
         metavar="NAME",
         help="Create a new service plugin with the specified name",
     )
+    parser.add_argument(
+        "--kind",
+        choices=plugin_creator.PLUGIN_KINDS["service"],
+        default="iut",
+        help="With --create: the service kind (default: iut)",
+    )
+    parser.add_argument(
+        "--protocol",
+        default=None,
+        help="With --create and an iut: the protocol the iut implements",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        help="Folder that receives the files (default: PANTHER's plugin folder)",
+    )
     args = parser.parse_args()
 
-    tutorial = ServicePluginTutorial()
+    tutorial = ServicePluginTutorial(output_dir=args.output_dir)
     sys.exit(tutorial.run(args))

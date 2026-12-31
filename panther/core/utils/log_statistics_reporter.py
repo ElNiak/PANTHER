@@ -1,31 +1,27 @@
-"""
-Log Statistics Reporter
+"""Log Statistics Reporter.
 
 This module provides reporting and display functionality for logging statistics,
 including real-time console output and comprehensive report generation.
 """
 
 import json
-import sys
-import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .file_utils import FileUtils
 from .log_statistics_collector import LogStatisticsCollector
 
 
 class LogStatisticsReporter:
-    """
-    Reporter for logging statistics with multiple output formats and display options.
+    """Reporter for logging statistics with multiple output formats and display options.
 
     Provides both real-time statistics display and comprehensive report generation
     capabilities for analyzing logging behavior and performance.
     """
 
     def __init__(self, collector: LogStatisticsCollector):
-        """
-        Initialize the statistics reporter.
+        """Initialize the statistics reporter.
 
         Args:
             collector: The statistics collector to report from
@@ -44,17 +40,20 @@ class LogStatisticsReporter:
         show_features: bool = True,
         show_performance: bool = True,
         compact: bool = False,
+        stats: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """
-        Print live statistics to console.
+        """Print live statistics to console.
 
         Args:
             show_features: Whether to include feature breakdown
             show_performance: Whether to include performance metrics
             compact: Whether to use compact display format
+            stats: A snapshot from the collector's get_real_time_stats to print;
+                when None, a fresh snapshot is read from the collector
         """
         try:
-            stats = self.collector.get_real_time_stats()
+            if stats is None:
+                stats = self.collector.get_real_time_stats()
 
             if compact:
                 self._print_compact_stats(stats)
@@ -145,8 +144,7 @@ class LogStatisticsReporter:
         return f"[{bar}]"
 
     def generate_text_report(self, sections: Optional[List[str]] = None) -> str:
-        """
-        Generate human-readable text report.
+        """Generate human-readable text report.
 
         Args:
             sections: List of sections to include ('summary', 'features', 'performance', 'errors', 'recommendations')
@@ -263,7 +261,6 @@ class LogStatisticsReporter:
         lines.append("⚡ PERFORMANCE ANALYSIS")
         lines.append("-" * 20)
 
-        # Collection overhead
         overhead = perf_analysis.get("collection_overhead", {})
         if overhead:
             lines.append("Collection Overhead:")
@@ -277,7 +274,6 @@ class LogStatisticsReporter:
             lines.append(f"  Samples: {overhead.get('samples', 0)}")
             lines.append("")
 
-        # Message rates
         rates = perf_analysis.get("message_rates", {})
         if rates:
             lines.append("Message Rates:")
@@ -289,7 +285,6 @@ class LogStatisticsReporter:
             )
             lines.append("")
 
-        # Memory usage
         memory = perf_analysis.get("memory_usage", {})
         if memory:
             lines.append("Memory Usage:")
@@ -312,7 +307,6 @@ class LogStatisticsReporter:
         lines.append("-" * 20)
         lines.append(f"Total Errors: {error_analysis.get('total_errors', 0)}")
 
-        # Errors by feature
         errors_by_feature = error_analysis.get("errors_by_feature", {})
         if errors_by_feature:
             lines.append("")
@@ -322,7 +316,6 @@ class LogStatisticsReporter:
             )[:5]:
                 lines.append(f"  {feature}: {count}")
 
-        # Common error patterns
         patterns = error_analysis.get("common_error_patterns", {})
         if patterns:
             lines.append("")
@@ -330,7 +323,6 @@ class LogStatisticsReporter:
             for pattern, count in list(patterns.items())[:5]:
                 lines.append(f"  '{pattern}': {count} occurrences")
 
-        # Recent errors
         recent = error_analysis.get("recent_errors", [])
         if recent:
             lines.append("")
@@ -359,8 +351,7 @@ class LogStatisticsReporter:
         return lines
 
     def generate_json_report(self, pretty: bool = True) -> str:
-        """
-        Generate JSON statistics report.
+        """Generate JSON statistics report.
 
         Args:
             pretty: Whether to format JSON with indentation
@@ -380,8 +371,7 @@ class LogStatisticsReporter:
             return json.dumps({"error": f"Failed to generate JSON report: {e}"})
 
     def generate_csv_report(self) -> str:
-        """
-        Generate CSV statistics report.
+        """Generate CSV statistics report.
 
         Returns:
             CSV formatted statistics report
@@ -392,7 +382,6 @@ class LogStatisticsReporter:
 
             lines = ["metric,value,category"]
 
-            # Session info
             session = summary["session_info"]
             lines.append(f"total_messages,{session['total_messages']},session")
             lines.append(f"duration_seconds,{session['duration_seconds']},session")
@@ -400,22 +389,18 @@ class LogStatisticsReporter:
                 f"messages_per_second,{session['messages_per_second']},session"
             )
 
-            # Level distribution
             for level, count in summary["message_distribution"]["by_level"].items():
                 lines.append(f"level_{level.lower()},{count},levels")
 
-            # Feature distribution
             for feature, count in summary["message_distribution"]["by_feature"].items():
                 lines.append(f"feature_{feature},{count},features")
 
-            # Error statistics
             error_stats = summary["error_statistics"]
             lines.append(f"total_errors,{error_stats['total_errors']},errors")
             lines.append(
                 f"error_rate_percent,{error_stats['error_rate_percent']},errors"
             )
 
-            # Performance metrics
             perf = summary["performance_metrics"]
             if (
                 not isinstance(perf, dict)
@@ -434,8 +419,7 @@ class LogStatisticsReporter:
             return f"error,Failed to generate CSV report: {e},error"
 
     def export_to_file(self, filepath: Path, format: str = "json", **kwargs) -> bool:
-        """
-        Export statistics to file.
+        """Export statistics to file.
 
         Args:
             filepath: Path where to save the report
@@ -469,8 +453,7 @@ class LogStatisticsReporter:
             return False
 
     def save_real_time_snapshot(self, filepath: Path) -> bool:
-        """
-        Save current real-time statistics as a snapshot.
+        """Save current real-time statistics as a snapshot.
 
         Args:
             filepath: Path where to save the snapshot
@@ -481,11 +464,7 @@ class LogStatisticsReporter:
         try:
             stats = self.collector.get_real_time_stats()
 
-            filepath = Path(filepath)
-            filepath.parent.mkdir(parents=True, exist_ok=True)
-
-            with open(filepath, "w", encoding="utf-8") as f:
-                json.dump(stats, f, indent=2, default=str)
+            FileUtils.write_json_file(filepath, stats, indent=2, default=str)
 
             return True
 
@@ -493,65 +472,9 @@ class LogStatisticsReporter:
             print(f"Error saving real-time snapshot to {filepath}: {e}")
             return False
 
-    def compare_with_baseline(self, baseline_path: Path) -> Dict[str, Any]:
-        """
-        Compare current statistics with a baseline report.
-
-        Args:
-            baseline_path: Path to baseline statistics file
-
-        Returns:
-            Comparison results
-        """
-        try:
-            # Load baseline
-            with open(baseline_path, "r", encoding="utf-8") as f:
-                baseline = json.load(f)
-
-            # Get current stats
-            current = self.collector.get_real_time_stats()
-
-            # Compare key metrics
-            comparison = {
-                "comparison_timestamp": datetime.now(),
-                "baseline_file": str(baseline_path),
-                "metrics_comparison": {},
-                "differences": [],
-            }
-
-            # Compare session info
-            if "session_info" in baseline and "session_info" in current:
-                baseline_session = baseline["session_info"]
-                current_session = current["session_info"]
-
-                for metric in ["total_messages", "messages_per_second"]:
-                    if metric in baseline_session and metric in current_session:
-                        baseline_val = baseline_session[metric]
-                        current_val = current_session[metric]
-                        diff_percent = (
-                            (current_val - baseline_val) / max(baseline_val, 1)
-                        ) * 100
-
-                        comparison["metrics_comparison"][metric] = {
-                            "baseline": baseline_val,
-                            "current": current_val,
-                            "difference_percent": diff_percent,
-                        }
-
-                        if abs(diff_percent) > 10:  # Significant difference
-                            comparison["differences"].append(
-                                f"{metric}: {diff_percent:+.1f}% change from baseline"
-                            )
-
-            return comparison
-
-        except Exception as e:
-            return {"error": f"Failed to compare with baseline: {e}"}
-
 
 def create_console_reporter(collector: LogStatisticsCollector) -> LogStatisticsReporter:
-    """
-    Factory function to create a console-optimized reporter.
+    """Factory function to create a console-optimized reporter.
 
     Args:
         collector: The statistics collector instance

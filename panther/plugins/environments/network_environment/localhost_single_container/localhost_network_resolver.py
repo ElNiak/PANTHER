@@ -1,11 +1,10 @@
-"""
-Localhost network resolver for network-aware command resolution.
+"""Localhost network resolver for network-aware command resolution.
 
 This module provides localhost-specific implementation of network
 placeholder resolution using calculated IP/port assignments for single container environment.
 """
 
-from typing import Dict, List
+from typing import TYPE_CHECKING, Dict, List
 
 from panther.config.core.models.network_resolution import (
     NetworkAttribute,
@@ -21,6 +20,9 @@ from panther.core.exceptions.network_resolution_exceptions import (
 
 from ..base_network_resolver import BaseNetworkResolver
 
+if TYPE_CHECKING:
+    from panther.plugins.services.services_interface import IServiceManager
+
 
 class LocalhostNetworkResolver(BaseNetworkResolver):
     """Network resolver for localhost single container environments."""
@@ -35,15 +37,11 @@ class LocalhostNetworkResolver(BaseNetworkResolver):
         # Localhost constants
         self.localhost_ip = "127.0.0.1"
 
-    def _get_service_index(
-        self, service_name: str, context: NetworkResolutionContext
-    ) -> int:
-        """
-        Get or assign service index for consistent port calculation.
+    def _get_service_index(self, service_name: str) -> int:
+        """Get or assign service index for consistent port calculation.
 
         Args:
             service_name: Name of the service
-            context: Network resolution context
 
         Returns:
             Service index for port calculation
@@ -58,8 +56,7 @@ class LocalhostNetworkResolver(BaseNetworkResolver):
         return self.service_registry[service_name]
 
     def _calculate_port(self, service_index: int) -> int:
-        """
-        Calculate port for service based on index.
+        """Calculate port for service based on index.
 
         Args:
             service_index: Index of the service
@@ -72,8 +69,7 @@ class LocalhostNetworkResolver(BaseNetworkResolver):
     def _generate_resolved_value(
         self, placeholder: PlaceholderInfo, service_info: NetworkServiceInfo
     ) -> str:
-        """
-        Generate resolved value for localhost environment.
+        """Generate resolved value for localhost environment.
 
         Localhost strategy:
         - IP: Always 127.0.0.1 (in requested format)
@@ -117,8 +113,7 @@ class LocalhostNetworkResolver(BaseNetworkResolver):
             )
 
     def _format_ip_address(self, format_type: NetworkFormat) -> str:
-        """
-        Format localhost IP address in requested format.
+        """Format localhost IP address in requested format.
 
         Args:
             format_type: Requested format (dotted, decimal, string, etc.)
@@ -148,8 +143,7 @@ class LocalhostNetworkResolver(BaseNetworkResolver):
     def get_service_ip(
         self, service_name: str, context: NetworkResolutionContext
     ) -> str:
-        """
-        Get IP address for a service in localhost environment.
+        """Get IP address for a service in localhost environment.
 
         Args:
             service_name: Name of the service
@@ -163,8 +157,7 @@ class LocalhostNetworkResolver(BaseNetworkResolver):
     def get_service_info(
         self, service_name: str, context: NetworkResolutionContext
     ) -> NetworkServiceInfo:
-        """
-        Get service information for localhost service.
+        """Get service information for localhost service.
 
         Args:
             service_name: Name of the service
@@ -195,8 +188,7 @@ class LocalhostNetworkResolver(BaseNetworkResolver):
         return service_info
 
     def populate_service_network_info(self, context: NetworkResolutionContext) -> None:
-        """
-        Populate network information for localhost services.
+        """Populate network information for localhost services.
 
         For localhost, this method ensures all services have calculated
         IP and port assignments with consistent indexing.
@@ -214,7 +206,7 @@ class LocalhostNetworkResolver(BaseNetworkResolver):
                     service_info.ip_address = self.localhost_ip
 
                 if not service_info.port:
-                    service_index = self._get_service_index(service_name, context)
+                    service_index = self._get_service_index(service_name)
                     service_info.port = self._calculate_port(service_index)
 
                 # Add localhost-specific metadata
@@ -239,8 +231,7 @@ class LocalhostNetworkResolver(BaseNetworkResolver):
             )
 
     def register_services(self, service_names: List[str]) -> None:
-        """
-        Register services for consistent index assignment.
+        """Register services for consistent index assignment.
 
         Args:
             service_names: List of service names to register
@@ -252,10 +243,6 @@ class LocalhostNetworkResolver(BaseNetworkResolver):
         self.logger.debug(
             f"Registered {len(service_names)} services in localhost registry"
         )
-
-    def get_service_registry(self) -> Dict[str, int]:
-        """Get copy of current service registry."""
-        return self.service_registry.copy()
 
     def supports_runtime_resolution(self) -> bool:
         """Check if this resolver supports runtime resolution."""
@@ -272,8 +259,7 @@ class LocalhostNetworkResolver(BaseNetworkResolver):
     def _create_default_service_info(
         self, placeholder: PlaceholderInfo
     ) -> NetworkServiceInfo:
-        """
-        Create environment-specific default service info.
+        """Create environment-specific default service info.
 
         For localhost, creates service info with localhost IP and calculated ports.
 
@@ -310,18 +296,20 @@ class LocalhostNetworkResolver(BaseNetworkResolver):
             "hostname_resolution": True,
             "port_resolution": True,
             "service_name_resolution": True,
+            "secondary_endpoint_resolution": False,
             "decimal_ip_format": True,
             "dotted_ip_format": True,
             "string_ip_format": True,
             "integer_ip_format": True,
+            "hostname_ip_format": True,
+            "hex_ip_format": False,
             "calculated_ports": True,
         }
 
     def create_resolution_context(
         self, environment_type: str, service_managers: Dict[str, "IServiceManager"]
     ) -> NetworkResolutionContext:
-        """
-        Create network resolution context for localhost environment.
+        """Create network resolution context for localhost environment.
 
         Args:
             environment_type: Type of environment (should be "localhost_single_container")
@@ -335,7 +323,6 @@ class LocalhostNetworkResolver(BaseNetworkResolver):
             NetworkFormat,
             PlaceholderInfo,
         )
-        from panther.plugins.services.services_interface import IServiceManager
 
         context = NetworkResolutionContext(environment_type=environment_type)
 

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
 from panther.config.core.models import GlobalConfig, TestConfig
+from panther.core.command_processor import masked_command_text
 from panther.core.events.emitter_registry import EmitterRegistry
 from panther.core.test_cases.base.test_case_base import TestCaseBase
 from panther.core.test_cases.mixins.environment_management import (
@@ -87,12 +88,13 @@ class TestCase(
         self.timeout_history: deque = deque(maxlen=10)  # Track last 10 timeouts
 
         # Additional logging for TestCase
-        self.logger.debug(
-            "Creating test case '%s' with experiment directory '%s' and test configuration '%s'",
-            self.test_name,
-            self.test_experiment_dir,
-            test_config,
-        )
+        if self.logger.isEnabledFor(logging.DEBUG):
+            self.logger.debug(
+                "Creating test case '%s' with experiment directory '%s' and test configuration '%s'",
+                self.test_name,
+                self.test_experiment_dir,
+                masked_command_text(test_config, configuration=True),
+            )
 
         # Use provided emitter registry or create a new one
         if not self.emitter_registry:
@@ -191,6 +193,35 @@ class TestCase(
             TestExecutionError: If test execution steps fail.
             EnvironmentSetupError: If environment deployment fails.
             ServiceSetupError: If service preparation fails.
+            KeyboardInterrupt: If Ctrl-C ends the test, once its environment is
+                torn down.
+            SystemExit: If an exit request ends the test, likewise.
+        """
+        try:
+            return self._run_phases()
+        except (KeyboardInterrupt, SystemExit) as interrupt:
+            # Named, not a plain raise: whatever the teardown or its recording
+            # raises, a second Ctrl-C included, the first one is what goes on
+            try:
+                self._tear_down_interrupted_test()
+            finally:
+                raise interrupt
+        finally:
+            # Only observer cleanup in finally block - environment teardown moved to _perform_teardown
+            self.teardown_observers()
+            # Clean up test-specific event emitter to prevent memory leaks
+            if self.emitter_registry:
+                self.emitter_registry.cleanup_test_emitter(self.test_config.name)
+
+    def _run_phases(self):
+        """Run every phase of the test, then tear its environment down.
+
+        Returns:
+            True if the test passed, False if its tester analysis failed.
+
+        Raises:
+            Exception: What ended a phase, once the failure is reported and the
+                environment is torn down.
         """
         try:
             self.state = "RUNNING"
@@ -435,12 +466,84 @@ class TestCase(
             # CRITICAL: Teardown after exception to ensure cleanup
             self._perform_teardown()
             raise
-        finally:
-            # Only observer cleanup in finally block - environment teardown moved to _perform_teardown
-            self.teardown_observers()
-            # Clean up test-specific event emitter to prevent memory leaks
-            if self.emitter_registry:
-                self.emitter_registry.cleanup_test_emitter(self.test_config.name)
+
+    def _tear_down_interrupted_test(self) -> None:
+        """Tear down the environment of a test that Ctrl-C or an exit ended.
+
+        It does nothing once the environment is torn down. A teardown that the
+        interrupt cut starts over: an environment that says it is torn down is
+        left out, and a service manager that was stopped already is stopped
+        again. Each environment is told first that the test was interrupted.
+        What ends this teardown, a second Ctrl-C included, is logged and not
+        raised; each environment that it leaves up is recorded as a failed
+        teardown, unless a record of its own names it already.
+
+        Only an error is logged at ERROR: the report gives a test the first
+        such line of its log as its error, and this test was interrupted.
+        """
+        if getattr(self, "_environment_teardown_complete", False):
+            return
+        try:
+            if self._has_an_environment_up():
+                self.logger.warning(
+                    "Test '%s' was stopped: tearing down its environment. "
+                    "Press Ctrl-C to stop the teardown.",
+                    self.test_config.name,
+                )
+            self._record_unnamed_failures()
+            for environment in self.environment_plugin_manager:
+                environment.test_interrupted = True
+            self._perform_teardown()
+        except BaseException as error:
+            if isinstance(error, Exception):
+                self.logger.error(
+                    "The teardown of test '%s' met an error: %s",
+                    self.test_config.name,
+                    error,
+                )
+            else:
+                up = self._has_an_environment_up()
+                tell = self.logger.warning if up else self.logger.info
+                tell(
+                    "The teardown of test '%s' was stopped by Ctrl-C or an exit "
+                    "request",
+                    self.test_config.name,
+                )
+            if isinstance(error, KeyboardInterrupt):
+                error = RuntimeError("it was stopped by Ctrl-C")
+            elif not isinstance(error, Exception):
+                error = RuntimeError(f"it was stopped by {error!r}")
+            self._record_unnamed_failures(error)
+
+    def _has_an_environment_up(self) -> bool:
+        """Return whether an environment says that it is not torn down.
+
+        An execution environment says nothing, and does not count.
+        """
+        return any(
+            getattr(environment, "teardown_complete", None) is False
+            for environment in self.environment_plugin_manager
+        )
+
+    def _record_unnamed_failures(self, ended_by: Optional[Exception] = None) -> None:
+        """Record the failed teardowns that an interrupt left without a record.
+
+        An environment can say that it is torn down although its
+        ``docker compose down`` failed: its lifecycle manager keeps that error.
+
+        Args:
+            ended_by: What ended the teardown; None before it starts over, when
+                an environment that is still up is about to be torn down.
+        """
+        recorded = self._failed_environments or {}
+        for environment in self.environment_plugin_manager:
+            if id(environment) in recorded:
+                continue
+            complete = getattr(environment, "teardown_complete", None)
+            if complete:
+                self._record_failed_teardown(environment)
+            elif complete is False and ended_by is not None:
+                self._record_failed_teardown(environment, ended_by)
 
     def _perform_teardown(self):
         """Perform environment teardown with proper timing and state management.

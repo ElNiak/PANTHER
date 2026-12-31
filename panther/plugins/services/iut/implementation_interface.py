@@ -1,3 +1,5 @@
+"""The interface of a service manager that runs an implementation under test."""
+
 from abc import ABC
 from typing import Optional
 
@@ -7,8 +9,7 @@ from panther.plugins.services.services_interface import IServiceManager
 
 
 class IImplementationManager(IServiceManager, ABC):
-    """
-    IImplementationManager is an abstract base class that inherits from IServiceManager and ABC.
+    """An abstract base class that inherits from IServiceManager and ABC.
 
     Attributes:
         service_config_to_test (ServiceConfig): The configuration of the service to be tested.
@@ -36,6 +37,17 @@ class IImplementationManager(IServiceManager, ABC):
         test_case=None,  # Reference to parent test case for execution environment access
         **kwargs,
     ):
+        """Pass every argument on to the service manager interface.
+
+        Args:
+            service_config_to_test: The service's configuration in the test.
+            service_type: The service type.
+            protocol: The protocol configuration the service runs.
+            implementation_name: The name of the implementation.
+            event_manager: The event manager the service's events go to.
+            test_case (Any): The test case the service belongs to.
+            **kwargs (Any): Further arguments of the service manager interface.
+        """
         super().__init__(
             service_config_to_test,
             service_type,
@@ -47,4 +59,5 @@ class IImplementationManager(IServiceManager, ABC):
         )
 
     def is_tester(self):
+        """Say that this service is not a tester: always False."""
         return False

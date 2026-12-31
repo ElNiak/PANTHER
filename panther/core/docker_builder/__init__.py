@@ -1,23 +1,23 @@
 """Docker Builder Module - Container Build System for PANTHER.
 
 Singleton Docker management system providing image building, container
-lifecycle management, intelligent caching, and cross-platform support
-for protocol testing environments.
+lifecycle management, and cross-platform support for protocol testing
+environments.
 
 Architecture::
 
     DockerBuilder (singleton)
         │
-        ├── DockerBuildCacheMixin    ── layer-aware build caching with TTL
         └── Plugin Integration       ── per-plugin Dockerfile generation
             │
-            ├── caching/             ── build cache management
+            ├── caching/             ── local image list and image registry
             ├── plugin_mixin/        ── plugin-specific Docker integration
             └── utils/               ── Docker client utilities
 
 Key Capabilities:
     - **Singleton Pattern**: single Docker client instance per application
-    - **Intelligent Caching**: layer-aware build cache with TTL invalidation
+    - **Image Reuse**: an image there under its name is used as it is; for a
+      build, Docker's own build cache decides what runs again
     - **Cross-Platform**: resilient fallback mechanisms for ARM/x86 builds
     - **Plugin Integration**: each plugin contributes Dockerfile fragments
       via mixin-based architecture

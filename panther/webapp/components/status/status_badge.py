@@ -15,18 +15,58 @@ _STATUS_COLORS = {
     "failed": "red",
     "running": "amber",
     "in_progress": "amber",
+    "interrupted": "orange",
     "stopped": "orange",
-    "timeout": "orange",
+    "timeout": "deep-orange",
     "idle": "grey",
     "unknown": "grey",
 }
+
+# The group a status is counted and filtered under goes with its colour.
+_COLOR_GROUPS = {
+    "green": "completed",
+    "red": "failed",
+    "amber": "running",
+    "orange": "interrupted",
+    "deep-orange": "timeout",
+    "grey": "unknown",
+}
+
+
+def status_color(status: str) -> str:
+    """Return the badge colour of an experiment, test or service status.
+
+    Args:
+        status: Status string, in any case.
+
+    Returns:
+        The Quasar colour name from ``_STATUS_COLORS``, grey for a status that
+        is not in it.
+    """
+    return _STATUS_COLORS.get(status.lower(), "grey")
+
+
+def status_group(status: str) -> str:
+    """Return the group a status is counted and filtered under.
+
+    Args:
+        status: Status string, in any case.
+
+    Returns:
+        ``"completed"``, ``"failed"``, ``"running"``, ``"interrupted"``,
+        ``"timeout"`` or ``"unknown"``: the one that has the status's colour, so
+        ``"passed"`` is with ``"completed"`` and ``"stopped"`` with
+        ``"interrupted"``, and a status without a colour of its own is
+        ``"unknown"``.
+    """
+    return _COLOR_GROUPS.get(status_color(status), "unknown")
 
 
 def status_badge(status: str) -> ui.badge:
     """Render a colour-coded badge for experiment/test/service status.
 
-    Maps the status string (case-insensitive) to a colour using the
-    ``_STATUS_COLORS`` lookup table.  Unknown statuses default to grey.
+    Maps the status string (case-insensitive) to a colour with
+    ``status_color()``.  Unknown statuses default to grey.
 
     Args:
         status: Status string such as ``"completed"``, ``"failed"``,
@@ -36,5 +76,4 @@ def status_badge(status: str) -> ui.badge:
         A NiceGUI ``ui.badge`` element with the capitalised status text
         and the mapped background colour.
     """
-    color = _STATUS_COLORS.get(status.lower(), "grey")
-    return ui.badge(status.capitalize(), color=color)
+    return ui.badge(status.capitalize(), color=status_color(status))

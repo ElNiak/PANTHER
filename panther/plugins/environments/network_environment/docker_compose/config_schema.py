@@ -45,7 +45,7 @@ class DockerComposeConfig(NetworkEnvironmentConfig):
     Ensure your user has proper Docker permissions.
 
     Inherited from NetworkEnvironmentConfig / EnvironmentConfig:
-        enabled (bool): Whether the plugin is enabled. Default: True.
+        enabled (bool): Must stay true: false is refused at load. Default: True.
         network_name, subnet, enable_ipv6 — network settings.
         enable_background_monitoring, monitoring_interval_seconds,
         failure_threshold_count, allow_partial_deployment, critical_services —
@@ -61,7 +61,6 @@ class DockerComposeConfig(NetworkEnvironmentConfig):
           deploy_timeout: 300
 
     Troubleshooting:
-        - **Network conflicts**: ensure unique network names or use ``service_prefix``
         - **Permission issues**: run with appropriate Docker permissions
         - **Container communication failures**: check Docker network settings
         - **Startup timeouts**: increase ``deploy_timeout`` value
@@ -71,9 +70,6 @@ class DockerComposeConfig(NetworkEnvironmentConfig):
 
     type: str = Field(default="docker_compose", description="Network environment type")
     version: str = Field(default="3.8", description="Docker Compose file version")
-    service_prefix: Optional[str] = Field(
-        default=None, description="Optional prefix for service names"
-    )
     volumes: List[str] = Field(
         default_factory=list, description="List of volume mounts"
     )

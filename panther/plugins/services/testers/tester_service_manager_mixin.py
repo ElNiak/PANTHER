@@ -1,4 +1,6 @@
-from typing import Any, Dict, Optional
+"""Mixin that gives tester service managers their shared setup."""
+
+from typing import Any, Dict
 
 from panther.plugins.services.plugin_directory_mixin import PluginDirectoryMixin
 from panther.plugins.services.service_manager_mixin import ServiceManagerMixin
@@ -8,8 +10,7 @@ from panther.plugins.services.testers.tester_interface import ITesterManager
 class TesterServiceManagerMixin(
     PluginDirectoryMixin, ServiceManagerMixin, ITesterManager
 ):
-    """
-    Specialized mixin for tester service managers.
+    """Specialized mixin for tester service managers.
 
     Provides tester-specific patterns and utilities including test parameter
     management, formal verification support, and a strict template renderer
@@ -19,10 +20,18 @@ class TesterServiceManagerMixin(
     Plugin directory detection, Docker image naming, and Docker attribute
     setup are inherited from PluginDirectoryMixin.
 
-    MRO: TesterServiceManagerMixin -> PluginDirectoryMixin -> ServiceManagerMixin -> LoggerMixin -> ITesterManager
+    MRO: TesterServiceManagerMixin -> PluginDirectoryMixin -> ServiceManagerMixin
+    -> ITesterManager -> IServiceManager -> IPlugin -> LoggerMixin
+    -> FeatureLoggerMixin -> ABC -> CommandEventMixin -> object
     """
 
     def __init__(self, *args, **kwargs):
+        """Initialize the mixin with empty test parameters, role and version.
+
+        Args:
+            *args: Positional arguments for the next class in the MRO.
+            **kwargs: Keyword arguments for the next class in the MRO.
+        """
         super().__init__(*args, **kwargs)
 
         self._test_parameters = {}
@@ -32,10 +41,11 @@ class TesterServiceManagerMixin(
     def setup_tester_specific_attributes(
         self, protocol: Any, service_config_to_test: Any
     ) -> None:
-        """
-        Set up tester-specific attributes.
+        """Set up tester-specific attributes.
 
         Args:
+            protocol: Protocol configuration, read for the role when the
+                service configuration does not give one
             service_config_to_test: Service configuration
         """
         # Extract test parameters if available
@@ -73,13 +83,9 @@ class TesterServiceManagerMixin(
         """Get the test parameters."""
         return self._test_parameters
 
-    def get_test_name(self) -> Optional[str]:
-        """Get the specific test name to run."""
-        return self._test_parameters.get("test")
-
     def is_formal_verification_tester(self) -> bool:
         """Check if this is a formal verification tester (like Ivy)."""
-        impl_name = getattr(self, "implementation_name", "").lower()
+        impl_name = (getattr(self, "implementation_name", None) or "").lower()
         return "ivy" in impl_name or "formal" in impl_name
 
     def standard_tester_initialization(
@@ -92,8 +98,7 @@ class TesterServiceManagerMixin(
         include_protocol_in_template: bool = True,
         plugin_dir: Any = None,
     ) -> None:
-        """
-        Template method for standard tester service initialization.
+        """Template method for standard tester service initialization.
 
         This method encapsulates the common initialization pattern used by all tester services:
         1. Call standardized_initialization from ServiceManagerMixin
@@ -110,6 +115,8 @@ class TesterServiceManagerMixin(
             implementation_name: Implementation name (defaults to self.implementation_name)
             event_manager: Event manager (defaults to self.event_manager)
             include_protocol_in_template: Whether to include protocol in template renderer
+            plugin_dir: Plugin directory for the template renderer (defaults to
+                the directory the mixin detects)
         """
         # Use provided parameters or fall back to instance attributes
         service_config_to_test = service_config_to_test or getattr(
@@ -147,8 +154,7 @@ class TesterServiceManagerMixin(
     def _setup_template_renderer(
         self, include_protocol_in_template: bool = True, protocol: Any = None
     ) -> None:
-        """
-        Hook method: Set up the template renderer.
+        """Hook method: Set up the template renderer.
 
         Override this method to customize template renderer setup.
         Default implementation creates a ServiceTemplateRenderer with optional protocol support.

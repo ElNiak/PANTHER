@@ -1,12 +1,17 @@
 """Performance tests for command generation pipeline."""
 
+import gc
 import time
+import weakref
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
 
-pytestmark = [pytest.mark.performance, pytest.mark.slow]
+from panther.core.events.step.events import StepProgressEvent
+from panther.core.observer.management.event_manager import EventManager
+
+pytestmark = [pytest.mark.slow]
 
 
 class TestCommandGenerationPerformance:
@@ -34,7 +39,7 @@ class TestCommandGenerationPerformance:
             end_time = time.time()
             execution_time = end_time - start_time
 
-            # Assert performance criteria (should complete in under 1 second for 100 renders)
+            # Assert performance criteria (should complete in under 1 second for 100 renders)  # noqa: E501
             assert (
                 execution_time < 1.0
             ), f"Template rendering took {execution_time:.3f}s, expected < 1.0s"
@@ -82,7 +87,7 @@ class Impl{i}ServiceManager:
     @pytest.mark.parametrize("num_services", [1, 5, 10, 20])
     def test_command_validation_scalability(self, num_services):
         """Test command validation scalability with increasing number of services."""
-        from panther.plugins.services.services_interface import (
+        from panther.plugins.services.service_manager_mixin import (
             RUN_CMD_SCHEMA,
             validate_structure,
         )
@@ -98,21 +103,19 @@ class Impl{i}ServiceManager:
                 "command_binary": "test",
                 "command_args": "--test",
                 "timeout": 60,
-                "command_env": {},
+                "environment": {},
             },
             "post_run_cmds": [],
         }
 
-        start_time = time.time()
+        # Processor time: other work on the machine does not lengthen it
+        start_time = time.process_time()
 
         # Validate multiple service configurations
-        for i in range(num_services):
-            try:
-                validate_structure(test_command, RUN_CMD_SCHEMA)
-            except Exception:
-                pass  # We're testing performance, not correctness here
+        for _ in range(num_services):
+            validate_structure(test_command, RUN_CMD_SCHEMA)
 
-        end_time = time.time()
+        end_time = time.process_time()
         execution_time = end_time - start_time
 
         # Performance should scale linearly
@@ -125,31 +128,25 @@ class Impl{i}ServiceManager:
 class TestMemoryUsagePerformance:
     """Test memory usage characteristics of the system."""
 
-    @pytest.mark.slow
-    def test_event_system_memory_usage(self, mock_event_manager):
-        """Test that event system doesn't leak memory with many events."""
-        import gc
-
-        # Force garbage collection before test
+    def test_event_system_memory_usage(self):
+        """The event manager counts every event and keeps only the last ones."""
+        EventManager.reset_instance()
+        event_manager = EventManager()
+        sent = event_manager.max_history_size + 500
+        try:
+            first_event = StepProgressEvent("step-0", "wait", 0.0)
+            first = weakref.ref(first_event)
+            event_manager.notify(first_event)
+            del first_event
+            for i in range(1, sent):
+                event_manager.notify(StepProgressEvent(f"step-{i}", "wait", 0.0))
+        finally:
+            EventManager.reset_instance()
         gc.collect()
 
-        # Create many events (simulating long-running experiment)
-        events_created = 1000
-
-        for i in range(events_created):
-            # Mock event creation without actual event objects to test the pattern
-            mock_event = Mock()
-            mock_event.event_type = f"test.event.{i}"
-            mock_event.data = {"test_data": f"data_{i}"}
-
-            # Simulate event processing
-            mock_event_manager.emit_event(mock_event)
-
-        # Force cleanup
-        gc.collect()
-
-        # Verify events were processed
-        assert mock_event_manager.emit_event.call_count == events_created
+        assert event_manager.metrics["processed"] == sent
+        assert len(event_manager.event_history) == event_manager.max_history_size
+        assert first() is None
 
     def test_plugin_manager_memory_efficiency(self, temp_dir):
         """Test that plugin manager doesn't hold unnecessary references."""
@@ -204,7 +201,7 @@ class TestBenchmarkSuite:
         assert avg_time < 0.01, f"Average pipeline time {avg_time:.4f}s too slow"
         assert max_time < 0.02, f"Max pipeline time {max_time:.4f}s too slow"
 
-        print(f"\\nPipeline Performance Stats:")
+        print("\\nPipeline Performance Stats:")
         print(f"  Average: {avg_time:.4f}s")
         print(f"  Min: {min_time:.4f}s")
         print(f"  Max: {max_time:.4f}s")

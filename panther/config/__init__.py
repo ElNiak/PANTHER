@@ -17,7 +17,7 @@ Architecture::
     ConfigLoadingMixin (yaml.safe_load)
         |
         v
-    Environment Variable Resolution
+    PANTHER_* Environment Variables (GlobalConfigBuilder)
         |
         v
     Plugin Schema Discovery & Merge
@@ -26,13 +26,12 @@ Architecture::
     Schema Validation --> Business Rules --> Auto-Fix
         |
         v
-    Validated Configuration (cached)
+    Validated Configuration
 
 Core Components:
     ConfigurationManager
-        Central orchestrator using 4 mixins + ErrorHandlerMixin:
-        ConfigLoadingMixin, EnvironmentHandlingMixin,
-        ValidationOperationsMixin, CachingMixin.
+        Central orchestrator using 2 mixins + ErrorHandlerMixin:
+        ConfigLoadingMixin, ValidationOperationsMixin.
 
     BaseConfig (``core/base.py``)
         Pure Pydantic v2 base providing type-safe validation and serialization.
@@ -87,9 +86,11 @@ def __getattr__(name):  # pylint: disable=invalid-name
 
         return ConfigurationManager
     elif name == "core":
-        from . import core  # pylint: disable=import-outside-toplevel
+        import importlib  # pylint: disable=import-outside-toplevel
 
-        return core
+        # import_module, not ``from . import``: a from-import first asks this
+        # package for the name, which calls this function again.
+        return importlib.import_module(f"{__name__}.core")
     # Configuration model imports
     elif name == "BaseConfig":
         from .core.base import BaseConfig  # pylint: disable=import-outside-toplevel

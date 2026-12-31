@@ -1,37 +1,165 @@
-from typing import Any, Dict, List, Optional, Set, Tuple
+"""Plugin Catalog System.
 
-from panther.plugins.core.structures.plugin_dependency import PluginDependency
-from panther.plugins.core.structures.plugin_registration import PluginRegistration
-
-"""
-Plugin Catalog System
-
-This module provides plugin discovery, cataloging, and dependency resolution
-for the PANTHER plugin ecosystem.
+This module provides plugin discovery, cataloging, and dependency lookup and
+validation for the PANTHER plugin ecosystem.
 """
 
 import json
 import logging
-from collections import defaultdict
 from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
+from panther.plugins.core.structures.plugin_dependency import PluginDependency
 from panther.plugins.core.structures.plugin_manifest import PluginManifest
+from panther.plugins.core.structures.plugin_registration import PluginRegistration
+
+# How a message names a plugin of each catalog type.
+_PLUGIN_KINDS = {
+    "iut": "an IUT plugin",
+    "tester": "a tester plugin",
+    "service": "a legacy service plugin",
+    "network_environment": "a network environment plugin",
+    "execution_environment": "an execution environment plugin",
+    "protocol": "a protocol plugin",
+    "observer": "an observer plugin",
+}
+
+# For each service catalog type: the implementation.type a service writes for
+# it, and the role the service then gives its plugin.
+_SERVICE_ROLES = {"iut": ("iut", "an IUT"), "tester": ("testers", "a tester")}
+
+# For each environment section of a test: how a message names the role its
+# plugin has. The section's name is also the one catalog type it takes.
+_ENVIRONMENT_ROLES = {
+    "network_environment": "its network environment",
+    "execution_environment": "an execution environment",
+}
+
+
+def service_types_named(catalog_ids: Iterable[str], plugin_name: str) -> Set[str]:
+    """Return the types a plugin name is registered under in the catalog.
+
+    Args:
+        catalog_ids: The catalog's ids, each ``"<type>:<name>"``.
+        plugin_name: The name a service's implementation.name gives.
+
+    Returns:
+        The type part of each id whose name part is ``plugin_name``.
+    """
+    types = set()
+    for plugin_id in catalog_ids:
+        plugin_type, _, name = plugin_id.partition(":")
+        if name == plugin_name:
+            types.add(plugin_type)
+    return types
+
+
+def _describe_types(plugin_types: Iterable[str]) -> str:
+    """Name the catalog types a plugin is registered under, in words.
+
+    Args:
+        plugin_types: The catalog types, at least one.
+
+    Returns:
+        The types' kinds, sorted by type, in one phrase: ``"an IUT plugin and
+        a tester plugin"``.
+    """
+    kinds = [
+        _PLUGIN_KINDS.get(plugin_type, f"a plugin of type '{plugin_type}'")
+        for plugin_type in sorted(plugin_types)
+    ]
+    return kinds[0] if len(kinds) == 1 else ", ".join(kinds[:-1]) + " and " + kinds[-1]
+
+
+def explain_service_plugin_mismatch(
+    plugin_name: str, wanted_type: str, registered_types: Iterable[str]
+) -> Optional[str]:
+    """Say why a service cannot use a plugin registered only under other types.
+
+    Args:
+        plugin_name: The plugin the service names.
+        wanted_type: The catalog type the service's implementation.type looks
+            the plugin up under: ``"iut"`` or ``"tester"``.
+        registered_types: The types the plugin name is registered under (see
+            :func:`service_types_named`), none of them ``wanted_type``.
+
+    Returns:
+        None when the name is registered under no type, or when
+        ``wanted_type`` is no service type. Otherwise a clause to follow a
+        service's name: ``"names 'picoquic' as a tester (implementation.type
+        'testers'), but 'picoquic' is an IUT plugin: set implementation.type to
+        'iut'"`` when the plugin is registered under the other service type,
+        and, when it is registered only under types no service can use, one
+        that names them, sorted, and asks for an IUT or tester plugin in
+        implementation.name.
+    """
+    types = sorted(set(registered_types))
+    if not types or wanted_type not in _SERVICE_ROLES:
+        return None
+    value, role = _SERVICE_ROLES[wanted_type]
+    named = (
+        f"names '{plugin_name}' as {role} (implementation.type '{value}'), "
+        f"but '{plugin_name}'"
+    )
+    other_type = "tester" if wanted_type == "iut" else "iut"
+    if other_type in types:
+        return (
+            f"{named} is {_PLUGIN_KINDS[other_type]}: set implementation.type to "
+            f"'{_SERVICE_ROLES[other_type][0]}'"
+        )
+    return (
+        f"{named} is not an IUT or tester plugin (it is registered as "
+        f"{_describe_types(types)}): name an IUT or tester plugin in "
+        "implementation.name"
+    )
+
+
+def explain_unusable_service_plugin(
+    service: str, implementation: Any, catalog_ids: Iterable[str]
+) -> Optional[str]:
+    """Say why no plugin serves a service, in the words a run refuses it in.
+
+    The plugin is looked up under its catalog id, ``"tester:<name>"`` for a
+    tester and ``"iut:<name>"`` otherwise, the id service setup looks up.
+
+    Args:
+        service: How the message names the service, such as ``"Service 't/s'"``.
+        implementation: The service's implementation: its ``name``, and its
+            ``type``, text or an ImplementationType member, an IUT without one.
+        catalog_ids: The catalog's ids, each ``"<type>:<name>"``.
+
+    Returns:
+        None when the plugin is registered under the service's type. A text
+        that does not name the service when its name is registered under no
+        type, and otherwise the service followed by the clause of
+        :func:`explain_service_plugin_mismatch`.
+    """
+    written_type = getattr(implementation, "type", "iut")
+    written_type = getattr(written_type, "value", written_type)
+    wanted_type = "tester" if written_type.lower() == "testers" else "iut"
+    registered_types = service_types_named(catalog_ids, implementation.name)
+    if wanted_type in registered_types:
+        return None
+    reason = explain_service_plugin_mismatch(
+        implementation.name, wanted_type, registered_types
+    )
+    if reason is None:
+        kind = "tester" if wanted_type == "tester" else "IUT implementation"
+        return f"Required {kind} plugin '{implementation.name}' not found"
+    return f"{service} {reason}"
 
 
 class PluginCatalog:
-    """
-
-    Central catalog for plugin discovery, validation, and dependency management.
+    """Central catalog for plugin discovery, validation, and dependency management.
 
     This class maintains a registry of all available plugins, handles discovery
-    from various sources, and provides dependency resolution capabilities.
+    from various sources, and finds the plugin that satisfies a dependency.
     """
 
     CACHE_FILENAME = ".plugin_catalog_cache.json"
 
     def __init__(self, discovery_paths: Optional[List[str]] = None):
-        """
-        Initialize the plugin catalog.
+        """Initialize the plugin catalog.
 
         Args:
             discovery_paths: List of paths to search for plugins
@@ -40,7 +168,6 @@ class PluginCatalog:
         self.discovery_paths = discovery_paths or []
         self.catalog: Dict[str, PluginManifest] = {}
         self.registrations: Dict[str, PluginRegistration] = {}
-        self._dependency_graph: Dict[str, Set[str]] = defaultdict(set)
 
     def add_discovery_path(self, path: str) -> None:
         """Add a new path for plugin discovery."""
@@ -49,8 +176,7 @@ class PluginCatalog:
             self.logger.debug("Added discovery path: %s", path)
 
     def scan_plugins(self, use_cache: bool = True) -> Dict[str, PluginManifest]:
-        """
-        Scan all discovery paths for plugins.
+        """Scan all discovery paths for plugins.
 
         Args:
             use_cache: Whether to use cached catalog if available
@@ -72,115 +198,6 @@ class PluginCatalog:
         self.logger.info("Loaded %d plugins from decorator registry", len(self.catalog))
         return self.catalog
 
-    def _scan_directory(self, directory: str) -> None:
-        """Scan directory for plugins using decorator registry only."""
-        from panther.plugins.core.plugin_decorators import get_decorated_plugins
-
-        # Get all decorated plugins
-        decorated_plugins = get_decorated_plugins()
-
-        # Filter plugins by directory if needed
-        for plugin_id, (plugin_class, manifest) in decorated_plugins.items():
-            # Add to catalog if not already present
-            if plugin_id not in self.catalog:
-                self.catalog[plugin_id] = manifest
-                self.logger.debug(f"Added plugin from decorator registry: {plugin_id}")
-
-    def validate_plugin_config(
-        self, plugin_id: str, config: Dict[str, Any]
-    ) -> Tuple[bool, List[str]]:
-        """
-        Validate plugin configuration against its schema.
-
-        Args:
-            plugin_id: Plugin identifier
-            config: Configuration to validate
-
-        Returns:
-            Tuple of (is_valid, error_messages)
-        """
-        manifest = self.catalog.get(plugin_id)
-        if not manifest:
-            return False, [f"Plugin not found: {plugin_id}"]
-
-        errors = []
-
-        # Basic schema validation (can be enhanced with jsonschema)
-        if manifest.config_schema:
-            for key, expected_type in manifest.config_schema.items():
-                if key not in config and key not in manifest.default_config:
-                    errors.append(f"Missing required config key: {key}")
-                elif key in config:
-                    # Simple type checking
-                    value = config[key]
-                    if not self._check_type(value, expected_type):
-                        errors.append(
-                            f"Invalid type for {key}: expected {expected_type}"
-                        )
-
-        return len(errors) == 0, errors
-
-    def _check_type(self, value: Any, expected_type: Any) -> bool:
-        """Simple type checking helper."""
-        if expected_type == "string":
-            return isinstance(value, str)
-        elif expected_type == "number":
-            return isinstance(value, (int, float))
-        elif expected_type == "boolean":
-            return isinstance(value, bool)
-        elif expected_type == "array":
-            return isinstance(value, list)
-        elif expected_type == "object":
-            return isinstance(value, dict)
-        else:
-            return True  # Unknown type, allow it
-
-    def resolve_dependencies(
-        self, plugin_ids: List[str]
-    ) -> Tuple[List[str], List[str]]:
-        """
-        Resolve dependencies for a set of plugins.
-
-        Args:
-            plugin_ids: List of plugin IDs to resolve
-
-        Returns:
-            Tuple of (resolved_order, missing_dependencies)
-        """
-        # TODO: Implement dependency resolution in future work
-        # For now, just return the plugin IDs as-is without dependency checking
-        return plugin_ids, []
-
-    def _build_dependency_graph(self, plugin_ids: List[str]) -> None:
-        """Build dependency graph for given plugins."""
-        self._dependency_graph.clear()
-
-        # Process each plugin and its dependencies
-        to_process = set(plugin_ids)
-        processed = set()
-
-        while to_process:
-            plugin_id = to_process.pop()
-            if plugin_id in processed:
-                continue
-
-            processed.add(plugin_id)
-            manifest = self.catalog.get(plugin_id)
-
-            if not manifest:
-                continue
-
-            # Add dependencies to graph
-            # If plugin_id depends on dep_id, then dep_id must be loaded
-            # before plugin_id. So we add an edge from dep_id to plugin_id
-            for dep in manifest.dependencies:
-                dep_id = self._find_dependency(dep)
-                if dep_id:
-                    self._dependency_graph[dep_id].add(plugin_id)
-                    # Add dependency to processing queue
-                    if dep_id not in processed:
-                        to_process.add(dep_id)
-
     def _find_dependency(self, dependency: PluginDependency) -> Optional[str]:
         """Find a plugin that satisfies the dependency."""
         for plugin_id, manifest in self.catalog.items():
@@ -193,62 +210,6 @@ class PluginCatalog:
                 if dependency.is_satisfied_by(manifest.version):
                     return plugin_id
         return None
-
-    def _find_missing_dependencies(self, plugin_ids: List[str]) -> List[str]:
-        """Find any missing dependencies."""
-        missing = []
-        checked = set()
-
-        for plugin_id in plugin_ids:
-            manifest = self.catalog.get(plugin_id)
-            if not manifest:
-                missing.append(f"Plugin not found: {plugin_id}")
-                continue
-
-            for dep in manifest.dependencies:
-                dep_key = f"{dep.name}:{dep.version_spec}"
-                if dep_key in checked:
-                    continue
-                checked.add(dep_key)
-
-                if not self._find_dependency(dep):
-                    missing.append(f"Missing dependency: {dep.name} {dep.version_spec}")
-
-        return missing
-
-    def _topological_sort(self, plugin_ids: List[str]) -> List[str]:
-        """Perform topological sort on dependency graph."""
-        # Kahn's algorithm
-        in_degree = defaultdict(int)
-
-        # Calculate in-degrees
-        all_nodes = set(plugin_ids)
-        for node in self._dependency_graph:
-            all_nodes.add(node)
-            for dep in self._dependency_graph[node]:
-                all_nodes.add(dep)
-                in_degree[dep] += 1
-
-        # Find nodes with no dependencies
-        queue = [node for node in all_nodes if in_degree[node] == 0]
-        result = []
-
-        while queue:
-            node = queue.pop(0)
-            result.append(node)
-
-            # Remove edges from this node
-            for neighbor in self._dependency_graph.get(node, []):
-                in_degree[neighbor] -= 1
-                if in_degree[neighbor] == 0:
-                    queue.append(neighbor)
-
-        # Check for cycles
-        if len(result) != len(all_nodes):
-            raise ValueError("Circular dependency detected in plugin graph")
-
-        # Filter to only requested plugins and their dependencies
-        return [p for p in result if p in all_nodes]
 
     def get_plugin_info(self, plugin_id: str) -> Optional[Dict[str, Any]]:
         """Get detailed information about a plugin."""
@@ -309,21 +270,48 @@ class PluginCatalog:
             self.logger.warning("Failed to save cache: %s", e)
 
     def validate_experiment_plugins(self, experiment_config) -> Tuple[bool, List[str]]:
-        """
-        Validate that all plugins required by an experiment are available.
+        """Validate that all plugins required by an experiment are available.
+
+        An environment plugin is matched by its manifest's name and by the
+        catalog types that name is registered under, the type parts of its ids.
+        A test's network environment must be a network environment plugin, and
+        each execution_environment entry an execution environment plugin. A name
+        missing from the catalog is reported once for each of the two sections
+        that names it, and a name registered only under other types once for each
+        test and section that names it, with the types it has.
+
+        A service's plugin is looked up by
+        :func:`explain_unusable_service_plugin`. A name missing from the catalog
+        is reported once for each implementation type that names it. A name
+        registered only under other types, the type parts of the catalog ids
+        whose name part is the name, is reported for each service that names it,
+        by the service's ``"<test>/<service>"`` key, in the words of
+        :func:`explain_service_plugin_mismatch`: with the implementation type to
+        write when the plugin is registered under the other service type, and
+        otherwise with the types it has and a request for an IUT or tester
+        plugin.
+
+        Environment plugins are checked before services, each in the
+        configuration's order.
 
         Args:
-            experiment_config: Experiment configuration
+            experiment_config: an ExperimentConfig; its services are read through
+                get_all_services().
 
         Returns:
             Tuple of (is_valid, error_messages)
         """
         errors = []
-        required_plugins = set()
+        # (test name, plugin name, test section) of each environment plugin, in
+        # order
+        required_environments: Dict[Tuple[str, str, str], None] = {}
 
         # Load plugins if not already in catalog
         if not self.catalog:
             self.scan_plugins()
+
+        # A copy: a lookup in another thread may add a plugin to the catalog
+        catalog = dict(self.catalog)
 
         # Extract required plugins from experiment config
         for test in experiment_config.tests:
@@ -331,50 +319,67 @@ class PluginCatalog:
             if hasattr(test, "network_environment") and test.network_environment:
                 env_type = test.network_environment.type
                 if env_type:
-                    required_plugins.add((env_type, "network environment"))
+                    required_environments[
+                        (test.name, env_type, "network_environment")
+                    ] = None
 
             # Check execution environments
             if hasattr(test, "execution_environment") and test.execution_environment:
                 for exec_env in test.execution_environment:
                     if hasattr(exec_env, "type") and exec_env.type:
-                        required_plugins.add((exec_env.type, "execution environment"))
+                        required_environments[
+                            (test.name, exec_env.type, "execution_environment")
+                        ] = None
 
-            # Check services
-            if hasattr(test, "services") and test.services:
-                for _, service_config in test.services.items():
-                    if hasattr(service_config, "implementation"):
-                        impl = service_config.implementation
-                        impl_name = impl.name
-                        impl_type = impl.type if hasattr(impl, "type") else "iut"
-
-                        # Handle string or enum type
-                        impl_type_str = (
-                            impl_type if isinstance(impl_type, str) else impl_type.value
-                        )
-                        if impl_type_str.lower() == "testers":
-                            required_plugins.add((impl_name, "tester"))
-                        else:
-                            required_plugins.add((impl_name, "IUT implementation"))
+        # A catalog id is "<type>:<name>"; the type is read from the id
+        # because a manifest's type may be a PluginType or a string. A
+        # service's types are read from the ids whose name part is its plugin's
+        # name, the name service setup looks up; an environment's types are read
+        # from the ids whose manifest has its name.
+        types_by_manifest_name: Dict[str, Set[str]] = {}
+        for plugin_id, manifest in catalog.items():
+            types_by_manifest_name.setdefault(manifest.name, set()).add(
+                plugin_id.partition(":")[0]
+            )
 
         # Validate each required plugin
-        for plugin_name, plugin_desc in required_plugins:
-            # Check if plugin exists in catalog
-            plugin_found = False
-            for plugin_id, manifest in self.catalog.items():
-                if manifest.name == plugin_name:
-                    plugin_found = True
-                    break
+        reported_missing = set()
 
-            if not plugin_found:
+        def report_missing(plugin_name: str, plugin_desc: str) -> None:
+            if (plugin_name, plugin_desc) not in reported_missing:
+                reported_missing.add((plugin_name, plugin_desc))
                 errors.append(
                     f"Required {plugin_desc} plugin '{plugin_name}' not found"
                 )
 
+        for test_name, plugin_name, section in required_environments:
+            registered_types = types_by_manifest_name.get(plugin_name)
+            if not registered_types:
+                report_missing(plugin_name, section.replace("_", " "))
+                continue
+            if section not in registered_types:
+                role, kind = _ENVIRONMENT_ROLES[section], _PLUGIN_KINDS[section]
+                errors.append(
+                    f"Test '{test_name}' names '{plugin_name}' as {role} "
+                    f"({section}.type), but '{plugin_name}' is not {kind} (it is "
+                    f"registered as {_describe_types(registered_types)}): name "
+                    f"{kind} in {section}.type"
+                )
+
+        # Check services
+        for service_key, service_config in experiment_config.get_all_services().items():
+            if hasattr(service_config, "implementation"):
+                problem = explain_unusable_service_plugin(
+                    f"Service '{service_key}'", service_config.implementation, catalog
+                )
+                # The text of a missing plugin is the same for every service
+                if problem is not None and problem not in errors:
+                    errors.append(problem)
+
         return len(errors) == 0, errors
 
     def validate_plugin_dependencies(self, plugin_name: str) -> Tuple[bool, List[str]]:
-        """
-        Validate plugin dependencies.
+        """Validate plugin dependencies.
 
         Args:
             plugin_name: Name of plugin to validate

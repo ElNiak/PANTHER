@@ -67,7 +67,7 @@ class TestPartitionFields:
             # These are plugin-specific:
             "test": "quic_client_test_max",
             "build_mode": "rel-lto",
-            "iterations_per_test": 10,
+            "internal_iterations_per_test": 10,
         }
         declared, extra = partition_fields(data, ImplementationConfig)
 
@@ -82,7 +82,7 @@ class TestPartitionFields:
         # Plugin-specific fields should be in extra
         assert "test" in extra
         assert "build_mode" in extra
-        assert "iterations_per_test" in extra
+        assert "internal_iterations_per_test" in extra
 
 
 class TestWarnExtraFields:

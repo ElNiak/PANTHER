@@ -1,80 +1,41 @@
 # TODO - the template should be defined in the plugin protocols
 
+# mvfst at this commit, built with its build_helper.sh, with PANTHER's patched
+# echo sample and transport headers (file_to_change/rfc9000/) laid over it.
 version: "rfc9000"
-commit: "bb67995f2d7c0e577c2c8788313c3b580d3df9a7"
-dependencies:
-  - name: "picotls"
-    url: "https://github.com/h2o/picotls.git"
-    commit: "047c5fe20bb9ea91c1caded8977134f19681ec76"
+commit: "a34dc237104c6df3daca48afac51ca5777c5490e"
 
+# The echo sample runs both roles: -mode=server or -mode=client, rendered from
+# the service's protocol.role. Its options are gflags (-name=value); -v and
+# -stop_logging_if_full_disk are glog's.
+# -v=10 is the level the old mvfst .ini configs passed. With the echo sample's
+# logtostderr it writes every VLOG to runtime/stderr.log; lower it for long
+# runs.
 server:
-  initial_version: "00000001"
   protocol:
-    alpn:
-      param: "-a"
-      value: "hq-interop"
-    additional_parameters: "-l - -n servername -D -L"
+    additional_parameters: "-v=10"
   binary:
-    dir: "/opt/picoquic"
-    name: "./picoquicdemo"
+    dir: "/opt/mvfst/_build/build/quic/samples"
+    name: "./echo"
   network:
-    interface:
-      param: "-e"
-      value: "eth0"
+    # The address the server listens on (-host); the echo sample's own
+    # default is ::1, which no other container reaches.
+    host: "0.0.0.0"
     port: 4443
-    destination: "11.0.0.1"
-  certificates:
-    cert:
-      param: "-c"
-      file: "/opt/certs/cert.pem"
-      local_file: "config/certs/cert.pem"
-    key:
-      param: "-k"
-      file: "/opt/certs/key.pem"
-      local_file: "config/certs/key.pem"
-  ticket_file:
-    param: "-T"
-    file: "/opt/ticket/ticket.key"
-    local_file: "config/tls_keys/"
-  logging:
-    log_path: "/app/logs/artifacts/server.log"
-    err_path: "/app/logs/artifacts/server.err.log"
-    qlog:
-      param: "-q"
-      path: "/app/logs/artifacts/server.qlog"
 
+# The echo client saves its PSK ticket to $PROOTPATH/tickets/ticket_mvfst.bin
+# (EchoClient.h). For this version PANTHER sets PROOTPATH=/opt: the image makes
+# /opt/tickets, and the compose file mounts the test's output ticket/ folder
+# there (and at /opt/ticket, where picoquic's client keeps its ticket key). A
+# SOURCE_DIR in the service's environment moves PROOTPATH, and the ticket, off
+# that mount. Without a PROOTPATH the client falls back to
+# /home/user/Documents/QUIC-RFC9000/, which nothing creates.
 client:
-  initial_version: "00000001"
   protocol:
-    alpn:
-      param: "-a"
-      value: "hq-interop"
-    additional_parameters: "-l - -D -L"
+    additional_parameters: "-v=10 -stop_logging_if_full_disk"
   binary:
-    dir: "/opt/picoquic"
-    name: "./picoquicdemo"
+    dir: "/opt/mvfst/_build/build/quic/samples"
+    name: "./echo"
   network:
-    interface:
-      param: "-e"
-      value: "lo"
+    # The client connects to the service's protocol.target (-host).
     port: 4443
-    destination: "11.0.0.1"
-  certificates:
-    cert:
-      param: "-c"
-      file: "/opt/certs/cert.pem"
-      local_file: "config/certs/cert.pem"
-    key:
-      param: "-k"
-      file: "/opt/certs/key.pem"
-      local_file: "config/certs/key.pem"
-  ticket_file:
-    param: "-T"
-    file: "/opt/ticket/ticket.key"
-    local_file: "config/tls_keys/"
-  logging:
-    log_path: "/app/logs/artifacts/client.log"
-    err_path: "/app/logs/artifacts/client.err.log"
-    qlog:
-      param: "-q"
-      path: "/app/logs/artifacts/client.qlog"

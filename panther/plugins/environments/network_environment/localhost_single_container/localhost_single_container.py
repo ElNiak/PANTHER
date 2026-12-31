@@ -1,6 +1,6 @@
 """Localhost single-container network environment plugin."""
 
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 
 from panther.config.core.models.network_resolution import NetworkResolutionContext
 from panther.core.docker_builder.plugin_mixin.environment_manager_docker_mixin import (
@@ -19,14 +19,14 @@ This module provides a single container environment implementation
 that uses the base class and mixins to eliminate code duplication.
 """
 
+import logging
 import os
 import time
-from enum import Enum
 from pathlib import Path
 
-from panther.config.core.models import GlobalConfig, TestConfig
 from panther.config.core.models.environment import EnvironmentConfig
-from panther.core.events.experiment.events import ExperimentFinishedEarlyEvent
+from panther.config.core.utils.sensitive_keys import secret_bearing_names
+from panther.core.command_processor import masked_command_text
 from panther.core.observer.management.event_manager import EventManager
 from panther.core.outputs.output_environment_mixins import StandardOutputCollectorMixin
 from panther.plugins.core.plugin_decorators import register_plugin
@@ -34,25 +34,30 @@ from panther.plugins.core.structures.plugin_type import PluginType
 from panther.plugins.environments.environment_event_methods import (
     EnvironmentPluginEventMixin,
 )
-from panther.plugins.environments.execution_environment.execution_environment_interface import (
-    IExecutionEnvironment,
-)
 from panther.plugins.environments.network_environment.base_network_environment import (
     BaseNetworkEnvironment,
 )
+from panther.plugins.environments.network_environment.certificate_pair import (
+    mounts_in_the_one_container,
+)
+from panther.plugins.environments.network_environment.docker_compose.docker_compose import (
+    _export_text,
+    _names_a_shell_cannot_export,
+    _variables_as_written,
+)
+from panther.plugins.environments.network_environment.link_safe_copy import copy_folder
 from panther.plugins.environments.network_environment.mixins import (
-    ConfigurationProcessorMixin,
     ErrorHandlerMixin,
     StatusMonitorMixin,
     SubprocessExecutorMixin,
+)
+from panther.plugins.environments.network_environment.root_containers import (
+    warn_that_the_container_runs_as_root,
 )
 from panther.plugins.environments.network_environment.utils import (
     NetworkEnvironmentUtils,
 )
 from panther.plugins.services.services_interface import IServiceManager
-
-if TYPE_CHECKING:
-    from panther.plugins.plugin_manager import PluginManager
 
 
 # TODO: link these attributes to the environment config schema and the implementation
@@ -70,7 +75,6 @@ class LocalhostSingleContainerEnvironment(
     StagedDockerMixin,  # Add this for Docker operations
     SubprocessExecutorMixin,
     ErrorHandlerMixin,
-    ConfigurationProcessorMixin,
     StatusMonitorMixin,
     StandardOutputCollectorMixin,
     EnvironmentPluginEventMixin,
@@ -89,6 +93,14 @@ class LocalhostSingleContainerEnvironment(
     ideal for development workflows.
     """
 
+    # Whether this launch's outputs were copied and registered, which needs the
+    # container; the teardown removes it and collects once more after that
+    _outputs_registered = False
+    # The services reach each other on lo, which is the container's own
+    _capture_interface = "lo"
+    # The -v values of the certificate pair, for the services that read it
+    _certificate_mounts: Sequence[str] = ()
+
     def __init__(
         self,
         env_config_to_test: EnvironmentConfig,
@@ -103,6 +115,9 @@ class LocalhostSingleContainerEnvironment(
         super().__init__(
             env_config_to_test, output_dir, env_type, env_sub_type, event_manager
         )
+        # run.sh.jinja writes each environment value as Docker Compose's
+        # entrypoint does; the Dockerfile gets its values already written so
+        self.jinja_env.filters["export_text"] = _export_text
 
         # Explicitly ensure StandardOutputCollectorMixin is initialized
         # This ensures output_files dictionary is created
@@ -126,6 +141,10 @@ class LocalhostSingleContainerEnvironment(
 
         # Container process reference
         self.container_process = None
+
+        # The container's links that the collections placed: the last one may
+        # bring a file for the place of one
+        self._placed_links: Dict[str, str] = {}
 
         # Initialize network resolver for placeholder resolution
         self.network_resolver = LocalhostNetworkResolver()
@@ -157,7 +176,10 @@ class LocalhostSingleContainerEnvironment(
 
         # Truncate if too long (Docker container names have limits)
         if len(safe_name) > 50:
-            safe_name = safe_name[:50].rstrip("_")
+            # A replay's number ends its name; it stays, and the test's name is cut
+            ending = getattr(getattr(self, "test_config", None), "replay_ending", "")
+            ending = ending.replace(" ", "_")
+            safe_name = safe_name[: 50 - len(ending)].rstrip("_") + ending
 
         # Ensure it's not empty
         if not safe_name:
@@ -165,24 +187,60 @@ class LocalhostSingleContainerEnvironment(
 
         return safe_name
 
-    def prepare_environment(self) -> bool:
-        """Prepare localhost environment."""
-        # Use base implementation
-        success = super().prepare()
+    def prepare_environment(self) -> None:
+        """Prepare localhost environment.
 
-        # Mark plugin as successfully set up if preparation succeeded
-        if success:
-            self.plugin_setup = True
-            self.logger.debug(
-                "Localhost single container environment preparation completed successfully"
+        Raises:
+            RuntimeError: When a service is given the certificate pair and openssl
+                cannot be run, fails, or does not end within 30 seconds.
+            OSError: When the folder of that pair cannot be made or read.
+            Exception: What the shared preparation raises, such as an OSError for
+                a log folder that cannot be made.
+        """
+        if getattr(self.env_config_to_test, "enable_ipv6", False) is True:
+            self.logger.warning(
+                "enable_ipv6 is ignored by the localhost_single_container "
+                "environment: only docker_compose enables IPv6"
             )
+        for service in self.services_managers or []:
+            network = getattr(
+                getattr(service, "service_config_to_test", None), "network", None
+            )
+            mtu = getattr(network, "mtu", None)
+            if isinstance(mtu, int) and not isinstance(mtu, bool):
+                self.logger.warning(
+                    f"network.mtu ({mtu}) of service {service.service_name} is "
+                    "ignored by the localhost_single_container environment: "
+                    "only docker_compose sets a service MTU"
+                )
 
-        return success
+        # Use base implementation
+        super().prepare()
+
+        # Before the commands' paths are resolved and moved, and before an
+        # image is built: a pair that cannot be made ends the set-up
+        self._certificate_mounts = mounts_in_the_one_container(
+            self.services_managers,
+            self.output_dir,
+            "localhost_single_container",
+            self.logger,
+        )
+
+        # The preparation raised nothing: the plugin is set up
+        self.plugin_setup = True
+        self.logger.debug(
+            "Localhost single container environment preparation completed successfully"
+        )
 
     def generate_environment_services(
         self, paths: Dict[str, str], timestamp: str
     ) -> None:
-        """Generate run script and Dockerfile for single container."""
+        """Generate run script and Dockerfile for single container.
+
+        Raises:
+            ConfigurationException: The test declares an execution environment,
+                which this environment cannot apply.
+        """
         self.logger.info("Generating localhost single container configuration")
 
         # Ensure docker_name is set before building
@@ -192,6 +250,11 @@ class LocalhostSingleContainerEnvironment(
             self.logger.debug(
                 f"Set docker_name during generate phase: {self.docker_name}"
             )
+
+        # The run.sh this environment renders applies no execution environment:
+        # refuse a declared one before building this environment's image (the
+        # test case's prepare_services has already built the service images).
+        self.refuse_execution_environments()
 
         # Step 1: Build base service image using mixin
         base_image_tag = self.build_base_service_image(self.plugin_manager)
@@ -246,9 +309,12 @@ class LocalhostSingleContainerEnvironment(
                 if hasattr(service, "finalize_commands")
                 else service.run_cmd
             )
-            self.logger.debug(
-                f"Service {service.service_name} commands before network resolution: {finalized_commands}"
-            )
+            if self.logger.isEnabledFor(logging.DEBUG):
+                self.logger.debug(
+                    "Service %s commands before network resolution: %s",
+                    service.service_name,
+                    masked_command_text(finalized_commands),
+                )
 
             # Apply network resolution to commands
             if isinstance(finalized_commands, dict):
@@ -273,9 +339,12 @@ class LocalhostSingleContainerEnvironment(
                 service.run_cmd = resolved_commands.get("main", finalized_commands)
 
             services_with_resolved_commands.append(service)
-            self.logger.debug(
-                f"Service {service.service_name} commands after network resolution: {service.run_cmd}"
-            )
+            if self.logger.isEnabledFor(logging.DEBUG):
+                self.logger.debug(
+                    "Service %s commands after network resolution: %s",
+                    service.service_name,
+                    masked_command_text(service.run_cmd),
+                )
 
         # Collect service output patterns
         services_with_outputs = []
@@ -306,6 +375,26 @@ class LocalhostSingleContainerEnvironment(
 
             services_with_outputs.append(service_data)
 
+        # The environment names of each service that neither script can export
+        unexportable_names = {
+            service.service_name: _names_a_shell_cannot_export(
+                service,
+                self._run_environment(service),
+                self.logger,
+                left_out_by="run.sh",
+                of_its_own=", and so does the build of the image",
+            )
+            for service in services_with_resolved_commands
+        }
+
+        # run.sh traces its exports, so the copies of the container's log hide the
+        # variables that take in a secret from another one
+        for service in services_with_resolved_commands:
+            commands = service.run_cmd if isinstance(service.run_cmd, dict) else {}
+            self.secret_bearing = self.secret_bearing | secret_bearing_names(
+                _variables_as_written(service, self._run_environment(service), commands)
+            )
+
         # Step 3: Generate run.sh script with proper parameters
         self.generate_from_template(
             template_name="run.sh.jinja",
@@ -316,8 +405,9 @@ class LocalhostSingleContainerEnvironment(
             additional_param={
                 "container_name": self.docker_name,
                 "services": services_with_resolved_commands,
-                "services_with_outputs": services_with_outputs,
             },
+            services_with_outputs=services_with_outputs,
+            unexportable_names=unexportable_names,
         )
 
         # Make run script executable
@@ -335,6 +425,16 @@ class LocalhostSingleContainerEnvironment(
                 "services": services_with_resolved_commands,
                 "service_images": service_images,  # Add mapping for FROM instructions
             },
+            build_exports={
+                service.service_name: {
+                    key: _export_text(value)
+                    for key, value in (
+                        getattr(service, "environments", None) or {}
+                    ).items()
+                    if key not in unexportable_names[service.service_name]
+                }
+                for service in services_with_resolved_commands
+            },
         )
 
         # Step 5: Verify Dockerfile was generated correctly
@@ -345,30 +445,28 @@ class LocalhostSingleContainerEnvironment(
                 "Generated Dockerfile is invalid (empty FROM instructions)"
             )
 
-        # Step 6: Build final environment image using mixin
-        if self.global_config.docker.force_build_docker_image:
-            # Store the image name we're building
-            self._final_docker_name = self.docker_name
-            self.build_environment_image(
-                dockerfile_path=self.rendered_services_network_docker_file_path,
-                image_name=f"{self.docker_name}:latest",
-            )
-            self.logger.info(f"Built Docker image with name: {self.docker_name}:latest")
+        # Step 6: Build final environment image using mixin. It holds this test's
+        # compiled files and the teardown removes it, so each test builds its own
+        # Store the image name we're building
+        self._final_docker_name = self.docker_name
+        self.build_environment_image(
+            dockerfile_path=self.rendered_services_network_docker_file_path,
+            image_name=f"{self.docker_name}:latest",
+        )
+        self.logger.info(f"Built Docker image with name: {self.docker_name}:latest")
 
         self.logger.info("Generated localhost configuration files successfully")
 
-    # Remove generate_base_image as it's now handled by the mixin's build_base_service_image
-
-    def _get_docker_run_user_args(self) -> List[str]:
-        """Get user arguments for docker run command."""
-        user_config = self._get_user_mapping_config()
-        if user_config:
-            return ["--user", user_config]
-        return []
+    @staticmethod
+    def _run_environment(service: IServiceManager) -> Dict[str, str]:
+        """Return the environment of a service's run command, empty for none."""
+        commands = service.run_cmd if isinstance(service.run_cmd, dict) else {}
+        return (commands.get("run_cmd") or {}).get("environment") or {}
 
     def launch_environment_services(self) -> None:
         """Launch single container with all services."""
         self.logger.info("Launching localhost single container")
+        self._outputs_registered = False
 
         # Use the same docker name that was used during build
         if hasattr(self, "_final_docker_name") and self._final_docker_name:
@@ -381,26 +479,34 @@ class LocalhostSingleContainerEnvironment(
         volumes = [
             f"{self.output_dir.absolute()}:/output",
             f"{self.log_dirs.absolute()}:/logs",
+            *self._certificate_mounts,
         ]
 
-        # Collect all port mappings from services
-        ports = []
-        for service in self.services_managers:
-            if hasattr(service, "ports"):
-                ports.extend(service.ports)
+        # A mapping would only take a port of the computer, or stop the test
+        # when another program has it
+        ports = [
+            f"{service.service_name} ({', '.join(service.ports)})"
+            for service in self.services_managers
+            if getattr(service, "ports", None)
+        ]
+        if ports:
+            self.logger.info(
+                "Localhost publishes no port on this computer: these ports have "
+                "no effect: %s",
+                ", ".join(ports),
+            )
 
-        # Get user mapping configuration
-        user_config = self._get_user_mapping_config()
+        warn_that_the_container_runs_as_root(
+            self._get_user_mapping_config(), "Localhost", self.logger
+        )
 
-        # Use the mixin's method to generate docker run command
+        # No network is named: the container gets one of its own, so its lo
+        # carries no packets of the computer's other programs
         docker_run_cmd = self.get_environment_docker_run_command(
             image_name=f"{self.docker_name}:latest",
             container_name=self.docker_name,
             command="/output/run.sh",
             volumes=volumes,
-            ports=ports,
-            network="host",
-            user=user_config,
             detach=True,
             remove=False,  # Don't auto-remove so we can collect logs
         )
@@ -411,9 +517,7 @@ class LocalhostSingleContainerEnvironment(
             log_prefix="docker_run",
         )
 
-        user_info = self._get_user_mapping_config()
-        user_desc = f" (user: {user_info})" if user_info else " (user: root)"
-        self.logger.info(f"Container started: {self.docker_name}{user_desc}")
+        self.logger.info(f"Container started: {self.docker_name} (user: root)")
 
     def deploy_services(self) -> bool:
         """Deploy and monitor services in container with optional non-blocking monitoring."""
@@ -544,8 +648,23 @@ class LocalhostSingleContainerEnvironment(
         service_dir = Path(self.output_dir) / "logs" / service_name
         return service_dir
 
+    def collect_outputs(self) -> Dict[str, str]:
+        """Collect the test's outputs once its wait is over.
+
+        The first call copies them out of the container, since the grading comes
+        before the teardown. A later call, as the teardown's once the container
+        is removed, collects what was copied.
+
+        Returns:
+            Dictionary mapping output type to file path
+        """
+        if not self._outputs_registered:
+            self._perform_final_output_registration()
+        return super().collect_outputs()
+
     def _perform_final_output_registration(self) -> None:
-        """Perform final output registration while container is still running."""
+        """Copy the outputs out of the container and register them."""
+        self._outputs_registered = True
         self.logger.info(
             "Performing final output registration for localhost container..."
         )
@@ -569,37 +688,38 @@ class LocalhostSingleContainerEnvironment(
         self._log_actual_output_files()
 
     def _copy_container_outputs_to_host(self) -> None:
-        """Copy any remaining outputs from container to host directories."""
+        """Copy any remaining outputs from container to host directories.
+
+        The container has the host's folders mounted and can leave links there:
+        an output whose place is a link, or lies below one, is not copied, and
+        a WARNING names it.
+        """
         if not hasattr(self, "services_managers"):
             return
 
         self.logger.debug("Copying final outputs from localhost container to host...")
 
-        for service_manager in self.services_managers:
-            service_name = getattr(service_manager, "service_name", "unknown")
+        try:
+            # /app/logs holds one folder per service, as the host's logs folder does
+            result = copy_folder(
+                lambda command: self.execute_command(
+                    command=command, timeout=30, log_prefix="copy_outputs", check=False
+                ),
+                self.docker_name,
+                "/app/logs",
+                Path(self.output_dir),
+                "logs",
+                self.logger,
+                self._placed_links,
+            )
 
-            # Copy any files that might not have been mounted correctly
-            copy_cmd = [
-                "docker",
-                "cp",
-                f"{self.docker_name}:/app/logs/.",
-                f"{self.output_dir}/logs/{service_name}/",
-            ]
+            if result.returncode == 0:
+                self.logger.debug("Successfully copied the container's outputs")
+            else:
+                self.logger.debug("No additional outputs to copy")
 
-            try:
-                result = self.execute_command(
-                    command=copy_cmd, timeout=30, log_prefix="copy_outputs", check=False
-                )
-
-                if result.returncode == 0:
-                    self.logger.debug(f"Successfully copied outputs for {service_name}")
-                else:
-                    self.logger.debug(
-                        f"No additional outputs to copy for {service_name}"
-                    )
-
-            except Exception as e:
-                self.logger.debug(f"Could not copy outputs for {service_name}: {e}")
+        except Exception as e:
+            self.logger.debug(f"Could not copy the container's outputs: {e}")
 
     def _log_actual_output_files(self) -> None:
         """Log what output files actually exist on the host."""
@@ -794,20 +914,7 @@ class LocalhostSingleContainerEnvironment(
             # Populate service network information
             self.network_resolver.populate_service_network_info(context)
 
-            # Resolve placeholders in each command phase
-            resolved_commands = {}
-            for phase, command_list in commands.items():
-                resolved_commands[phase] = []
-
-                for command in command_list:
-                    if isinstance(command, str):
-                        resolved_command = self._resolve_placeholders_in_command(
-                            command, context
-                        )
-                        resolved_commands[phase].append(resolved_command)
-                    else:
-                        # Non-string commands pass through unchanged
-                        resolved_commands[phase].append(command)
+            resolved_commands = self._resolve_placeholders_in_phases(commands, context)
 
             self.logger.debug(
                 f"Resolved network placeholders for localhost service {service.service_name}"
@@ -849,14 +956,18 @@ class LocalhostSingleContainerEnvironment(
                 placeholder, value = result.to_substitution_pair()
                 resolved_command = resolved_command.replace(placeholder, value)
 
-            self.logger.debug(
-                f"Resolved localhost command: {command} -> {resolved_command}"
-            )
+            if self.logger.isEnabledFor(logging.DEBUG):
+                self.logger.debug(
+                    "Resolved localhost command: %s -> %s",
+                    masked_command_text(command),
+                    masked_command_text(resolved_command),
+                )
             return resolved_command
 
         except Exception as e:
             self.logger.warning(
-                f"Failed to resolve placeholders in command '{command}': {e}"
+                "Failed to resolve placeholders in command "
+                f"'{masked_command_text(command)}': {e}"
             )
             return command
 

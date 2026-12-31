@@ -21,8 +21,16 @@ import logging
 from typing import Any, Dict, List, Union
 
 from panther.core.command_processor.core.interfaces import ICommandProcessor
-from panther.core.command_processor.models.shell_command import ShellCommand
-from panther.core.command_processor.utils.shell_utils import combine_shell_constructs
+from panther.core.command_processor.core.validator import CommandValidator
+from panther.core.command_processor.models.shell_command import (
+    CommandRefusedError,
+    ShellCommand,
+)
+from panther.core.command_processor.utils.shell_utils import (
+    combine_shell_constructs,
+    starts_function_definition,
+)
+from panther.core.command_processor.utils.summarizer import masked_command_text
 from panther.core.exceptions.error_handler_mixin import ErrorHandlerMixin
 from panther.core.exceptions.fast_fail import (
     ErrorCategory,
@@ -30,6 +38,10 @@ from panther.core.exceptions.fast_fail import (
     PantherException,
 )
 from panther.core.utils.feature_logger_mixin import get_feature_logger
+
+
+class CommandsRefusedTogetherError(CommandRefusedError):
+    """The command check refuses commands that it accepts one by one."""
 
 
 class CommandProcessor(ICommandProcessor, ErrorHandlerMixin):
@@ -61,14 +73,14 @@ class CommandProcessor(ICommandProcessor, ErrorHandlerMixin):
     """
 
     def __init__(self):
+        """Set up the processor with the command-generation feature logger."""
         super().__init__()
         self.logger = get_feature_logger(__name__, "command_generation")
 
     def process_commands(
         self, commands: Dict[str, Any], target_format: str = "generic"
     ) -> Dict[str, Any]:
-        """
-        Process a command structure into a target format.
+        """Process a command structure into a target format.
 
         Args:
             commands: Dictionary containing command structure
@@ -94,10 +106,11 @@ class CommandProcessor(ICommandProcessor, ErrorHandlerMixin):
                     if cmd_type == "pre_run_cmds" and cmds:
                         # Only show first command to reduce verbosity
                         first_cmd = cmds[0] if isinstance(cmds, list) and cmds else cmds
+                        first_cmd_text = masked_command_text(first_cmd)
                         first_cmd_preview = (
-                            str(first_cmd)[:100] + "..."
-                            if len(str(first_cmd)) > 100
-                            else str(first_cmd)
+                            first_cmd_text[:100] + "..."
+                            if len(first_cmd_text) > 100
+                            else first_cmd_text
                         )
                         self.logger.debug("pre_run_cmds preview: %s", first_cmd_preview)
 
@@ -110,6 +123,7 @@ class CommandProcessor(ICommandProcessor, ErrorHandlerMixin):
                     self.logger.debug("Processing '%s' commands", cmd_type)
                     processed_commands[cmd_type] = self.process_command_list(cmds)
 
+            self._validate_together(processed_commands)
             return processed_commands
 
         except Exception as e:
@@ -120,16 +134,38 @@ class CommandProcessor(ICommandProcessor, ErrorHandlerMixin):
                 severity=ErrorSeverity.HIGH,
                 category=ErrorCategory.COMMAND_EXECUTION,
                 additional_context={
-                    "commands": commands,
+                    "commands": masked_command_text(commands),
                     "target_format": target_format,
                 },
             )
             # Re-raise to maintain existing behavior
             raise
 
-    def _log_processing_summary(self, commands: Dict[str, Any]) -> None:
+    def _validate_together(self, processed: Dict[str, Any]) -> None:
+        """Refuse commands of one container that run a dangerous one together.
+
+        Args:
+            processed: The processed commands of every phase.
+
+        Raises:
+            CommandsRefusedTogetherError: The command check refuses them. It
+                holds the command that names what another one runs.
         """
-        Log a concise summary of command processing instead of verbose details.
+        run = processed.get("run_cmd") or {}
+        words = [run.get(key) or "" for key in ("command_binary", "command_args")]
+        phases = [listed for key, listed in processed.items() if key != "run_cmd"]
+        result, command = CommandValidator().validate_together(
+            [command["command"] for listed in phases for command in listed],
+            " ".join(words).strip(),
+        )
+        if not result.is_valid:
+            errors = "\n".join(f"  - {error}" for error in result.errors)
+            raise CommandsRefusedTogetherError(
+                f"Command validation failed:\n{errors}", command
+            )
+
+    def _log_processing_summary(self, commands: Dict[str, Any]) -> None:
+        """Log a concise summary of command processing instead of verbose details.
 
         Args:
             commands: Dictionary containing command structure
@@ -170,8 +206,7 @@ class CommandProcessor(ICommandProcessor, ErrorHandlerMixin):
         self.logger.info(summary)
 
     def _process_run_cmd(self, run_cmd: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Process the special run_cmd structure.
+        """Process the special run_cmd structure.
 
         Args:
             run_cmd: The run_cmd dictionary
@@ -225,8 +260,7 @@ class CommandProcessor(ICommandProcessor, ErrorHandlerMixin):
     def process_command_list(
         self, commands: List[Any], detect_properties: bool = True
     ) -> List[Dict[str, Any]]:
-        """
-        Process a list of commands into a structured format.
+        """Process a list of commands into a structured format.
 
         Args:
             commands: List of commands to process
@@ -243,7 +277,6 @@ class CommandProcessor(ICommandProcessor, ErrorHandlerMixin):
         if not valid_cmds:
             return []
 
-        # Combine shell constructs
         combined_cmds = combine_shell_constructs(valid_cmds) or valid_cmds
 
         # Process each command in the combined list
@@ -297,8 +330,7 @@ class CommandProcessor(ICommandProcessor, ErrorHandlerMixin):
     def _validate_and_convert_commands(
         self, commands: List[Any]
     ) -> List[Union[ShellCommand, str]]:
-        """
-        Validate and convert commands to ShellCommand objects.
+        """Validate and convert commands to ShellCommand objects.
 
         Args:
             commands: List of commands to validate and convert
@@ -319,8 +351,7 @@ class CommandProcessor(ICommandProcessor, ErrorHandlerMixin):
         return valid_cmds
 
     def detect_command_properties(self, command: str) -> Dict[str, bool]:
-        """
-        Detect properties of a command string.
+        """Detect properties of a command string.
 
         Args:
             command: Command string to analyze
@@ -339,29 +370,8 @@ class CommandProcessor(ICommandProcessor, ErrorHandlerMixin):
             properties["is_multiline"] = True
             first_line = command.split("\n")[0].strip().lower()
 
-            # Check for function definition patterns
-            if (
-                "() {" in command or "(){" in command or "function " in command.lower()
-            ) and "}" in command:
-                properties["is_function_definition"] = True
-            # Check for explicit function definition syntax
-            elif first_line.startswith("function ") and (
-                first_line.endswith("{") or "{" in first_line
-            ):
-                properties["is_function_definition"] = True
-            # Check for name() { syntax
-            elif (
-                "(" in first_line
-                and ")" in first_line
-                and (
-                    first_line.endswith("{")
-                    or (
-                        len(command.split("\n")) > 1
-                        and command.split("\n")[1].strip() == "{"
-                    )
-                    or "{" in command.split("\n")[0]
-                )
-            ):
+            # Check for a function header on the first line and its body's brace
+            if starts_function_definition(command) and "{" in command:
                 properties["is_function_definition"] = True
 
             # Check for control structures
@@ -376,8 +386,7 @@ class CommandProcessor(ICommandProcessor, ErrorHandlerMixin):
         return properties
 
     def _validate_command_structure(self, commands: Dict[str, Any]) -> None:
-        """
-        Validate command structure before processing.
+        """Validate command structure before processing.
 
         Args:
             commands: Dictionary containing command structure

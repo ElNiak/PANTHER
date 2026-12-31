@@ -13,7 +13,6 @@ import json
 import pytest
 
 
-@pytest.mark.integration
 class TestIvyLspRuntime:
     """Tests for basic ivy-lsp connectivity via the MCP server."""
 

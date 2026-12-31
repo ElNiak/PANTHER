@@ -1,26 +1,25 @@
-"""
-Functional tests for Docker image failure scenarios.
+"""Functional tests for Docker image failure scenarios.
 
 This module tests specific failure patterns that occur in PANTHER when Docker images
 don't exist, including the exact error "unknown (ceacda77-b5b4-56d6-a95f-ec764bb37357)".
 """
 
-import json
-import tempfile
-import time
+import os
 import uuid
-from dataclasses import asdict
-from pathlib import Path
-from unittest.mock import MagicMock, Mock, call, patch
+from unittest.mock import Mock
 
 import pytest
 
+from panther.plugins.environments.network_environment.mixins.subprocess_executor import (  # noqa: E501
+    SubprocessExecutorMixin,
+)
+
 # Test imports with fallback to mocks
 try:
-    import docker
+    import docker  # noqa: F401
     from docker.errors import DockerException, NotFound
 
-    from panther.core.docker_builder.docker_builder import DockerBuilder
+    from panther.core.docker_builder.docker_builder import DockerBuilder  # noqa: F401
     from panther.core.exceptions.fast_fail import DockerComposeException
 
     DOCKER_SYSTEM_AVAILABLE = True
@@ -38,22 +37,37 @@ except ImportError:
         pass
 
 
-pytestmark = [pytest.mark.functional, pytest.mark.docker_failures]
+pytestmark = [pytest.mark.docker_failures]
+
+
+@pytest.fixture
+def failing_docker(tmp_path, monkeypatch):
+    """Give the environments' executor over a ``docker`` that finds no image."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "docker").write_text(
+        "#!/bin/sh\necho 'Unable to find image locally' >&2\nexit 1\n"
+    )
+    (bin_dir / "docker").chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir), prepend=os.pathsep)
+    executor = SubprocessExecutorMixin()
+    executor.logger = Mock()
+
+    def run(command):
+        return executor.execute_with_logging(
+            command, str(tmp_path / "stdout.log"), str(tmp_path / "stderr.log")
+        )
+
+    return run
 
 
 class TestSpecificDockerImageFailures:
     """Test specific Docker image failure scenarios that occur in production."""
 
-    def test_unknown_uuid_image_error_exact_reproduction(self):
-        """Test exact reproduction of: unknown (ceacda77-b5b4-56d6-a95f-ec764bb37357)."""
+    def test_unknown_uuid_image_error_exact_reproduction(self, failing_docker):
+        """Test exact error: unknown (ceacda77-b5b4-56d6-a95f-ec764bb37357)."""
         # This is the exact error from the user's problem
         problematic_image = "unknown:ceacda77-b5b4-56d6-a95f-ec764bb37357"
-
-        # Mock Docker operations that would encounter this
-        mock_executor = Mock()
-        mock_executor.execute_with_logging.side_effect = DockerComposeException(
-            "Docker command failed with return code 1"
-        )
 
         # This represents the problematic Docker run command
         docker_run_cmd = [
@@ -67,11 +81,12 @@ class TestSpecificDockerImageFailures:
         # Should fail at runtime (current behavior)
         with pytest.raises(
             DockerComposeException, match="Docker command failed with return code 1"
-        ):
-            mock_executor.execute_with_logging(docker_run_cmd)
+        ) as raised:
+            failing_docker(docker_run_cmd)
 
         # This demonstrates the current failure point
-        mock_executor.execute_with_logging.assert_called_with(docker_run_cmd)
+        assert raised.value.context["command"] == " ".join(docker_run_cmd)
+        assert "Unable to find image" in raised.value.context["stderr"]
 
     def test_uuid_like_image_patterns(self):
         """Test various UUID-like image patterns that can cause issues."""
@@ -97,7 +112,7 @@ class TestSpecificDockerImageFailures:
                     raise RuntimeError(f"Image {pattern} not found")
 
     def test_build_process_creates_intermediate_images(self):
-        """Test scenario where build process creates intermediate images that aren't properly tagged."""
+        """Test a build that leaves intermediate images without a proper tag."""
         service_name = "test-service"
         final_tag = f"{service_name}:latest"
         intermediate_id = "sha256:" + "b" * 64  # Intermediate image ID
@@ -211,14 +226,14 @@ class TestDeploymentFailureScenarios:
         yield MockDeploymentEnvironment()
 
     def test_deployment_fails_at_runtime_without_validation(
-        self, mock_deployment_environment
+        self, mock_deployment_environment, failing_docker
     ):
         """Test current behavior where deployment fails at runtime."""
         missing_image = "missing-service:latest"
 
-        # Configure Docker executor to fail (simulating real Docker behavior)
+        # Run the command by the real executor, over a docker that fails
         mock_deployment_environment.docker_executor.execute_with_logging.side_effect = (
-            DockerComposeException("Docker command failed with return code 1")
+            failing_docker
         )
 
         # Current behavior - fails at runtime
@@ -227,7 +242,7 @@ class TestDeploymentFailureScenarios:
 
         # This represents the current failure point
         expected_cmd = ["docker", "run", "--name", "deployment-service", missing_image]
-        mock_deployment_environment.docker_executor.execute_with_logging.assert_called_with(
+        mock_deployment_environment.docker_executor.execute_with_logging.assert_called_with(  # noqa: E501
             expected_cmd
         )
 
@@ -246,7 +261,7 @@ class TestDeploymentFailureScenarios:
             )
 
         # Docker executor should not be called
-        mock_deployment_environment.docker_executor.execute_with_logging.assert_not_called()
+        mock_deployment_environment.docker_executor.execute_with_logging.assert_not_called()  # noqa: E501
 
         # Validation should have been called
         mock_builder.image_exists.assert_called_with(missing_image)
@@ -260,7 +275,7 @@ class TestDeploymentFailureScenarios:
         # Mock Docker builder and executor
         mock_builder = Mock()
         mock_builder.image_exists.return_value = True
-        mock_deployment_environment.docker_executor.execute_with_logging.return_value = (
+        mock_deployment_environment.docker_executor.execute_with_logging.return_value = (  # noqa: E501
             True
         )
 
@@ -273,7 +288,7 @@ class TestDeploymentFailureScenarios:
         # Both validation and execution should be called
         mock_builder.image_exists.assert_called_with(existing_image)
         expected_cmd = ["docker", "run", "--name", "deployment-service", existing_image]
-        mock_deployment_environment.docker_executor.execute_with_logging.assert_called_with(
+        mock_deployment_environment.docker_executor.execute_with_logging.assert_called_with(  # noqa: E501
             expected_cmd
         )
 
@@ -295,12 +310,11 @@ class TestServiceLifecycleFailureScenarios:
 
         def generate_image_name(config):
             # Simulate image name generation that might not match built images
-            base_name = f"{config['service_name']}-{config['protocol']}-{config['implementation']}"
+            base_name = f"{config['service_name']}-{config['protocol']}-{config['implementation']}"  # noqa: E501
             return f"{base_name}:latest"
 
         mock_generator.generate_image_name.side_effect = generate_image_name
 
-        # Generated image name
         generated_image = mock_generator.generate_image_name(service_config)
         assert generated_image == "problematic-service-quic-picoquic:latest"
 
@@ -325,7 +339,6 @@ class TestServiceLifecycleFailureScenarios:
             "monitoring": "custom-monitor:latest",  # This one might be missing
         }
 
-        # Mock validator
         mock_validator = Mock()
 
         def validate_image_exists(image_name):
@@ -391,7 +404,6 @@ class TestRecoveryAndDiagnosticScenarios:
 
         mock_diagnostics.collect_diagnostics.side_effect = collect_image_diagnostics
 
-        # Collect diagnostics
         diag_info = mock_diagnostics.collect_diagnostics(missing_image)
 
         assert diag_info["image_name"] == missing_image
@@ -412,33 +424,23 @@ class TestRecoveryAndDiagnosticScenarios:
             recovery_attempts = []
 
             # Strategy 1: Try to pull from registry
-            try:
-                # mock_docker_client.images.pull(image_name)
-                recovery_attempts.append(
-                    ("pull_from_registry", False, "Image not found in registry")
-                )
-            except:
-                pass
+            recovery_attempts.append(
+                ("pull_from_registry", False, "Image not found in registry")
+            )
 
             # Strategy 2: Try to rebuild from source
-            try:
-                # Mock rebuild attempt
-                recovery_attempts.append(
-                    ("rebuild_from_source", False, "Dockerfile not found")
-                )
-            except:
-                pass
+            # Mock rebuild attempt
+            recovery_attempts.append(
+                ("rebuild_from_source", False, "Dockerfile not found")
+            )
 
             # Strategy 3: Look for alternative tags
-            try:
-                alternative_tags = ["recovery-service:dev", "recovery-service:v1"]
-                for alt_tag in alternative_tags:
-                    # Mock checking alternative
-                    recovery_attempts.append(
-                        ("try_alternative", False, f"Alternative {alt_tag} not found")
-                    )
-            except:
-                pass
+            alternative_tags = ["recovery-service:dev", "recovery-service:v1"]
+            for alt_tag in alternative_tags:
+                # Mock checking alternative
+                recovery_attempts.append(
+                    ("try_alternative", False, f"Alternative {alt_tag} not found")
+                )
 
             return {
                 "image_name": image_name,
@@ -449,7 +451,6 @@ class TestRecoveryAndDiagnosticScenarios:
 
         mock_recovery.attempt_recovery.side_effect = attempt_recovery
 
-        # Attempt recovery
         recovery_result = mock_recovery.attempt_recovery(missing_image)
 
         assert recovery_result["image_name"] == missing_image

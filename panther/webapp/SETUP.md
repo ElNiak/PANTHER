@@ -16,7 +16,7 @@ How to get the webapp running locally for development. This is a companion to
 
 ```bash
 # 1. Clone the repo (if you have not already)
-git clone https://github.com/ElNiak/PANTHER.git
+git clone --recurse-submodules https://github.com/ElNiak/PANTHER.git
 cd PANTHER
 
 # 2. Create and activate a virtual environment
@@ -29,7 +29,7 @@ pip install -e ".[web,dev]"
 ```
 
 This installs:
-- `nicegui>=3.0.0` -- the UI framework
+- `nicegui>=3.7.0` -- the UI framework
 - `uvicorn[standard]` -- ASGI server (used by NiceGUI internally)
 - `websockets` -- WebSocket support
 - Plus all PANTHER core dependencies and dev tools (pytest, black, etc.)
@@ -65,9 +65,9 @@ python -c "import nicegui; print(nicegui.__version__)"   # Should print 3.x
 # 3. Check PydanticForm works with PANTHER models
 python -c "from panther.webapp.components.forms.pydantic_form import PydanticForm; print('PydanticForm OK')"
 
-# 4. Start the server and check all 6 pages load
+# 4. Start the server and check all 7 pages load
 panther web --reload
-# Navigate to: /, /config, /topology, /experiments, /results, /plugins
+# Navigate to: /, /config, /topology, /experiments, /results, /plugins, /my-page
 ```
 
 ## How NiceGUI Development Works
@@ -123,8 +123,8 @@ panther/webapp/
             progress_bar.py
             error_boundary.py
             notifications.py
-        topology/           # Topology editor (student landing zone).
-            topology_editor.py
+        topology/           # Topology view of a config.
+            topology_renderer.py  # ECharts graph of services and their targets.
     infra/                  # Cross-cutting infrastructure.
         web_observer.py     # PANTHER event bridge to NiceGUI UI callbacks.
     services/               # Business logic. Thin wrappers around PANTHER core.
@@ -142,7 +142,7 @@ Core PANTHER files you will read but rarely edit:
 ```
 panther/config/core/models/     # Pydantic config models (GlobalConfig, TestConfig, etc.)
 panther/core/experiment_manager.py          # Central experiment orchestrator
-panther/core/observer/impl/gui_observer.py  # Base class for WebObserver
+panther/core/observer/base/observer_interface.py  # IObserver, which WebObserver implements
 panther/core/observer/management/event_manager.py  # Event pub/sub
 panther/core/reporting/status_collector.py  # ExperimentSummary, TestResult, ServiceHealthSummary
 panther/plugins/plugin_manager.py           # Plugin discovery
@@ -151,7 +151,6 @@ panther/plugins/plugin_manager.py           # Plugin discovery
 Docs (your planning references):
 
 ```
-panther/webapp/TASKS.md          # Week-by-week plan with code and thesis tasks
 panther/webapp/ARCHITECTURE.md   # Design decisions, integration patterns, scope
 panther/webapp/GETTING_STARTED.md # First-day walkthrough
 ```

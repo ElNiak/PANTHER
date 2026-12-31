@@ -1,3 +1,5 @@
+"""A mixin that keeps a network environment's configuration and artifacts."""
+
 import shutil
 from pathlib import Path
 from typing import Any, Dict, List
@@ -6,18 +8,21 @@ from panther.plugins.environments.environment_plugin_mixin import EnvironmentPlu
 
 
 class NetworkEnvironmentMixin(EnvironmentPluginMixin):
-    """
-    Specialized mixin for network environment plugins.
-    """
+    """Specialized mixin for network environment plugins."""
 
     def __init__(self, *args, **kwargs):
+        """Start with an empty network configuration and no deployment artifacts.
+
+        Args:
+            *args (Any): Positional arguments for the next class in the MRO.
+            **kwargs (Any): Keyword arguments for the next class in the MRO.
+        """
         super().__init__(*args, **kwargs)
         self._network_config = {}
         self._deployment_artifacts = []
 
     def setup_network_environment(self, network_config: Dict[str, Any]) -> None:
-        """
-        Set up network environment with network configuration.
+        """Set up network environment with network configuration.
 
         Args:
             network_config: Network configuration parameters
@@ -38,8 +43,7 @@ class NetworkEnvironmentMixin(EnvironmentPluginMixin):
     def add_deployment_artifact(
         self, artifact_path: str, artifact_type: str = "file"
     ) -> None:
-        """
-        Add a deployment artifact for tracking.
+        """Add a deployment artifact for tracking.
 
         Args:
             artifact_path: Path to the artifact

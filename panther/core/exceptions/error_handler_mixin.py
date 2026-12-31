@@ -5,7 +5,6 @@ reducing duplication of error handling and logging logic.
 """
 
 import logging
-from functools import wraps
 from typing import Any, Callable, Dict, List, Optional, Tuple, Type
 
 from panther.core.exceptions.fast_fail import (
@@ -66,6 +65,15 @@ class ErrorHandlerMixin:
             additional_context: Additional context for logging/events
             severity: Override severity level for non-PantherException errors
             category: Override category for non-PantherException errors
+
+        Raises:
+            PantherException: If reraise is set, fast-fail is on and the error is
+                critical; its event is sent first when emit_event is set. Another
+                exception given as critical is raised wrapped in one
+            Exception: The original error, if reraise is set, fast-fail is on and
+                the error is HIGH or sets off an error cascade; whatever printing
+                the error raises; or whatever a failed send of the event raises,
+                unless a critical error is being raised
         """
         # Build error message
         error_msg = f"Failed to {operation}: {type(error).__name__}: {str(error)}"
@@ -90,10 +98,9 @@ class ErrorHandlerMixin:
                 message=str(error),
                 severity=severity,
                 category=category,
-                context={
-                    "operation": operation,
-                    "additional_context": additional_context or {},
-                },
+                context=self.create_error_context(
+                    operation, additional_context=additional_context or {}
+                ),
             )
         else:
             panther_error = error
@@ -102,21 +109,73 @@ class ErrorHandlerMixin:
                 panther_error.context["operation"] = operation
 
         # Use FastFailHandler to determine if we should continue
-        should_continue = self.fast_fail_handler.handle_error(
-            panther_error, raise_on_critical=reraise
-        )
+        try:
+            should_continue = self.fast_fail_handler.handle_error(
+                panther_error, raise_on_critical=reraise
+            )
+        except PantherException:
+            # The critical error sends its event too, before it reaches the
+            # caller; it reaches the caller even when that event cannot be sent
+            if emit_event:
+                try:
+                    self._emit_handled_error(
+                        error, panther_error, error_msg, operation, additional_context
+                    )
+                except Exception:
+                    self.logger.error(
+                        "Could not send the event of a critical error", exc_info=True
+                    )
+            raise
 
         # Emit error event if requested
-        if emit_event and hasattr(self, "event_emitter") and self.event_emitter:
+        if emit_event:
+            self._emit_handled_error(
+                error, panther_error, error_msg, operation, additional_context
+            )
+
+        # Re-raise if requested and not handled by fast-fail
+        if reraise and not should_continue:
+            raise error
+
+    def _emit_handled_error(
+        self,
+        error: Exception,
+        panther_error: PantherException,
+        error_msg: str,
+        operation: str,
+        additional_context: Optional[Dict[str, Any]],
+    ) -> None:
+        """Send a handled error's event through the owner's event emitter, if any.
+
+        Args:
+            error: The exception that was handled
+            panther_error: The exception itself, or the one that wraps it
+            error_msg: The event's message
+            operation: Description of the operation that failed
+            additional_context: Additional context for the event's details
+        """
+        if hasattr(self, "event_emitter") and self.event_emitter:
             # If the object has an event emitter, use it to emit error events
             # Use the correct method name for service event emitter
             if hasattr(self.event_emitter, "emit_service_error"):
+                # A service manager names its errors as it names its other
+                # lifecycle events; any other owner uses its service name
+                if hasattr(self, "_get_service_id") and hasattr(
+                    self, "_get_service_identifier"
+                ):
+                    service_id = self._get_service_id()
+                    service_name = self._get_service_identifier()
+                else:
+                    service_name = getattr(
+                        self, "service_name", self.__class__.__name__
+                    )
+                    service_id = service_name
                 self.event_emitter.emit_service_error(
-                    service_id=getattr(self, "service_name", self.__class__.__name__),
-                    service_name=getattr(self, "service_name", self.__class__.__name__),
+                    service_id=service_id,
+                    service_name=service_name,
                     error_type=type(error).__name__,
                     error_message=error_msg,
-                    details={
+                    error_details={
                         "operation": operation,
                         "error": str(error),
                         "additional_context": additional_context or {},
@@ -137,112 +196,6 @@ class ErrorHandlerMixin:
                         "category": panther_error.category.value,
                     },
                 )
-
-        # Re-raise if requested and not handled by fast-fail
-        if reraise and not should_continue:
-            raise error
-
-    def safe_execute(
-        self,
-        operation: Callable,
-        operation_name: str,
-        default_return: Any = None,
-        error_return: Any = None,
-        allowed_exceptions: Optional[Tuple[Type[Exception], ...]] = None,
-        emit_event: bool = True,
-        severity: Optional[ErrorSeverity] = None,
-        category: Optional[ErrorCategory] = None,
-        **kwargs,
-    ) -> Any:
-        """Safely execute an operation with error handling.
-
-        Args:
-            operation: The callable to execute
-            operation_name: Name of the operation for logging
-            default_return: Default return value if operation succeeds
-            error_return: Return value if operation fails
-            allowed_exceptions: Tuple of exceptions to catch (default: Exception)
-            emit_event: Whether to emit error events
-            severity: Error severity for fast-fail handling
-            category: Error category for fast-fail handling
-            **kwargs: Arguments to pass to the operation
-
-        Returns:
-            Result of operation or error_return on failure
-        """
-        allowed_exceptions = allowed_exceptions or (Exception,)
-
-        try:
-            result = operation(**kwargs)
-            return result if result is not None else default_return
-        except allowed_exceptions as e:
-            self.handle_error(
-                e,
-                operation_name,
-                reraise=False,
-                emit_event=emit_event,
-                severity=severity,
-                category=category,
-            )
-            return error_return
-
-    def with_error_handling(
-        self,
-        operation_name: Optional[str] = None,
-        reraise: bool = True,
-        emit_event: bool = True,
-        allowed_exceptions: Optional[Tuple[Type[Exception], ...]] = None,
-        error_return: Any = None,
-        transform_error: Optional[Type[Exception]] = None,
-        severity: Optional[ErrorSeverity] = None,
-        category: Optional[ErrorCategory] = None,
-    ):
-        """Decorator for methods with standardized error handling.
-
-        Usage:
-            @with_error_handling("initialization")
-            def initialize(self):
-                # method implementation
-
-        Args:
-            operation_name: Name of operation (defaults to method name)
-            reraise: Whether to re-raise exceptions
-            emit_event: Whether to emit error events
-            allowed_exceptions: Exceptions to catch
-            error_return: Value to return on error (if not reraising)
-            transform_error: Transform caught exception to this type
-            severity: Error severity for fast-fail handling
-            category: Error category for fast-fail handling
-        """
-        allowed_exceptions = allowed_exceptions or (Exception,)
-
-        def decorator(func):
-            @wraps(func)
-            def wrapper(*args, **kwargs):
-                op_name = operation_name or func.__name__.replace("_", " ")
-
-                try:
-                    return func(*args, **kwargs)
-                except allowed_exceptions as e:
-                    self.handle_error(
-                        e,
-                        op_name,
-                        reraise=False,
-                        emit_event=emit_event,
-                        severity=severity,
-                        category=category,
-                    )
-
-                    if transform_error:
-                        raise transform_error(f"Failed to {op_name}: {str(e)}") from e
-                    elif reraise:
-                        raise
-                    else:
-                        return error_return
-
-            return wrapper
-
-        return decorator
 
     def log_and_reraise(
         self,

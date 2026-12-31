@@ -1,5 +1,4 @@
-"""
-Base Environment Monitor for PANTHER Network Environments.
+"""Base Environment Monitor for PANTHER Network Environments.
 
 This module provides the common monitoring functionality shared across all network
 environment types (Docker Compose, Localhost, Shadow NS), eliminating 85% code duplication.
@@ -16,7 +15,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Tuple
 
 
 class ServiceHealthState(Enum):
@@ -32,8 +31,7 @@ class ServiceHealthState(Enum):
 
 
 class BaseEnvironmentMonitor(ABC):
-    """
-    Base class for environment monitoring providing common functionality.
+    """Base class for environment monitoring providing common functionality.
 
     This class eliminates duplication across BackgroundServiceMonitor,
     SingleContainerMonitor, and ShadowSimulationMonitor by providing:
@@ -51,9 +49,10 @@ class BaseEnvironmentMonitor(ABC):
     - _get_termination_details(): Environment-specific error details
     """
 
+    STATUS_LOCK_TIMEOUT_SECONDS = 1.0
+
     def __init__(self, environment, config, logger):
-        """
-        Initialize base monitor with common attributes.
+        """Initialize base monitor with common attributes.
 
         Args:
             environment: The environment instance (docker_compose_env, localhost_env, etc.)
@@ -73,8 +72,8 @@ class BaseEnvironmentMonitor(ABC):
         # Health tracking (common structure, specific content varies)
         self.failure_count = 0
         self.start_time = None
+        self._threshold_event_sent = False
 
-        # Validate configuration
         self._validate_config()
 
     def _validate_config(self):
@@ -97,8 +96,7 @@ class BaseEnvironmentMonitor(ABC):
             self.config.failure_threshold_count = 3
 
     def start_monitoring(self, *args, **kwargs):
-        """
-        Start background monitoring in a daemon thread.
+        """Start background monitoring in a daemon thread.
 
         Common implementation across all monitor types with 85% identical code.
         Subclasses can override for specific initialization needs.
@@ -114,6 +112,7 @@ class BaseEnvironmentMonitor(ABC):
         self.stop_event.clear()
         self.start_time = time.time()
         self.failure_count = 0
+        self._threshold_event_sent = False
 
         # Handle subclass-specific start parameters
         self._pre_start_setup(*args, **kwargs)
@@ -132,12 +131,18 @@ class BaseEnvironmentMonitor(ABC):
         )
 
     def stop_monitoring(self):
-        """
-        Stop background monitoring gracefully with improved cleanup.
+        """Stop background monitoring, log the monitor's status, and clean up.
 
-        Enhanced implementation with better logging and forced cleanup for hung threads.
+        A monitor whose loop already ended on its own (an early termination, a
+        tester's exit, a finished simulation) is stopped the same way: its
+        thread is joined, its status logged and the cleanup hook run. Once the
+        thread is cleared, a further call does nothing. A thread that does not
+        stop within the stop timeout is logged and left running: it was started
+        as a daemon, so it does not block process exit. A thread left running
+        after a hung stop resumes its loop if this same instance is started
+        again; PANTHER builds a new monitor per run, so no path restarts one.
         """
-        if not self.monitoring_active:
+        if not self.monitoring_active and self.monitor_thread is None:
             self.logger.debug(
                 f"Monitoring already stopped for {self._get_monitor_name()}"
             )
@@ -148,10 +153,15 @@ class BaseEnvironmentMonitor(ABC):
         self.monitoring_active = False
         self.stop_event.set()  # Signal the thread to stop
 
-        if self.monitor_thread and self.monitor_thread.is_alive():
+        if (
+            self.monitor_thread
+            and self.monitor_thread.is_alive()
+            and self.monitor_thread is not threading.current_thread()
+        ):
             self.logger.info(f"Waiting for monitoring thread to stop: {monitor_name}")
             timeout = self._get_stop_timeout()
             self.monitor_thread.join(timeout=timeout)
+            self._log_status_at_stop(monitor_name)
 
             if self.monitor_thread.is_alive():
                 self.logger.error(
@@ -160,23 +170,40 @@ class BaseEnvironmentMonitor(ABC):
                 self.logger.error(
                     f"Thread {self.monitor_thread.name} (ID: {self.monitor_thread.ident}) is still alive"
                 )
-                # Force daemon status to ensure it doesn't block process termination
-                if hasattr(self.monitor_thread, "daemon"):
-                    self.monitor_thread.daemon = True
-                self.logger.warning(
-                    f"Marked hung monitoring thread as daemon: {monitor_name}"
-                )
+                # The thread was started as a daemon, so it does not block
+                # process exit; the stop goes on to its cleanup.
             else:
                 self.logger.info(
                     f"Background monitoring stopped cleanly for {monitor_name}"
                 )
+        else:
+            self._log_status_at_stop(monitor_name)
 
         self.monitor_thread = None
         self._post_stop_cleanup()
 
-    def _monitor_loop(self):
+    def _log_status_at_stop(self, monitor_name: str) -> None:
+        """Log the monitor's status once its thread has been joined.
+
+        failures= is the monitor's own failure_count. For Docker Compose it is
+        set each time a service is found at or past the failure threshold: to
+        that service's count if it is critical, else to the highest count among
+        the failed services. Failing services below the threshold show 0; their
+        counts are in failure_counts.
+
+        Args:
+            monitor_name: Name of the monitor being stopped.
         """
-        Main monitoring loop running in background thread.
+        status = self.get_status()
+        self.logger.info(
+            f"Monitor status at stop for {monitor_name}: "
+            f"failures={status['failure_count']}, "
+            f"elapsed={status['elapsed_time']:.1f}s, "
+            f"thread_alive={status['thread_alive']}"
+        )
+
+    def _monitor_loop(self):
+        """Main monitoring loop running in background thread.
 
         Common implementation with 90% identical code across all monitor types.
         """
@@ -208,10 +235,11 @@ class BaseEnvironmentMonitor(ABC):
         self.logger.debug(f"Background monitoring loop ended for {monitor_name}")
 
     def _handle_failure(self, failure_reason: str):
-        """
-        Handle failure and potentially trigger early termination.
+        """Handle failure and potentially trigger early termination.
 
-        Common failure handling logic with 80% identical code.
+        Common failure handling logic with 80% identical code. The first check
+        of a monitoring session that reaches the failure threshold also emits
+        one monitoring event; later failed checks emit none.
         """
         self.failure_count += 1
 
@@ -227,14 +255,17 @@ class BaseEnvironmentMonitor(ABC):
             # Check if this should trigger early termination
             if self._should_terminate():
                 self._trigger_early_termination(failure_reason)
+
+            if not self._threshold_event_sent:
+                self._threshold_event_sent = True
+                self._emit_threshold_crossed(failure_reason)
         else:
             self.logger.warning(
                 f"⚠ {self._get_monitor_name()} failing (failures: {self.failure_count}/{self.config.failure_threshold_count}) - {failure_reason}"
             )
 
     def _trigger_early_termination(self, reason: str):
-        """
-        Trigger early experiment termination.
+        """Trigger early experiment termination.
 
         Common termination logic with 90% identical code.
         """
@@ -253,15 +284,69 @@ class BaseEnvironmentMonitor(ABC):
 
         self.logger.error(f"Triggering early experiment termination: {full_reason}")
 
-        # Request termination from environment
         self.environment.request_early_termination(full_reason, details)
 
         # Stop monitoring since experiment is terminating
         self.monitoring_active = False
 
+    def _emit_threshold_crossed(self, reason: str) -> None:
+        """Emit one monitoring event for a check that reached the threshold.
+
+        Nothing is emitted when the environment has no event emitter.
+
+        Args:
+            reason: Failure reason of the check that reached the threshold.
+        """
+        emitter = getattr(self.environment, "event_emitter", None)
+        if not emitter:
+            return
+        environment_id, environment_name, environment_type = (
+            self._environment_identity()
+        )
+        emitter.emit_environment_monitoring(
+            environment_id=environment_id,
+            environment_name=environment_name,
+            environment_type=environment_type,
+            metric_name="monitor_failures",
+            metric_value=self.failure_count,
+            additional_metrics={
+                "threshold": self.config.failure_threshold_count,
+                "reason": reason,
+            },
+        )
+
+    def _environment_identity(self) -> Tuple[str, str, str]:
+        """Return the monitored environment's id, name and type.
+
+        Returns:
+            The environment id, name and type, built as the environment's own
+            setup events build them.
+        """
+        env_type = getattr(self.environment, "env_type", "unknown")
+        env_subtype = getattr(self.environment, "env_sub_type", "")
+        environment_type = f"{env_type}_{env_subtype}".rstrip("_")
+        environment_name = getattr(
+            self.environment, "env_name", self.environment.__class__.__name__
+        )
+        return (
+            f"{environment_type}_{environment_name}",
+            environment_name,
+            environment_type,
+        )
+
     def get_status(self) -> Dict[str, Any]:
-        """Get current monitoring status (common interface)."""
-        with self.lock:
+        """Get current monitoring status (common interface).
+
+        The lock is awaited for at most ``STATUS_LOCK_TIMEOUT_SECONDS``, so a
+        health check that hangs while holding it cannot block the caller; past
+        that wait the fields are read without the lock.
+
+        Returns:
+            The monitor's active flag, failure count, elapsed time, name and
+            whether its thread is alive.
+        """
+        acquired = self.lock.acquire(timeout=self.STATUS_LOCK_TIMEOUT_SECONDS)
+        try:
             return {
                 "monitoring_active": self.monitoring_active,
                 "failure_count": self.failure_count,
@@ -271,13 +356,15 @@ class BaseEnvironmentMonitor(ABC):
                     self.monitor_thread.is_alive() if self.monitor_thread else False
                 ),
             }
+        finally:
+            if acquired:
+                self.lock.release()
 
     # Abstract methods that subclasses must implement
 
     @abstractmethod
     def _check_health(self):
-        """
-        Perform environment-specific health check.
+        """Perform environment-specific health check.
 
         This is where the main monitoring logic differs between environments:
         - Docker Compose: Check service health via docker commands
@@ -288,8 +375,7 @@ class BaseEnvironmentMonitor(ABC):
 
     @abstractmethod
     def _get_monitor_name(self) -> str:
-        """
-        Get unique monitor name for logging and thread identification.
+        """Get unique monitor name for logging and thread identification.
 
         Examples:
         - "DockerCompose-env1"
@@ -300,8 +386,7 @@ class BaseEnvironmentMonitor(ABC):
 
     @abstractmethod
     def _should_terminate(self) -> bool:
-        """
-        Environment-specific termination conditions.
+        """Environment-specific termination conditions.
 
         Examples:
         - Docker Compose: Check critical services, partial deployment policy
@@ -312,8 +397,7 @@ class BaseEnvironmentMonitor(ABC):
 
     @abstractmethod
     def _get_termination_details(self) -> Dict[str, Any]:
-        """
-        Get environment-specific details for termination reporting.
+        """Get environment-specific details for termination reporting.
 
         Should include environment-specific state information for debugging.
         """

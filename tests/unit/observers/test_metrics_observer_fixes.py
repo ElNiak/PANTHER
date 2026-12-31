@@ -9,11 +9,10 @@ Tests cover:
 - on_metric_collected handles custom metrics and edge cases
 """
 
+import threading
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
-
-import pytest
 
 from panther.core.metrics.enums import MetricType, Phase
 
@@ -37,6 +36,7 @@ def _make_observer(metrics_collector=None, output_dir=None):
     obs.experiment_name = "test_experiment"
     obs.output_dir = Path(output_dir) if output_dir else Path("/tmp/test_obs")
     obs.publish_interval = 30
+    obs._collector_creation_failed = False
     obs.publish_metrics = False
     obs.collect_system_metrics = False
     obs.enable_real_time_monitoring = False
@@ -50,6 +50,8 @@ def _make_observer(metrics_collector=None, output_dir=None):
     obs.current_test_metrics = None
     obs.completed_test_metrics = []
     obs.monitoring_active = False
+    obs._monitoring_stopped = threading.Event()
+    obs._monitoring_stopped.set()
     obs.last_publish_time = 0
     obs.collection_timer = None
     return obs
@@ -82,39 +84,19 @@ class TestMetricsObserverLazyInit:
 
     def test_ensure_metrics_collector_creates_lazily(self, tmp_path):
         obs = _make_observer(metrics_collector=None, output_dir=str(tmp_path))
-        # Patch the import so MetricsCollector is a mock
-        mock_mc_class = MagicMock()
-        mock_mc_instance = MagicMock()
-        mock_mc_class.return_value = mock_mc_instance
 
+        # The collector's own module: the observer imports the class from it
+        # only when it creates one
         with patch(
-            "panther.core.observer.impl.metrics_observer.MetricsCollector",
-            mock_mc_class,
-            create=True,
-        ):
-            # Patch the lazy import inside _ensure_metrics_collector
-            import panther.core.observer.impl.metrics_observer as mo_module
-
-            original_ensure = type(obs)._ensure_metrics_collector
-
-            def patched_ensure(self_inner):
-                if self_inner.metrics_collector:
-                    return True
-                try:
-                    self_inner.metrics_collector = mock_mc_class(
-                        self_inner.experiment_name,
-                        self_inner.output_dir,
-                        self_inner.publish_interval,
-                    )
-                    return True
-                except Exception:
-                    return False
-
-            with patch.object(type(obs), "_ensure_metrics_collector", patched_ensure):
-                result = obs._ensure_metrics_collector()
+            "panther.core.metrics.metrics_collector.MetricsCollector"
+        ) as collector_class:
+            result = obs._ensure_metrics_collector()
 
         assert result is True
-        assert obs.metrics_collector is mock_mc_instance
+        assert obs.metrics_collector is collector_class.return_value
+        collector_class.assert_called_once_with(
+            "test_experiment", tmp_path, obs.metric_collection_interval
+        )
 
     def test_ensure_metrics_collector_returns_true_when_already_set(self):
         mc = MagicMock()

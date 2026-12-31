@@ -42,8 +42,18 @@ requiring explicit registration code.
 
 **Example**::
 
+    from panther.core.docker_builder.plugin_mixin.service_manager_docker_mixin import (
+        ServiceManagerDockerMixin,
+    )
     from panther.plugins.core.plugin_decorators import register_plugin
     from panther.plugins.core.structures.plugin_type import PluginType
+    from panther.plugins.services.base.quic_service_base import (
+        BaseQUICServiceManager,
+    )
+    from panther.plugins.services.iut.iut_event_mixin import IUTManagerEventMixin
+    from panther.plugins.services.iut.iut_service_manager_mixin import (
+        IUTServiceManagerMixin,
+    )
 
     @register_plugin(
         plugin_type=PluginType.IUT,
@@ -54,10 +64,26 @@ requiring explicit registration code.
         capabilities=["rfc9000", "0rtt"],
         tags=["quic", "c"],
     )
-    class MyImplementationServiceManager(BaseQUICServiceManager):
+    class MyImplementationServiceManager(
+        IUTServiceManagerMixin,
+        ServiceManagerDockerMixin,
+        IUTManagerEventMixin,
+        BaseQUICServiceManager,
+    ):
+        # As picoquic.py does, the manager also implements the two role hooks
+        # (_get_server_specific_args, _get_client_specific_args) and its own
+        # generate_run_command(), which returns the run command as a dict.
+        # Without one, ServiceManagerMixin's placeholder starts
+        # _get_binary_path(), the binary name below (joined to the manager's
+        # working_dir when one is set), with no arguments.
+
         def _get_implementation_name(self) -> str:
             return "my_implementation"
 
+        # The binary hook. Under RustQUICServiceManager a manager implements
+        # _get_cargo_bin_name() instead, and under PythonQUICServiceManager
+        # _get_python_module(), from which those bases build
+        # _get_binary_name() unless the manager overrides it, as aioquic does.
         def _get_binary_name(self) -> str:
             return "my_implementation_server"
 """
@@ -229,7 +255,6 @@ def register_plugin(
             "servicemanager", ""
         ).replace("manager", "")
 
-        # Parse dependencies
         parsed_deps = parse_dependencies()
 
         # Create manifest with enhanced metadata including runtime_mode
@@ -471,6 +496,24 @@ def clear_decorated_plugins():
     _DECORATED_PLUGINS.clear()
 
 
+def restore_decorated_plugins(snapshot: Dict[str, Tuple[type, PluginManifest]]) -> None:
+    """Replace the registry's entries with a snapshot (mainly for testing).
+
+    A plugin module registers itself once, when it is first imported, so a registry
+    that is cleared is not filled again by a later load. A caller that clears it
+    takes a snapshot with :func:`get_decorated_plugins` first and puts it back with
+    this function. A plugin module first imported between the snapshot and the
+    restore registers in that window and is dropped by the restore; its module
+    stays imported, so it does not register again.
+
+    Args:
+        snapshot: The registry entries to restore, as returned by
+            :func:`get_decorated_plugins`.
+    """
+    _DECORATED_PLUGINS.clear()
+    _DECORATED_PLUGINS.update(snapshot)
+
+
 def register_version_config(plugin_name: str, version: str, config: Dict[str, Any]):
     """Register a version-specific configuration for a plugin.
 
@@ -532,7 +575,7 @@ def register_protocol(
         @register_protocol(
             name="quic",
             type="client_server",
-            versions=["rfc9000", "draft-29", "draft-27", "draft-27-vuln1", "draft-27-vuln2"],
+            versions=["rfc9000", "draft29", "draft27-vuln1", "draft27-vuln2"],
             default_version="rfc9000",
             description="QUIC transport protocol",
             capabilities=["0-rtt", "connection-migration", "multipath"]

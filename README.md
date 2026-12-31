@@ -33,12 +33,14 @@ PANTHER is a **plugin‑based, research‑grade test harness** that lets you des
 
 ---
 
-> [!WARNING]
-> The CLI and core are being refactored; some dead code and legacy or unimplemented code remains and is being progressively removed.
+> [!NOTE]
+> **Status: beta.** Commands and settings can still change, and some unused or unfinished code remains.
 
-> [!WARNING]
-> ARM still need some works, Z3 generate maths errors and docker modules is being refactored in consequences (thus introducing potencial bugs)
-> This branch is more stable (but not supporting ARM at all) - [development-scp-refactor](https://github.com/ElNiak/PANTHER/tree/development-scp-refactor)
+> [!NOTE]
+> **ARM machines, such as a Mac with Apple silicon:** support is incomplete. With Docker Buildx, PANTHER builds
+> `linux/amd64` images there by default, which Docker runs under emulation. With `docker.target_platform: linux/arm64`
+> it builds native images; some tools do not support that. The Ivy tester then needs `z3_source: pip` in its
+> `implementation` block, because the Z3 it builds by default crashes on ARM.
 
 ---
 
@@ -86,8 +88,8 @@ For detailed workflow documentation, see [workflow.md](workflow.md).
 
 | Component | Minimum | Notes |
 |-----------|---------|-------|
-| Python    | 3.10    | Use `venv` for isolation for main functionality. |
-| Docker    | 27.x    | Required for all orchestration modes. |
+| Python    | 3.10    | Use `venv` for isolation for main functionality. The separate tools for writing Ivy models (language server, Claude Code plugin, VS Code extension) need 3.11. |
+| Docker    | 27.x    | Required for all orchestration modes. Buildx builds need Docker Buildx 0.17.0 or later, since PANTHER passes `docker buildx build --debug`. |
 | Docker Compose | v2.x     | Bundled with Docker Desktop; may need separate install on Linux |
 
 `pyproject.toml` is the source of truth for all Python dependencies.
@@ -98,7 +100,7 @@ For detailed workflow documentation, see [workflow.md](workflow.md).
 
 ### Getting Started
 
-1. [Installation Guide](INSTALL.md)
+1. [Installation Guide](INSTALL.md) — the examples and the Ivy tester need a clone, installed in editable mode
 2. [Quick Start](QUICK_START.md)
 3. [Configuration](panther/config/__init__.py) — module docstring
 4. [Workflows](workflow.md)
@@ -116,26 +118,26 @@ PANTHER's extensible plugin architecture enables seamless integration of new pro
 **Core Plugin Categories:**
 
 8. [Overview](panther/plugins/__init__.py) — architecture and design patterns (module docstring)
-9. [Inventory](panther/plugins/plugins_inventory.md) — complete plugin catalog
+9. [Inventory](panther/plugins/plugins_inventory.md) — generated plugin catalog
 10. **Environment Plugins** — network simulation and execution environments
     * [Overview](panther/plugins/environments/__init__.py) — environment plugin architecture
     * [Network Environment](panther/plugins/environments/network_environment/__init__.py) — Docker Compose, localhost, Shadow NS
     * [Execution Environment](panther/plugins/environments/execution_environment/__init__.py) — performance profiling and analysis
 11. **Protocol Plugins** — protocol definitions and behavioral specifications
     * [Overview](panther/plugins/protocols/__init__.py) — protocol plugin patterns
-    * [Client-Server Protocols](panther/plugins/protocols/client_server/__init__.py) — QUIC, HTTP, TCP/UDP variants
-    * [Peer-to-Peer Protocols](panther/plugins/protocols/peer_to_peer/__init__.py) — BitTorrent, WebRTC protocols
+    * [Client-Server Protocols](panther/plugins/protocols/client_server/__init__.py) — QUIC, MiniP, BGP; HTTP is an empty placeholder
+    * [Peer-to-Peer Protocols](panther/plugins/protocols/peer_to_peer/__init__.py) — BitTorrent, an empty placeholder
 12. **Service Plugins** — implementation testing and verification services
     * [Overview](panther/plugins/services/__init__.py) — service plugin architecture
-    * [Implementation Under Test (IUTs)](panther/plugins/services/iut/__init__.py) — picoquic, aioquic, quiche, quinn
+    * [Implementation Under Test (IUTs)](panther/plugins/services/iut/__init__.py) — QUIC stacks such as picoquic, aioquic, quiche and quinn; ping_pong for MiniP; frr_bgp for BGP
     * [Testing Services](panther/plugins/services/testers/__init__.py) — Ivy formal verification, custom testers
 
 **Plugin System Features:**
 - **Automatic Discovery**: Decorator-based registration with metadata validation
 - **Dependency Management**: Semantic versioning and automatic dependency resolution
-- **Version Configurations**: Protocol version-specific configurations (RFC9000, draft-29, etc.)
+- **Version Configurations**: Protocol version-specific configurations (rfc9000, draft29, etc.)
 - **Event Integration**: Built-in event emission and coordination across plugin lifecycle
-- **Configuration Schema**: JSON Schema-based validation with auto-fixing capabilities
+- **Configuration Schema**: Validation with Pydantic models, with auto-fixing capabilities
 
 ### Developer Guide
 
@@ -161,9 +163,9 @@ Contributions are welcome! To get started:
 
 * Fork the repository.
 * Create a new branch for your feature or bug fix.
-* Submit a pull request with a clear description of your changes.
+* Submit a pull request to the branch `production` with a clear description of your changes.
 
-For more details, see the [Contribution Guide](CONTRIBUTING.md).
+For the project structure and the rules for documentation, see the [Contribution Guide](CONTRIBUTING.md).
 
 ## Contact
 
@@ -184,7 +186,7 @@ For further reading and context on the topics and methodologies used in this too
 @techreport{crochet2024formally,
   title={Formally Discovering and Reproducing Network Protocols Vulnerabilities},
   author={Crochet, Christophe and Aoga, John and Legay, Axel},
-  year={2024}
+  year={2024},
   url={https://dial.uclouvain.be/pr/boreal/object/boreal:292503}
 }
 ```
@@ -221,7 +223,7 @@ For further reading and context on the topics and methodologies used in this too
 ```bibtex
 @article{crochettowards,
   title={Towards verification of QUIC and its extensions},
-  author={Crochet, Christophe and Sambon, Jean-Fran{\c{c}}ois}
+  author={Crochet, Christophe and Sambon, Jean-Fran{\c{c}}ois},
   year={2021},
   url={https://dial.uclouvain.be/downloader/downloader.php?pid=thesis%3A30559&datastream=PDF_01&cover=cover-mem}
 }

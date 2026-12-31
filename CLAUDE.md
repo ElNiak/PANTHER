@@ -92,6 +92,15 @@ tests:
           name: quic
           version: rfc9000
           role: server
+      client:
+        implementation:
+          name: picoquic
+          type: iut
+        protocol:
+          name: quic
+          version: rfc9000
+          role: client
+          target: server
 ```
 
 #### Run an Experiment
@@ -104,7 +113,7 @@ All the experiment execution logic is in `panther/core/experiment_manager.py`, w
 
 #### Checkout experiments output
 
-Outputs land in `outputs/<experiment_date>/<experiment_id>/`. The reporting module at `panther/core/reporting/`, `panther/core/results/`, and `panther/core/outputs/` manages outputs, along with plugins that implement custom reporters.
+Outputs land in `outputs/<experiment_date>/<experiment_id>/`. The reporting module at `panther/core/reporting/` and `panther/core/outputs/` manages outputs, along with plugins that implement custom reporters.
 
 ```bash
 cd outputs/<experiment_date>/<experiment_id>/
@@ -136,7 +145,7 @@ panther/
     ├── services/       # IUT implementations (picoquic, aioquic, etc.)
 │   └── testers/    # Ivy formal verification
     ├── environments/   # Docker Compose, Shadow NS, localhost
-    └── protocols/      # QUIC, HTTP, etc.
+    └── protocols/      # QUIC, MiniP, BGP (HTTP, BitTorrent: empty placeholders)
 ```
 
 ### Plugin System

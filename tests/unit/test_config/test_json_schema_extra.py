@@ -1,6 +1,29 @@
 """Verify json_schema_extra metadata appears in model field definitions."""
 
-from panther.config.core.models.service import ServiceConfig
+import inspect
+from pathlib import Path
+
+import panther.plugins.protocols as protocols_package
+from panther.config.core.models.service import ProtocolConfig, ServiceConfig
+from panther.plugins.core.plugin_decorators import get_protocol_plugins
+from panther.plugins.core.plugin_discovery import PluginDiscovery
+
+
+def _shipped_protocols():
+    """Return the names the classes under panther/plugins/protocols register."""
+    folder = Path(protocols_package.__file__).resolve().parent
+    PluginDiscovery(plugin_directories=[str(folder)]).scan_and_import_plugins()
+    return sorted(
+        metadata["name"]
+        for protocol_class, metadata in get_protocol_plugins().values()
+        if folder in Path(inspect.getfile(protocol_class)).resolve().parents
+    )
+
+
+def test_the_protocol_names_examples_are_the_registered_protocols():
+    schema = ProtocolConfig.model_json_schema()
+
+    assert sorted(schema["properties"]["name"]["examples"]) == _shipped_protocols()
 
 
 class TestJsonSchemaExtra:

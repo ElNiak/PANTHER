@@ -1,6 +1,6 @@
-"""Docker build caching module.
+"""Docker image caching module.
 
-This module provides caching functionality for Docker builds including:
-- Build cache management
+This module keeps what PANTHER knows of Docker's images:
 - Image cache operations
+- Registry of the images PANTHER built
 """

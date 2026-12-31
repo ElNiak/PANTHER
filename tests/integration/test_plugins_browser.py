@@ -4,13 +4,10 @@ Uses NiceGUI's ``screen`` fixture (real Chrome via Selenium).
 Run with: pytest tests/integration/test_plugins_browser.py -m integration -x
 """
 
-import pytest
 from nicegui import ui
 from nicegui.testing.screen import Screen
 
 from tests.integration.conftest import FakePluginMetadata
-
-pytestmark = [pytest.mark.integration]
 
 
 def _setup_plugins(mock_plugin_service, screen):

@@ -5,10 +5,10 @@ implements boilerplate methods, and defines the template for execution environme
 """
 
 from abc import ABC, abstractmethod
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Tuple
+from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, Tuple
 
 from panther.config.core.models.global_config import GlobalConfig
+from panther.config.core.models.service import ImplementationType
 from panther.core.command_processor.mixins import CommandModificationMixin
 from panther.core.observer.management.event_manager import EventManager
 from panther.core.outputs.output_environment_mixins import StandardOutputCollectorMixin
@@ -51,7 +51,13 @@ class BaseExecutionEnvironment(
         test_config: Configuration for the test
         plugin_manager: Plugin manager instance
         logger: Logger for logging information
+        wraps_testers_by_default: Whether the environment wraps testers when
+            its config sets no services list (a class attribute)
     """
+
+    # Without a services list, a debugging or profiling environment wraps the
+    # IUTs only, so the tester's own run is not slowed or stopped by it.
+    wraps_testers_by_default: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -106,6 +112,91 @@ class BaseExecutionEnvironment(
         """Get a config value directly from env_config_to_test."""
         return getattr(self.env_config_to_test, field_name, default)
 
+    def is_service_compatible(self, service: IServiceManager) -> bool:
+        """Say whether this environment can wrap a service it selected.
+
+        setup_environment calls it on each service the selection keeps and
+        passes on only the services for which it returns True. The default
+        accepts every service; an environment whose tool cannot run some
+        services overrides it, and the override may log why it skips one.
+
+        Args:
+            service: A service manager the environment's services selection
+                kept.
+
+        Returns:
+            bool: True if the environment can wrap the service.
+        """
+        return True
+
+    def _selected_services(
+        self, services_managers: List[IServiceManager]
+    ) -> List[IServiceManager]:
+        """Return the services this environment wraps, in their given order.
+
+        A services list in the environment's config keeps the services it
+        names. Without one, a tester (a service whose implementation type is
+        testers) is kept only when the class sets wraps_testers_by_default.
+        Each service left out gets an INFO line naming it. A listed name with
+        no service here is not an error: the network environment can set the
+        environment up for one service at a time, and loading refuses a name
+        the test does not have.
+
+        Args:
+            services_managers: The service managers the setup was given.
+
+        Returns:
+            List[IServiceManager]: The selected service managers.
+        """
+        names = getattr(self.env_config_to_test, "services", None)
+        if not isinstance(names, (list, tuple)):
+            names = None
+        selected = []
+        for service in services_managers:
+            service_name = getattr(service, "service_name", service.__class__.__name__)
+            if names is not None:
+                if service_name not in names:
+                    self.logger.info(
+                        "The %s environment does not wrap service %s: its "
+                        "services list does not name it",
+                        self.env_sub_type,
+                        service_name,
+                    )
+                    continue
+            elif not self.wraps_testers_by_default and self._is_tester(service):
+                self.logger.info(
+                    "The %s environment does not wrap tester %s: without a "
+                    "services list it wraps IUTs only; list it, with the IUTs "
+                    "to keep, in its services list to wrap it",
+                    self.env_sub_type,
+                    service_name,
+                )
+                continue
+            selected.append(service)
+        return selected
+
+    @staticmethod
+    def _is_tester(service: IServiceManager) -> bool:
+        """Say whether a service's config gives its implementation type as testers.
+
+        The type is compared case-insensitively: a loaded config holds the
+        validated lowercase value, but an object built without validation
+        keeps the spelling it was given, such as ``TESTERS``.
+
+        Args:
+            service: A service manager.
+
+        Returns:
+            bool: True if the service's implementation type is testers.
+        """
+        implementation = getattr(
+            getattr(service, "service_config_to_test", None), "implementation", None
+        )
+        kind = getattr(implementation, "type", None)
+        return str(getattr(kind, "value", kind)).lower() == (
+            ImplementationType.TESTERS.value
+        )
+
     def _do_deploy_services(self):
         """Implementation of service deployment.
 
@@ -149,7 +240,23 @@ class BaseExecutionEnvironment(
     ):
         """Default implementation of environment setup.
 
-        This method provides common setup patterns and can be extended by subclasses.
+        This method provides common setup patterns and can be extended by
+        subclasses. The plugin-specific setup receives only the services the
+        environment selects (``_selected_services``) and accepts
+        (``is_service_compatible``). After it, when that list is not empty,
+        the environment's update_environment runs once with the same list and
+        the references this setup stored. The list holds what the environment
+        selected and accepted, not what it wrapped: update_environment is
+        skipped when no given service is both selected and accepted, and still
+        runs when the plugin-specific setup writes no wrapper for an accepted
+        service (iterations with one iteration). It runs after the
+        plugin-specific setup has run, so an exception from update_environment
+        ends the setup with that setup's commands left in place, and an
+        exception from the plugin-specific setup (or from the shared setup
+        before it) ends the setup before update_environment is reached.
+        It runs in PANTHER's own process, so whatever it changes, such as a
+        resource limit, changes PANTHER and the commands PANTHER starts, never
+        a container.
 
         Args:
             services_managers: List of service managers
@@ -158,15 +265,12 @@ class BaseExecutionEnvironment(
             timestamp: Timestamp for this execution
             plugin_manager: Plugin manager instance
         """
-        # Use standardized setup from mixin
-        self.logger.debug(
-            f"BaseExecutionEnvironment.setup_environment called for {self.__class__.__name__}"
-        )
         self.logger.debug(f"Services managers count: {len(services_managers)}")
         self.logger.debug(
             f"Service names: {[getattr(s, 'service_name', s.__class__.__name__) for s in services_managers]}"
         )
 
+        # Use standardized setup from mixin
         self.setup_execution_environment(
             services_managers, test_config, global_config, timestamp, plugin_manager
         )
@@ -179,10 +283,29 @@ class BaseExecutionEnvironment(
         self.logger.debug(
             f"About to call _setup_plugin_specific_environment for {self.__class__.__name__}"
         )
-        self._setup_plugin_specific_environment(services_managers, timestamp)
+        wrapped_services = [
+            service
+            for service in self._selected_services(services_managers)
+            if self.is_service_compatible(service)
+        ]
+        self._setup_plugin_specific_environment(wrapped_services, timestamp)
         self.logger.debug(
             f"Completed _setup_plugin_specific_environment for {self.__class__.__name__}"
         )
+        # update_environment runs here, in PANTHER's own process, never in a
+        # container, after the plugin-specific setup's commands are in place.
+        # It is skipped when the environment selects and accepts no given
+        # service, and still runs for an accepted service the plugin-specific
+        # setup writes no wrapper for (iterations with one iteration).
+        if wrapped_services:
+            self.update_environment(
+                execution_environment=[self],
+                global_config=self.global_config,
+                plugin_manager=self.plugin_manager,
+                services_managers=wrapped_services,
+                test_config=self.test_config,
+            )
+        self.logger.debug("Execution environment set up: %s", self.get_verbose_string())
 
     def get_output_patterns(self) -> List[Tuple[str, str]]:
         """Get output patterns specific to this execution environment.
@@ -219,7 +342,9 @@ class BaseExecutionEnvironment(
         environment configuration and service modifications.
 
         Args:
-            services_managers: List of service managers to potentially modify
+            services_managers: The service managers setup_environment passes:
+                the ones the environment selected and is_service_compatible
+                accepts
             timestamp: Timestamp for this execution (useful for file naming)
         """
         raise NotImplementedError(
@@ -228,13 +353,16 @@ class BaseExecutionEnvironment(
 
     @abstractmethod
     def to_command(self, *args, **kwargs) -> str:
-        """Generate the environment-specific command.
+        """Generate the prefix that wraps the service's main command.
 
         This method must be implemented by each plugin to provide its specific
-        command generation logic.
+        command generation logic. The prefix does not end in "$@":
+        ExecutionEnvironmentCommandBuilder.add_wrapper_command appends ' "$@"'
+        and writes the wrapper to the service's wrapper file, and the
+        entrypoint replaces "$@" with the service's command.
 
         Returns:
-            str: Command string for this environment
+            str: Wrapper prefix for this environment, without "$@"
         """
         raise NotImplementedError(
             "Each plugin must implement its command generation logic"
@@ -245,6 +373,8 @@ class BaseExecutionEnvironment(
         attrs = super()._get_key_attributes()
 
         # Show service count instead of full list
+        # An empty list omits services=; a loaded test always has a service
+        # (TestConfig.validate_services).
         if hasattr(self, "services_managers") and self.services_managers:
             attrs["services"] = len(self.services_managers)
 

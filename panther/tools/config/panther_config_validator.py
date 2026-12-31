@@ -413,8 +413,12 @@ class PantherConfigValidationReport:
 
 
 def main():
-    """Run PANTHER configuration validation on the default config directory."""
-    config_dir = "/Users/elniak/Documents/Project/Software-Engineer-AI-Agent-Atlas/REPOS/PANTHER/experiment-config"
+    """Check the configurations of a folder and write a report beside the caller.
+
+    The folder is the first command-line argument, ``experiment-config`` without
+    one. The report goes to the current folder.
+    """
+    config_dir = sys.argv[1] if len(sys.argv) > 1 else "experiment-config"
 
     if not os.path.exists(config_dir):
         print(f"Error: Config directory not found: {config_dir}")
@@ -429,7 +433,7 @@ def main():
     print(summary)
 
     # Save detailed results to file
-    output_file = "/Users/elniak/Documents/Project/Software-Engineer-AI-Agent-Atlas/REPOS/PANTHER/panther_config_validation_report.txt"
+    output_file = "panther_config_validation_report.txt"
     with open(output_file, "w") as f:
         f.write(summary)
         f.write("\n\n" + "=" * 80)

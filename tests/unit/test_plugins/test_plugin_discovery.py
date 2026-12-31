@@ -4,12 +4,8 @@ Tests real implementations of PluginDiscovery, PluginManifest, PluginCatalog,
 and PluginManagerUtils with IO-boundary mocking only.
 """
 
-import importlib
-import sys
-import types
-from pathlib import Path
-from typing import Any, Dict, List
-from unittest.mock import MagicMock, Mock, patch
+import logging
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -21,7 +17,7 @@ from panther.plugins.core.structures.plugin_manifest import PluginManifest
 from panther.plugins.core.structures.plugin_metadata import PluginMetadata
 from panther.plugins.core.structures.plugin_type import PluginType
 
-pytestmark = [pytest.mark.unit, pytest.mark.plugin_system]
+pytestmark = [pytest.mark.plugin_system]
 
 
 # ---------------------------------------------------------------------------
@@ -140,8 +136,6 @@ def fake_catalog_plugins():
         description="PicoQUIC QUIC implementation",
         supported_protocols=["quic"],
         dependencies=[],
-        config_schema={"port": "int", "cert_file": "str"},
-        default_config={"port": 4433},
     )
     aioquic_manifest = PluginManifest(
         name="aioquic",
@@ -351,6 +345,28 @@ class TestPluginDiscoveryClearCache:
         discovery.clear_cache()
 
         assert discovery.discovered_plugins == {}
+
+    def test_force_refresh_clears_the_cache_first(self, fake_decorated_plugins):
+        """A forced refresh empties the cache with clear_cache() before rescanning."""
+        discovery = PluginDiscovery(plugin_directories=[])
+        discovery.discover_plugins(force_refresh=True)
+        discovery.discovered_plugins["stale"] = Mock()
+        calls = []
+        real_clear = discovery.clear_cache
+
+        def clear():
+            calls.append("clear_cache")
+            real_clear()
+
+        def scan():
+            calls.append("scan_and_import_plugins")
+
+        with patch.object(discovery, "clear_cache", side_effect=clear):
+            with patch.object(discovery, "scan_and_import_plugins", side_effect=scan):
+                plugins = discovery.discover_plugins(force_refresh=True)
+
+        assert calls == ["clear_cache", "scan_and_import_plugins"]
+        assert set(plugins) == set(fake_decorated_plugins)
 
 
 # ===========================================================================
@@ -582,20 +598,40 @@ class TestPluginDependency:
         assert dep.is_satisfied_by("0.0.1") is True
         assert dep.is_satisfied_by("99.99.99") is True
 
-    def test_non_wildcard_returns_false_due_to_packaging_bug(self):
-        """Non-wildcard version specs return False.
+    @pytest.mark.parametrize(
+        ("version_spec", "version", "satisfied"),
+        [
+            ("==1.0.0", "1.0.0", True),
+            ("==1.0.0", "1.0.1", False),
+            (">=1.0.0", "1.0.0", True),
+            (">=1.0.0", "2.3", True),
+            (">=1.0.0", "0.9.9", False),
+            (">=1.0,<2.0", "1.5", True),
+            (">=1.0,<2.0", "2.0", False),
+        ],
+    )
+    def test_a_version_spec_is_checked_against_the_version(
+        self, version_spec, version, satisfied
+    ):
+        """A non-wildcard spec is satisfied exactly when the version is in it."""
+        dep = PluginDependency(name="dep", version_spec=version_spec)
+        assert dep.is_satisfied_by(version) is satisfied
 
-        Pre-existing bug: PluginDependency.is_satisfied_by() uses
-        ``version.SpecifierSet`` which does not exist in
-        ``packaging.version`` (should be ``packaging.specifiers.SpecifierSet``).
-        The method swallows the AttributeError and returns False for any
-        non-wildcard spec.
-        """
-        dep_exact = PluginDependency(name="exact", version_spec="==1.0.0")
-        assert dep_exact.is_satisfied_by("1.0.0") is False
-
-        dep_range = PluginDependency(name="ranged", version_spec=">=1.0.0")
-        assert dep_range.is_satisfied_by("1.0.0") is False
+    @pytest.mark.parametrize(
+        ("version_spec", "version"),
+        [
+            ("not a spec", "1.0.0"),
+            (">=1.0.0", "not-a-version"),
+            (">=1.0.0", None),
+            (None, "1.0.0"),
+        ],
+    )
+    def test_an_unreadable_spec_or_version_is_not_satisfied(
+        self, version_spec, version
+    ):
+        """A spec or version that cannot be parsed, or is not a string, is False."""
+        dep = PluginDependency(name="dep", version_spec=version_spec)
+        assert dep.is_satisfied_by(version) is False
 
     def test_optional_plugin_type(self):
         """PluginDependency stores optional plugin_type."""
@@ -603,6 +639,43 @@ class TestPluginDependency:
             name="typed", version_spec="*", plugin_type=PluginType.SERVICE
         )
         assert dep.plugin_type == PluginType.SERVICE
+
+    def test_a_plugin_type_given_as_a_string_becomes_a_plugin_type(self):
+        """A declared "protocol" dependency, as picoquic's, is typed PROTOCOL."""
+        dep = PluginDependency(
+            **{
+                "name": "quic_protocol",
+                "version_spec": ">=1.0.0",
+                "plugin_type": "protocol",
+            }
+        )
+        assert dep.plugin_type is PluginType.PROTOCOL
+
+    def test_an_unknown_plugin_type_string_is_kept_and_does_not_raise(self):
+        """A string naming no plugin type stays as given, so the plugin imports."""
+        dep = PluginDependency(name="odd", plugin_type="no_such_type")
+        assert dep.plugin_type == "no_such_type"
+        assert PluginDependency(name="untyped").plugin_type is None
+
+    def test_an_unknown_plugin_type_string_logs_a_warning_naming_it(self):
+        """The kept string is reported once, at WARNING, with the dependency."""
+        records = []
+        recorder = logging.Handler(logging.DEBUG)
+        recorder.emit = records.append
+        dependency_logger = logging.getLogger("PluginDependency")
+        dependency_logger.addHandler(recorder)
+        try:
+            PluginDependency(name="odd", plugin_type="no_such_type")
+            PluginDependency(name="typed", plugin_type="protocol")
+        finally:
+            dependency_logger.removeHandler(recorder)
+
+        assert [(r.levelno, r.getMessage()) for r in records] == [
+            (
+                logging.WARNING,
+                "Dependency 'odd' names an unknown plugin type 'no_such_type'",
+            )
+        ]
 
 
 # ===========================================================================
@@ -750,68 +823,11 @@ class TestPluginCatalogGetPluginInfo:
         assert "resolved_dependencies" in info
 
 
-class TestPluginCatalogValidateConfig:
-    """Test PluginCatalog.validate_plugin_config()."""
-
-    def test_valid_config(self, fake_catalog_plugins):
-        """validate_plugin_config() passes when config matches schema."""
-        catalog = PluginCatalog()
-        catalog.scan_plugins()
-
-        is_valid, errors = catalog.validate_plugin_config(
-            "picoquic", {"port": 4433, "cert_file": "/path/to/cert"}
-        )
-
-        assert is_valid is True
-        assert errors == []
-
-    def test_missing_required_config_key(self, fake_catalog_plugins):
-        """validate_plugin_config() detects missing required config keys."""
-        catalog = PluginCatalog()
-        catalog.scan_plugins()
-
-        # "cert_file" is in schema but not in config and not in default_config
-        is_valid, errors = catalog.validate_plugin_config("picoquic", {"port": 4433})
-
-        assert is_valid is False
-        assert any("cert_file" in e for e in errors)
-
-    def test_validate_unknown_plugin(self, fake_catalog_plugins):
-        """validate_plugin_config() fails for unknown plugin."""
-        catalog = PluginCatalog()
-        catalog.scan_plugins()
-
-        is_valid, errors = catalog.validate_plugin_config(
-            "nonexistent", {"key": "value"}
-        )
-
-        assert is_valid is False
-        assert any("not found" in e for e in errors)
-
-    def test_validate_empty_schema_passes(self, fake_catalog_plugins):
-        """validate_plugin_config() passes when plugin has no schema."""
-        catalog = PluginCatalog()
-        catalog.scan_plugins()
-
-        # aioquic has no config_schema
-        is_valid, errors = catalog.validate_plugin_config(
-            "aioquic", {"anything": "goes"}
-        )
-
-        assert is_valid is True
-        assert errors == []
-
-
 class TestPluginCatalogValidateDependencies:
     """Test PluginCatalog.validate_plugin_dependencies()."""
 
     def test_satisfied_dependencies_wildcard(self):
-        """validate_plugin_dependencies() passes when deps use wildcard spec.
-
-        Note: Non-wildcard version specs always fail due to a pre-existing bug
-        in PluginDependency.is_satisfied_by(). This test uses wildcard deps
-        to verify the dependency resolution logic itself works.
-        """
+        """validate_plugin_dependencies() passes when deps use wildcard spec."""
         base_manifest = PluginManifest(
             name="base_lib",
             version="1.0.0",
@@ -910,20 +926,6 @@ class TestPluginCatalogRefresh:
 
             assert "stale" not in catalog.catalog
             assert "refreshed" in catalog.catalog
-
-
-class TestPluginCatalogResolveDependencies:
-    """Test PluginCatalog.resolve_dependencies()."""
-
-    def test_resolve_returns_input(self, fake_catalog_plugins):
-        """resolve_dependencies() returns plugin_ids as-is (current impl)."""
-        catalog = PluginCatalog()
-        catalog.scan_plugins()
-
-        resolved, missing = catalog.resolve_dependencies(["picoquic", "aioquic"])
-
-        assert resolved == ["picoquic", "aioquic"]
-        assert missing == []
 
 
 # ===========================================================================
@@ -1213,11 +1215,7 @@ class TestPluginSystemIntegration:
             assert meta.supported_protocols == ["quic", "http3"]
 
     def test_catalog_dependency_validation_with_discovery(self):
-        """PluginCatalog dependency validation works with discovered plugins.
-
-        Uses wildcard version_spec because non-wildcard specs always fail
-        due to a pre-existing bug in PluginDependency.is_satisfied_by().
-        """
+        """PluginCatalog dependency validation works with discovered plugins."""
         plugin_a = PluginManifest(
             name="base_lib",
             version="1.0.0",

@@ -1,4 +1,4 @@
-"""template package.
+"""A PANTHER service plugin.
 
-This package is part of the PANTHER framework.
+This package comes from PANTHER's service plugin template.
 """

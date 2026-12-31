@@ -12,14 +12,20 @@ Covers:
 - record_failed_test() error recording
 - Context manager protocol (__enter__ / __exit__)
 - WorkflowStateTracker integration (replacing deleted fake phase tests)
+- A failed plugin validation emits plugin_loading_failed (workflow FAILED)
+- cleanup()'s workflow, experiment-status and observer-scope lines
+- cleanup() exports the debug event logger in DEBUG runs and resets the loggers
+- A new manager clears the event manager's content cache
 """
 
-from pathlib import Path
+import logging
+import re
+from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-pytestmark = [pytest.mark.unit, pytest.mark.experiment_manager]
+pytestmark = [pytest.mark.experiment_manager]
 
 
 # ---------------------------------------------------------------------------
@@ -345,7 +351,6 @@ class TestWorkflowStateTrackerIntegration:
         tracker = real_experiment_manager.workflow_tracker
         exp_id = real_experiment_manager.experiment_name
 
-        # Create the workflow
         tracker.set_workflow_state(exp_id, WorkflowState.CREATED)
 
         # Try to skip directly to RUNNING (should fail)
@@ -413,6 +418,295 @@ class TestWorkflowStateTrackerIntegration:
 
         tracker.clear_workflow_state(exp_id)
         assert tracker.get_workflow_state(exp_id) is None
+
+
+# ---------------------------------------------------------------------------
+# Plugin validation failure, cleanup's report lines, the event loggers' export
+# and reset, and the content cache cleared per experiment
+# ---------------------------------------------------------------------------
+
+
+class _Recorder(logging.Handler):
+    """Keep every record a logger emits."""
+
+    def __init__(self):
+        super().__init__(logging.DEBUG)
+        self.rows = []
+
+    def emit(self, record):
+        self.rows.append((record.levelname, record.getMessage()))
+
+    def messages(self, level):
+        return [message for row_level, message in self.rows if row_level == level]
+
+
+class _EventsOfType:
+    """Record the delivered events of one class."""
+
+    def __init__(self, event_class):
+        self.event_class = event_class
+        self.seen = []
+
+    def on_event(self, event):
+        if isinstance(event, self.event_class):
+            self.seen.append(event)
+
+
+@pytest.fixture
+def recorded(real_experiment_manager):
+    """Record every line of the manager's own logger, DEBUG included."""
+    recorder = _Recorder()
+    logger = real_experiment_manager.logger
+    level = logger.level
+    logger.setLevel(logging.DEBUG)
+    logger.addHandler(recorder)
+    yield recorder
+    logger.removeHandler(recorder)
+    logger.setLevel(level)
+
+
+@contextmanager
+def _manager_with_docker_mocked(
+    mock_docker_client, global_config, tmp_path, reset_event_manager=True
+):
+    """Build a real ExperimentManager and keep Docker mocked until it is done."""
+    from panther.config.core.models.global_config import PathsConfig
+    from panther.core.docker_builder.docker_builder import DockerBuilder
+    from panther.core.experiment_manager import ExperimentManager
+    from panther.core.observer.management.event_manager import EventManager
+    from panther.plugins.plugin_manager import PluginManager
+
+    DockerBuilder.reset_singleton()
+    if reset_event_manager:
+        EventManager.reset_instance()
+    PluginManager.reset_singleton()
+    output_dir = tmp_path / "outputs"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    config = global_config.model_copy(
+        update={
+            "paths": PathsConfig(
+                output_dir=str(output_dir), log_dir=str(tmp_path / "logs")
+            )
+        }
+    )
+    with patch("panther.core.docker_builder.docker_builder.docker") as mock_docker_mod:
+        mock_docker_mod.from_env.return_value = mock_docker_client
+        mock_docker_mod.errors = _make_docker_errors_module()
+        yield ExperimentManager(
+            global_config=config, experiment_name="helper_experiment", dry_run=True
+        )
+
+
+class TestPluginValidationFailure:
+    """A failed plugin validation is announced before the early finish."""
+
+    def test_the_failure_event_marks_the_workflow_failed(
+        self, real_experiment_manager, minimal_test_config
+    ):
+        """plugin_loading_failed is emitted, and the state observer fails the run."""
+        from panther.config.core.models.experiment import ExperimentConfig
+        from panther.core.events.experiment.events import (
+            ExperimentFinishedEarlyEvent,
+            ExperimentPluginLoadingFailedEvent,
+        )
+        from panther.core.exceptions.experiment_exceptions import PluginValidationError
+        from panther.core.observer.workflow.workflow_tracker import WorkflowState
+
+        manager = real_experiment_manager
+        delivered = []
+        failed = _EventsOfType(ExperimentPluginLoadingFailedEvent)
+        finished = _EventsOfType(ExperimentFinishedEarlyEvent)
+        for recorder in (failed, finished):
+            recorder.seen = delivered
+            manager.event_manager.register_observer(recorder)
+
+        with patch.object(
+            manager.plugin_manager,
+            "validate_experiment_plugins",
+            return_value=(False, ["service plugin 'nope' not found"]),
+        ):
+            with pytest.raises(PluginValidationError):
+                manager.initialize_experiments(
+                    ExperimentConfig(tests=[minimal_test_config])
+                )
+
+        assert [type(event) for event in delivered] == [
+            ExperimentPluginLoadingFailedEvent,
+            ExperimentFinishedEarlyEvent,
+        ]
+        failure = delivered[0]
+        assert "service plugin 'nope' not found" in failure.data["error_message"]
+        assert failure.data["error_type"] == "PluginValidationError"
+        workflow_id = manager.state_observer.current_experiment_id
+        assert (
+            manager.workflow_tracker.get_workflow_state(workflow_id)
+            == WorkflowState.FAILED
+        )
+
+
+class TestCleanupReportLines:
+    """Cleanup reports the workflow, the experiment status and the scopes."""
+
+    def test_the_workflow_line_lists_transitions_and_terminal_false(
+        self, real_experiment_manager, recorded
+    ):
+        """An initialized run is not terminal."""
+        manager = real_experiment_manager
+        manager.experiment_emitter.emit_initialized(config={"case": "not terminal"})
+
+        manager.cleanup()
+
+        assert "Workflow global transitions: None -> created (terminal: False)" in (
+            recorded.messages("DEBUG")
+        )
+
+    def test_the_workflow_line_says_terminal_true_for_a_failed_run(
+        self, real_experiment_manager, recorded
+    ):
+        """A failed run is terminal."""
+        manager = real_experiment_manager
+        manager.experiment_emitter.emit_initialized(config={"case": "terminal"})
+        manager.workflow_tracker.force_fail_workflow("global", "probe")
+
+        manager.cleanup()
+
+        assert (
+            "Workflow global transitions: None -> created, created -> failed "
+            "(terminal: True)"
+        ) in recorded.messages("DEBUG")
+
+    def test_one_info_line_gives_the_experiment_status(
+        self, real_experiment_manager, recorded
+    ):
+        """The ExperimentObserver's summary is logged once at INFO."""
+        real_experiment_manager.cleanup()
+
+        status = [
+            message
+            for message in recorded.messages("INFO")
+            if message.startswith("Experiment status: ")
+        ]
+        assert len(status) == 1
+        assert re.fullmatch(
+            r"Experiment status: phase .+, \d+ events received, \d+ environments, "
+            r"\d+ services, [\d.]+ s elapsed, finished early: (True|False)",
+            status[0],
+        ), status[0]
+
+    def test_the_scope_count_names_the_experiment_scope_before_its_release(
+        self, real_experiment_manager, recorded
+    ):
+        """The count is logged while the experiment scope still holds observers."""
+        manager = real_experiment_manager
+        before = manager.event_manager.get_scoped_observer_count()
+        assert before.get("experiment", 0) > 0
+
+        manager.cleanup()
+
+        scope_lines = [
+            message
+            for message in recorded.messages("DEBUG")
+            if message.startswith("Observers still registered by scope: ")
+        ]
+        assert scope_lines == [f"Observers still registered by scope: {before}"]
+        assert "'experiment'" in scope_lines[0]
+        assert manager.event_manager.get_scoped_observer_count() == {}
+
+
+class TestCleanupEventLoggers:
+    """Cleanup exports the debug logger in DEBUG runs and resets every logger."""
+
+    def test_an_info_run_resets_the_experiment_logger_and_exports_nothing(
+        self, real_experiment_manager
+    ):
+        """No debug export; the logger's counts are cleared."""
+        manager = real_experiment_manager
+        event_logger, scope = manager.event_manager.get_registered_observer(
+            "experiment_logger"
+        )
+        assert scope == "experiment"
+        manager.experiment_emitter.emit_initialized(config={"case": "info"})
+        assert event_logger.get_statistics()["total_events"] > 0
+
+        manager.cleanup()
+
+        assert event_logger.get_statistics()["total_events"] == 0
+        assert not (manager.experiment_dir / "event_debug_export.json").exists()
+
+    def test_a_debug_run_exports_logs_slow_transitions_and_resets(
+        self, mock_docker_client, minimal_global_config, tmp_path
+    ):
+        """The export file, one INFO line per slow transition, then a reset."""
+        import json
+        from datetime import datetime, timedelta
+
+        from panther.config.core.models.global_config import LoggingConfig
+        from panther.core.utils.logger_factory import LoggerFactory
+
+        debug_config = minimal_global_config.model_copy(
+            update={"logging": LoggingConfig(level="DEBUG")}
+        )
+        recorder = _Recorder()
+        try:
+            with _manager_with_docker_mocked(
+                mock_docker_client, debug_config, tmp_path
+            ) as manager:
+                manager.logger.addHandler(recorder)
+                debug_logger, _ = manager.event_manager.get_registered_observer(
+                    "experiment_debug_logger"
+                )
+                start = datetime(2026, 1, 1, 12, 0, 0)
+                clock = [start]
+                with patch(
+                    "panther.core.observer.impl.logger_observer.datetime"
+                ) as fake_datetime:
+                    fake_datetime.now.side_effect = lambda *args, **kwargs: clock[0]
+                    manager.experiment_emitter.emit_initialized(
+                        config={"case": "debug"}
+                    )
+                    clock[0] = start + timedelta(seconds=6)
+                    manager.experiment_emitter.emit_plugin_loading_started()
+                assert debug_logger.get_statistics()["total_events"] >= 2
+
+                manager.cleanup()
+
+                export_file = manager.experiment_dir / "event_debug_export.json"
+                exported = json.loads(export_file.read_text(encoding="utf-8"))
+                assert exported["statistics"]["total_events"] >= 2
+                assert (
+                    "Slow event transition: experiment.initialized -> "
+                    "experiment.plugin_loading_started took 6.0 s"
+                ) in recorder.messages("INFO")
+                assert debug_logger.get_statistics()["total_events"] == 0
+                manager.logger.removeHandler(recorder)
+        finally:
+            LoggerFactory.initialize({"level": "INFO"})
+
+
+class TestContentCacheClearedPerExperiment:
+    """A new experiment starts with an empty content cache."""
+
+    def test_an_earlier_experiment_s_signature_is_forgotten(
+        self, mock_docker_client, minimal_global_config, tmp_path
+    ):
+        """The signature seen before the manager is built is cleared by it."""
+        from panther.core.events.service.events import ServiceStoppedEvent
+        from panther.core.observer.management.event_manager import EventManager
+
+        EventManager.reset_instance()
+        event_manager = EventManager.get_instance()
+        earlier = ServiceStoppedEvent(service_id="server", service_name="server")
+        event_manager.notify(earlier)
+        assert earlier.content_signature in event_manager.seen_event_signatures
+
+        with _manager_with_docker_mocked(
+            mock_docker_client,
+            minimal_global_config,
+            tmp_path,
+            reset_event_manager=False,
+        ) as manager:
+            assert manager.event_manager is event_manager
+            assert earlier.content_signature not in event_manager.seen_event_signatures
 
 
 # ---------------------------------------------------------------------------

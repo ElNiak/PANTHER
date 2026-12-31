@@ -21,8 +21,8 @@ Event batching:
     During long-running experiments, high-frequency events (step progress,
     metrics collected) can overwhelm the UI.  ``enable_batching()``
     switches the observer into buffered mode: events for *batched*
-    subscribers accumulate in an internal buffer and are flushed at a
-    caller-controlled interval (typically via a ``ui.timer``).  Events
+    subscribers accumulate in an internal buffer and are flushed by the
+    caller every ``batch_interval_ms`` (typically via an ``app.timer``).  Events
     classified as ``CRITICAL`` by the ``EventSummarizer`` always bypass
     the buffer and are delivered immediately.  Subscribers may opt out of
     batching by passing ``batched=False`` to ``subscribe()``.
@@ -36,9 +36,7 @@ Thread safety:
 State persistence:
     ``save_state()`` / ``restore_state()`` serialise the inherited
     ``gui_state`` dict (event counters, last-event timestamps) to and
-    from NiceGUI's ``app.storage.general``.  ``export_history()`` /
-    ``import_history()`` write the full event history to a JSON file
-    for offline inspection.
+    from NiceGUI's ``app.storage.general``.
 
 Event types and importance levels:
     Event types are dot-delimited strings (e.g. ``"experiment.started"``,
@@ -51,8 +49,7 @@ import json
 import logging
 import threading
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Union
+from typing import Any, Callable, Dict, List, Optional, Set
 
 from panther.core.events.base.event_base import BaseEvent
 from panther.core.events.event_summarizer import EventImportance, EventSummarizer
@@ -117,8 +114,7 @@ class WebObserver(IObserver):
       classified as ``CRITICAL`` always bypass the buffer.
     - **State persistence** -- ``save_state`` / ``restore_state`` serialise
       the ``gui_state`` dict for storage in NiceGUI's
-      ``app.storage.general``.  ``export_history`` / ``import_history``
-      write the full event history to JSON for offline analysis.
+      ``app.storage.general``.
 
     The event flow is:
         ``EventManager.notify`` -> ``WebObserver.on_event`` ->
@@ -137,6 +133,8 @@ class WebObserver(IObserver):
         _subscriptions: List of active ``Subscription`` registrations.
         _batch_buffer: Events waiting to be flushed to batched subscribers.
         _batching_enabled: Whether batching mode is currently active.
+        batch_interval_ms: Flush interval, in milliseconds, set by
+            ``enable_batching``; the caller's flush timer reads it.
         _batch_lock: Lock protecting ``_batch_buffer`` and ``_subscriptions``.
 
     Example::
@@ -162,6 +160,7 @@ class WebObserver(IObserver):
         # Batching state
         self._batch_buffer: List[BaseEvent] = []
         self._batching_enabled: bool = False
+        self.batch_interval_ms: int = 500
         self._batch_lock = threading.Lock()
 
     # ── Event handling (inlined from former GUIObserver) ─────────────
@@ -291,32 +290,34 @@ class WebObserver(IObserver):
             self._subscriptions.append(sub)
         return sub
 
-    def unsubscribe(self, subscription_or_callback: Union[Subscription, Callable]):
-        """Remove a subscriber by ``Subscription`` handle or raw callback reference.
+    def unsubscribe(self, subscription: Subscription):
+        """Remove the subscriber registered under a ``Subscription`` handle.
 
-        For backward compatibility this method accepts either the
-        ``Subscription`` object returned by ``subscribe()`` or the plain
-        callback function.  When a callback is provided, all subscriptions
-        whose callback is the same object (identity check) are removed.
-        No error is raised if the subscriber is not currently registered.
+        Takes only the handle that ``subscribe()`` returned and removes
+        that very registration, by identity: another registration of the
+        same callback and filters stays.  No error is raised if that
+        subscription is no longer registered, so a handle may be removed
+        twice.
 
         Args:
-            subscription_or_callback: The ``Subscription`` handle or the
-                raw callback function to remove.
+            subscription: The ``Subscription`` handle to remove.
+
+        Raises:
+            TypeError: If *subscription* is not a ``Subscription`` (for
+                example the raw callback it was registered with).
         """
+        if not isinstance(subscription, Subscription):
+            raise TypeError(
+                "unsubscribe() takes the Subscription that subscribe() returned, "
+                f"not {type(subscription).__name__}"
+            )
         with self._batch_lock:
-            if isinstance(subscription_or_callback, Subscription):
-                try:
-                    self._subscriptions.remove(subscription_or_callback)
-                except ValueError:
-                    pass
-            else:
-                # Legacy path: match by callback reference
-                self._subscriptions = [
-                    s
-                    for s in self._subscriptions
-                    if s.callback is not subscription_or_callback
-                ]
+            # Not list.remove: Subscription compares by value, so remove would
+            # take the first equal registration rather than this handle.
+            for index, registered in enumerate(self._subscriptions):
+                if registered is subscription:
+                    del self._subscriptions[index]
+                    break
 
     # ── Dispatch ──────────────────────────────────────────────────────
 
@@ -394,18 +395,28 @@ class WebObserver(IObserver):
         When enabled, events destined for batched subscribers are
         accumulated in ``_batch_buffer`` instead of being delivered
         immediately.  The caller is responsible for periodically calling
-        ``_flush_batch()`` (e.g. via a ``ui.timer``) to deliver the
+        ``_flush_batch()`` (e.g. via an ``app.timer``) to deliver the
         buffered events.
 
         WebObserver itself does **not** create timers, keeping it
-        NiceGUI-agnostic.  The ``interval_ms`` parameter serves as a hint
-        to the caller for configuring the flush timer.
+        NiceGUI-agnostic.  It stores ``interval_ms`` as
+        ``batch_interval_ms``, which sizes the caller's flush timer.
 
         Args:
-            interval_ms: Suggested flush interval in milliseconds.  Not
-                used internally; provided as a contract hint for the
-                caller (e.g. ``ExperimentService``).
+            interval_ms: Flush interval in milliseconds, kept as
+                ``batch_interval_ms`` for the caller (e.g.
+                ``ExperimentService``) to read.
+
+        Raises:
+            ValueError: If *interval_ms* is 0 or less; batching is then left
+                as it was.
         """
+        if interval_ms <= 0:
+            raise ValueError(
+                "enable_batching() takes a flush interval in milliseconds "
+                f"above 0, not {interval_ms!r}"
+            )
+        self.batch_interval_ms = interval_ms
         self._batching_enabled = True
 
     def disable_batching(self):
@@ -454,16 +465,18 @@ class WebObserver(IObserver):
     def save_state(self) -> dict:
         """Serialise ``gui_state`` to a JSON-compatible dict for persistence.
 
-        ``BaseEvent`` values are converted via ``to_dict()``.  Other values
-        are tested for JSON serialisability; non-serialisable values are
-        stringified.
+        Reads the snapshot that ``get_gui_state()`` copies under the state
+        lock, so an event arriving meanwhile cannot change the dict being
+        read.  ``BaseEvent`` values are converted via ``to_dict()``.  Other
+        values are tested for JSON serialisability; non-serialisable values
+        are stringified.
 
         Returns:
             A dict suitable for storage in NiceGUI's
             ``app.storage.general``.
         """
         state: Dict[str, Any] = {}
-        for key, value in self.gui_state.items():
+        for key, value in self.get_gui_state().items():
             if isinstance(value, BaseEvent):
                 state[key] = {"__event__": True, **value.to_dict()}
             else:
@@ -485,36 +498,3 @@ class WebObserver(IObserver):
             return
         for key, value in state.items():
             self.gui_state[key] = value
-
-    def export_history(self, path: str):
-        """Write the full event history to a JSON file for offline analysis.
-
-        Each event is serialised via ``BaseEvent.to_dict()``.  Parent
-        directories are created automatically if they do not exist.
-
-        Args:
-            path: Destination filesystem path for the JSON file.
-        """
-        data = [e.to_dict() for e in self.event_history]
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "w") as f:
-            json.dump(data, f, indent=2, default=str)
-
-    def import_history(self, path: str):
-        """Load event history entries from a previously exported JSON file.
-
-        Loaded entries are stored as plain dicts in the
-        ``imported_history`` instance attribute (not reconstructed as
-        ``BaseEvent`` instances) for read-only display purposes.  If the
-        file does not exist, this method is a silent no-op.
-
-        Args:
-            path: Filesystem path to the JSON file to import.
-        """
-        p = Path(path)
-        if not p.exists():
-            return
-        with open(p) as f:
-            data = json.load(f)
-        if isinstance(data, list):
-            self.imported_history: List[Dict[str, Any]] = data

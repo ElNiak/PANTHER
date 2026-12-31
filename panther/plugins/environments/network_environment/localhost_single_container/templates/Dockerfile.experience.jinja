@@ -3,43 +3,68 @@ FROM --platform=linux/amd64 {{ additional_param.base_image if additional_param a
 {% for service in services %}
 FROM --platform=linux/amd64 {{ service.docker_image_tag }} AS {{ service.service_name }}_stage
 
-# Copy files from the service stage to /opt in the final image
-{% for port in service.service_config_to_test.ports %}
-EXPOSE {{ port }}
-{% endfor %}
+# Prepare {{ service.service_name }} in a stage of its own image: the final image
+# takes only its files, not what is set here
 
 # Set container working directory
 # WORKDIR "{{ service.run_cmd["run_cmd"]["working_dir"] }}"
 
 # Add service-specific environment variables
-ENV ROLE="{{ service.role.name }}"
+{# A role is an enum (read by its name) or a str (read as itself), lowercased; a None role reads client, as the role property does; any other value reads empty. #}
+{% set role_name = service.role.name | default(service.role if service.role is string else ("client" if service.role is none else "")) | lower %}
+ENV ROLE="{{ role_name }}"
 ENV UID=${UID}
 ENV GID=${GID}
-{% for key, value in service.environments.items() %}
-ENV {{ key }}="{{ value }}"
+
+{% if service.is_formal_verification_tester is defined and service.is_formal_verification_tester() %}
+# What the tester mounts from this computer under Docker Compose: a build has no
+# volumes, so each folder is a build context
+{% for source in tester_build_sources(services)[service.service_name] %}
+{% if source.read_only %}
+COPY --from={{ source.context }} {{ source.path }} {{ source.target }}
+{% else %}
+{# The folder also holds results, captures and keys: only the sources and headers
+   go in, and none of the image's older ones stays. A link stays a link, as in the
+   mounted folder. #}
+RUN --mount=type=bind,from={{ source.context }},target=/run/panther_tester_model <<'END_OF_THE_TESTER_MODEL'
+set -e
+mkdir -p '{{ source.target }}'
+find '{{ source.target }}' \( -type f -o -type l \) \( -name '*.ivy' -o -name '*.h' \) -delete
+cd /run/panther_tester_model
+find . \( -type f -o -type l \) \( -name '*.ivy' -o -name '*.h' \) -exec sh -c '
+    for file; do mkdir -p "$0/${file%/*}" && cp -P "$file" "$0/$file" || exit 1; done
+' '{{ source.target }}' {} +
+END_OF_THE_TESTER_MODEL
+{% endif %}
 {% endfor %}
 
-# Define the command for the service
-RUN <<EOF
+{% endif %}
+# Prepare and compile the service, in one shell: the compilation reads what the
+# pre-compilation exports. The post-compilation commands wait for the other
+# services, so run.sh runs them.
+{# The delimiter is one no step has a line of: a step's own heredoc may end in EOF. #}
+RUN <<'END_OF_THE_SERVICE_BUILD'
+#!/bin/bash
+# The service's own variables, read as run.sh reads them for the run
+{# Each value as text for a double-quoted string, without the names no shell can
+   export: PANTHER logs a WARNING for each of those. #}
+{% for key, text in (build_exports or {}).get(service.service_name, {}).items() %}
+export {{ key }}="{{ text }}"
+{% endfor %}
+mkdir -p /app/logs/pre-compile /app/logs/compile /app/coordination
+{% if service.is_formal_verification_tester is defined and service.is_formal_verification_tester() %}
+# The final stage copies this folder, which an image may not have
+mkdir -p /usr/local/lib/python3.10
+{% endif %}
 echo "Running pre-compilation commands:"
-{% for cmd in service.run_cmd["pre_compile_cmds"] %}
-{{ cmd }}
+{% for step in service.run_cmd["pre_compile_cmds"] or [] %}
+{{ step if step is string else step.command }}
 {% endfor %}
-EOF
-
-RUN <<EOF
 echo "Running compilation commands:"
-{% for cmd in service.run_cmd["compile_cmds"] %}
-{{ cmd }}
+{% for step in service.run_cmd["compile_cmds"] or [] %}
+{{ step if step is string else step.command }}
 {% endfor %}
-EOF
-
-RUN <<EOF
-echo "Running post-compilation commands:"
-{% for cmd in service.run_cmd["post_compile_cmds"] %}
-{{ cmd }}
-{% endfor %}
-EOF
+END_OF_THE_SERVICE_BUILD
 {% endfor %}
 
 # Final stage
@@ -48,14 +73,34 @@ WORKDIR /
 ENV DEBIAN_FRONTEND=noninteractive
 USER root
 
+# dumpcap records the packets. The base image lets it ask for NET_ADMIN too, and
+# the system does not start a program that asks for a right its container lacks.
+# NET_RAW, which Docker gives every container, is enough to record.
+RUN setcap cap_net_raw=ep /usr/bin/dumpcap || echo "The packets may not be recorded"
+
+# The container's side of the services' ports
+{# A port is a mapping, host first. Two services may share a port. #}
+{% set exposed = [] %}
+{% for service in services %}
+{% for port in service.service_config_to_test.ports if port.split(":")[-1] not in exposed %}
+{% set _ = exposed.append(port.split(":")[-1]) %}
+EXPOSE {{ port.split(":")[-1] }}
+{% endfor %}
+{% endfor %}
+
+# Copy files from each service's stage to /opt in the final image
 {% for service in services %}
 # TODO remove -> put that in config
-{% if "ivy" in service.service_name %}
+{% if service.is_formal_verification_tester is defined and service.is_formal_verification_tester() %}
 COPY --from={{ service.service_name }}_stage /usr/local/lib/python3.10 /usr/local/lib/python3.10
 COPY --from={{ service.service_name }}_stage /opt /opt
+# Its image tells the dynamic loader where under /opt the program's libraries lie
+COPY --from={{ service.service_name }}_stage /etc/ld.so.conf.d /etc/ld.so.conf.d
+RUN ldconfig
 {% else %}
 COPY --from={{ service.service_name }}_stage /opt /opt/{{ service.service_name }}
 {% endif %}
+COPY --from={{ service.service_name }}_stage /app/logs /app/logs/{{ service.service_name }}
 {% endfor %}
 
 USER root
@@ -66,4 +111,4 @@ ENV PATH="/root/.local/bin:/root/.cargo/bin:${PATH}"
 COPY run.sh /run.sh
 ENV RUST_BACKTRACE=1
 RUN chmod +x /run.sh
-ENTRYPOINT [ "/bin/bash", "-x" , "-c", "./run.sh > /app/logs/localhost_stdout.log 2> /app/logs/localhost_stderr.log; {% for service in services %}{% if not test_config.services[service.service_name].implementation.type.name == "testers" %}{% set replacement_path = '/opt/' ~ service.service_name ~ '/' %}{% else %}{% set replacement_path = '/opt/'%}{% endif %}{% for cmd in service.run_cmd["post_run_cmds"] %}{{ cmd | replace("\n", "") | replace('/opt/', replacement_path) | replace("/app/logs/", "/app/logs/" ~ service.service_name ~ "/") }}{% endfor -%}{% endfor -%}" ]
+ENTRYPOINT [ "/bin/bash", "-x" , "-c", "./run.sh > /app/logs/localhost_stdout.log 2> /app/logs/localhost_stderr.log" ]

@@ -2,7 +2,7 @@
 
 from typing import List, Optional
 
-from pydantic import Field, validator
+from pydantic import Field, field_validator
 
 from panther.config.core.components.field_coercion import validate_integer_field
 from panther.config.core.models.environment import ExecutionEnvironmentConfig
@@ -31,18 +31,16 @@ class GperfHeapConfig(ExecutionEnvironmentConfig):
         - GDB: Crash debugging with AddressSanitizer integration.
 
     Inherited fields from ``ExecutionEnvironmentConfig``:
-        - ``enabled``: Whether the plugin is enabled (default: True).
-        - ``collect_metrics``: Whether to collect metrics (default: True).
+        - ``enabled``: false leaves this entry out of its test at load (default: True).
 
     Example YAML::
 
-        execution_environments:
+        execution_environment:
           - type: gperf_heap
             heap_profile_allocation_interval: 524288
             heap_check_type: normal
             enable_leak_check: true
             generate_pdf: true
-            output_format: heap
     """
 
     # Plugin type identifier -- do not change.
@@ -53,9 +51,10 @@ class GperfHeapConfig(ExecutionEnvironmentConfig):
     tcmalloc_library: Optional[str] = Field(
         default=None,
         description=(
-            "Absolute path to libtcmalloc.so. When None, the system "
-            "default location is used (typically discovered via "
-            "LD_PRELOAD or LD_LIBRARY_PATH). Default: None."
+            "Absolute path to the tcmalloc library preloaded into the "
+            "service (LD_PRELOAD). When None, "
+            "/usr/lib/x86_64-linux-gnu/libtcmalloc_and_profiler.so.4 is "
+            "used. Default: None."
         ),
     )
 
@@ -81,12 +80,17 @@ class GperfHeapConfig(ExecutionEnvironmentConfig):
         ),
     )
     heap_profile_time_interval: Optional[int] = Field(
-        default=None,
+        default=10,
         description=(
             "Interval in seconds between automatic heap profile "
-            "snapshots. Useful for fixed-interval monitoring regardless "
-            "of allocation rate. Default: None (time-based snapshots "
-            "disabled)."
+            "snapshots. gperftools checks the interval only while the "
+            "program allocates, so an idle program writes no new one. "
+            "The snapshots already written survive a service that is "
+            "killed, but no analysis of them runs then. docker_compose "
+            "first asks a service that still runs at the end of the "
+            "test, as a server normally does, to stop: the analysis "
+            "runs unless that takes more than 30 seconds. None or 0 "
+            "turns time-based snapshots off. Default: 10."
         ),
     )
     heap_check_type: Optional[str] = Field(
@@ -95,35 +99,46 @@ class GperfHeapConfig(ExecutionEnvironmentConfig):
             "Type of heap checking to apply. Options: 'normal' "
             "(standard checks), 'strict' (stricter checking), "
             "'draconian' (most aggressive, may report more false "
-            "positives). Default: None (heap checking disabled)."
+            "positives). "
+            "The leak checker runs beside the heap profiler, which still "
+            "writes its dumps. A leak it finds, even one of a shell that "
+            "launches the service, makes the service exit with status 1, "
+            "which ends the run early, and the setup logs a WARNING for "
+            "each service it wraps. The report goes to the service's "
+            "stderr log and names the leaking functions: the wrapper sets "
+            "PPROF_PATH=/usr/bin/google-pprof. With 'local', only the "
+            "checks the program declares itself run, so a program that "
+            "declares none reports nothing. The checker's own leak dumps "
+            "stay in the container's /tmp and are not collected. A "
+            "service that is killed never reaches the check at exit. "
+            "docker_compose first sends SIGTERM to one that still runs at "
+            "the end of the test: one that then exits normally reaches it. "
+            "Default: None (HEAPCHECK then follows "
+            "enable_leak_check: normal, or local without "
+            "leak_check_at_exit)."
         ),
     )
 
     # -- Output configuration --
 
-    output_format: str = Field(
-        default="heap",
-        description=(
-            "Output format for the heap profile. Options: 'heap' "
-            "(binary protobuf, viewable with pprof), 'text' "
-            "(human-readable), 'pdf' (graphical allocation graph). "
-            "Default: 'heap'."
-        ),
-    )
     generate_pdf: bool = Field(
         default=True,
         description=(
-            "Generate a PDF allocation-graph visualization from the "
-            "profile data using pprof after profiling completes. "
-            "Requires graphviz to be installed. Default: True."
+            "After the run, render the latest heap dump to a PDF "
+            "allocation graph ('pprof_binary --pdf', given the program "
+            "the dump names), registered as the service's "
+            "heap_profile_pdf output. pprof draws it with graphviz. "
+            "Default: True."
         ),
     )
     generate_text_report: bool = Field(
         default=False,
         description=(
-            "Generate an additional human-readable text report from "
-            "the heap profile. Useful for quick inspection without "
-            "pprof. Default: False."
+            "After the run, write the whole 'pprof_binary --text --lines' "
+            "report of the latest heap dump to a text file, registered "
+            "as the service's heap_text_report output. The heap "
+            "analysis keeps only the report's first 20 lines. "
+            "Default: False."
         ),
     )
 
@@ -133,7 +148,22 @@ class GperfHeapConfig(ExecutionEnvironmentConfig):
         default=False,
         description=(
             "Enable tcmalloc-based memory leak checking. Lighter "
-            "weight than Valgrind Memcheck but less detailed. "
+            "weight than Valgrind Memcheck but less detailed. Sets "
+            "HEAPCHECK=normal unless heap_check_type is given, which "
+            "wins. "
+            "The leak checker runs beside the heap profiler, which still "
+            "writes its dumps. A leak it finds, even one of a shell that "
+            "launches the service, makes the service exit with status 1, "
+            "which ends the run early, and the setup logs a WARNING for "
+            "each service it wraps. The report goes to the service's "
+            "stderr log and names the leaking functions: the wrapper sets "
+            "PPROF_PATH=/usr/bin/google-pprof. With 'local', only the "
+            "checks the program declares itself run, so a program that "
+            "declares none reports nothing. The checker's own leak dumps "
+            "stay in the container's /tmp and are not collected. A "
+            "service that is killed never reaches the check at exit. "
+            "docker_compose first sends SIGTERM to one that still runs at "
+            "the end of the test: one that then exits normally reaches it. "
             "Default: False."
         ),
     )
@@ -141,8 +171,9 @@ class GperfHeapConfig(ExecutionEnvironmentConfig):
         default=True,
         description=(
             "Perform a leak check when the profiled program exits. "
-            "Only effective when enable_leak_check is True. "
-            "Default: True."
+            "Only effective when enable_leak_check is True: False sets "
+            "HEAPCHECK=local (only explicit checker scopes are checked) "
+            "unless heap_check_type is given. Default: True."
         ),
     )
 
@@ -164,68 +195,70 @@ class GperfHeapConfig(ExecutionEnvironmentConfig):
             "management. Default: False."
         ),
     )
-    deep_heap_profile: int = Field(
-        default=0,
-        description=(
-            "Deep heap profiling level. Range: 0 (disabled) to 9 "
-            "(maximum detail). Higher levels track more internal "
-            "allocator metadata at increased overhead. Default: 0."
-        ),
-    )
 
     # -- Filtering options --
 
     exclude_functions: List[str] = Field(
         default_factory=list,
         description=(
-            "List of function names (or patterns) to exclude from "
-            "profiling output during pprof post-processing. "
-            "Default: [] (empty)."
+            "Function names (or regular expressions) that every pprof "
+            "call of the post-run steps leaves out: they are joined "
+            "with '|' into one --ignore pattern. Default: [] (empty)."
         ),
     )
     include_only_functions: List[str] = Field(
         default_factory=list,
         description=(
-            "List of function names (or patterns) to include "
-            "exclusively in profiling output. When non-empty, only "
-            "matching functions appear. Default: [] (include all)."
+            "Function names (or regular expressions) that every pprof "
+            "call of the post-run steps focuses on: they are joined "
+            "with '|' into one --focus pattern. Default: [] (include "
+            "all)."
         ),
     )
 
     # -- Post-processing options --
 
+    pprof_binary: str = Field(
+        default="google-pprof",
+        description=(
+            "Name or absolute path of the pprof program run inside the "
+            "service's container after profiling completes. "
+            "Default: 'google-pprof' (the name under which the profile "
+            "image's google-perftools package installs it)."
+        ),
+    )
+
     pprof_options: List[str] = Field(
         default_factory=list,
         description=(
-            "Additional command-line options passed to the pprof tool "
-            "during post-processing. Example: "
+            "Additional command-line options passed, each as one "
+            "argument, to every pprof call of the post-run steps (the "
+            "heap analysis, the text report and the PDF). Example: "
             "['--nodecount=50', '--inuse_space']. Default: [] (empty)."
         ),
     )
 
     # Universal validators for flexible type conversion
-    @validator("heap_profile_allocation_interval", pre=True)
+    @field_validator("heap_profile_allocation_interval", mode="before")
+    @classmethod
     def validate_allocation_interval(cls, v):
         """Convert string/float to integer for allocation interval."""
         if v is None:
             return v
         return validate_integer_field(v, "heap_profile_allocation_interval")
 
-    @validator("heap_profile_inuse_interval", pre=True)
+    @field_validator("heap_profile_inuse_interval", mode="before")
+    @classmethod
     def validate_inuse_interval(cls, v):
         """Convert string/float to integer for inuse interval."""
         if v is None:
             return v
         return validate_integer_field(v, "heap_profile_inuse_interval")
 
-    @validator("heap_profile_time_interval", pre=True)
+    @field_validator("heap_profile_time_interval", mode="before")
+    @classmethod
     def validate_time_interval(cls, v):
         """Convert string/float to integer for time interval."""
         if v is None:
             return v
         return validate_integer_field(v, "heap_profile_time_interval")
-
-    @validator("deep_heap_profile", pre=True)
-    def validate_deep_heap_profile(cls, v):
-        """Convert string/float to integer for deep heap profile level."""
-        return validate_integer_field(v, "deep_heap_profile")

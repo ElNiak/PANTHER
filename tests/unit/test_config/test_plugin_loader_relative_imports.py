@@ -71,20 +71,90 @@ class TestRelativeImportSupport:
         finally:
             sys.modules.pop("standalone_test", None)
 
-    def test_module_registered_under_both_names(self, tmp_path):
-        """Module in a package should be in sys.modules under both names."""
+    def test_module_registered_under_its_qualified_name_only(self, tmp_path):
+        """Module in a package is in sys.modules under its dotted name, not its stem."""
         pkg = tmp_path / "regpkg"
         pkg.mkdir()
         (pkg / "__init__.py").write_text("")
-        (pkg / "mod.py").write_text("x = 1")
+        (pkg / "regmod.py").write_text("x = 1")
 
         sys.path.insert(0, str(tmp_path))
         try:
-            PluginManagerUtils.load_module_from_file(pkg / "mod.py", "regpkg_mod")
-            assert "regpkg_mod" in sys.modules
-            assert "regpkg.mod" in sys.modules
+            module = PluginManagerUtils.load_module_from_file(
+                pkg / "regmod.py", "regmod"
+            )
+            assert sys.modules["regpkg.regmod"] is module
+            assert "regmod" not in sys.modules
         finally:
             sys.path.pop(0)
             for key in list(sys.modules):
-                if "regpkg" in key:
+                if key.startswith("regpkg") or key == "regmod":
                     del sys.modules[key]
+
+
+@pytest.fixture
+def broken_plugin(tmp_path, monkeypatch):
+    """Return a package's plugin file, and take what it loads out again."""
+    package = tmp_path / "brokenpkg"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    yield package / "plug.py"
+    for name in [name for name in sys.modules if name.startswith("brokenpkg")]:
+        del sys.modules[name]
+
+
+class TestAFileThatRaises:
+    @pytest.mark.parametrize(
+        ("statement", "raised"),
+        [("raise NameError('a typo')", NameError), ("raise SystemExit(3)", SystemExit)],
+    )
+    def test_it_is_run_again_once_it_is_repaired(
+        self, broken_plugin, statement, raised
+    ):
+        broken_plugin.write_text(statement)
+        for _ in range(2):
+            with pytest.raises(raised):
+                PluginManagerUtils.load_module_from_file(broken_plugin)
+            assert "brokenpkg.plug" not in sys.modules
+            assert "brokenpkg" in sys.modules  # The package itself is whole
+
+        broken_plugin.write_text("value = 'repaired'")
+
+        module = PluginManagerUtils.load_module_from_file(broken_plugin)
+        assert module.value == "repaired"
+        assert sys.modules["brokenpkg.plug"] is module
+
+    def test_its_package_that_failed_too_is_run_again(self, broken_plugin):
+        package_file = broken_plugin.with_name("__init__.py")
+        package_file.write_text("from .plug import value")
+        broken_plugin.write_text("raise NameError('a typo')")
+        with pytest.raises(NameError):
+            PluginManagerUtils.load_module_from_file(broken_plugin)
+        assert "brokenpkg" not in sys.modules
+
+        broken_plugin.write_text("value = 'repaired'")
+        PluginManagerUtils.load_module_from_file(broken_plugin)
+
+        assert sys.modules["brokenpkg"].value == "repaired"
+
+    def test_a_package_that_exits_leaves_nothing(self, broken_plugin):
+        broken_plugin.with_name("__init__.py").write_text("raise SystemExit(3)")
+        broken_plugin.write_text("value = 1")
+
+        with pytest.raises(SystemExit):
+            PluginManagerUtils.load_module_from_file(broken_plugin)
+
+        assert not [name for name in sys.modules if name.startswith("brokenpkg")]
+
+    def test_a_module_it_put_in_its_place_stays(self, broken_plugin):
+        broken_plugin.write_text(
+            "import sys, types\n"
+            "sys.modules[__name__] = types.ModuleType('stand_in')\n"
+            "raise NameError('a typo')"
+        )
+
+        with pytest.raises(NameError):
+            PluginManagerUtils.load_module_from_file(broken_plugin)
+
+        assert sys.modules["brokenpkg.plug"].__name__ == "stand_in"

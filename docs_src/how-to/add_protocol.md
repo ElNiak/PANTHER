@@ -15,11 +15,15 @@ and the [full API reference](../panther/panther/plugins/index.md) for all classe
 
 ## Step 1: Create Protocol Directory
 
+From the root of a clone of the repository, with PANTHER installed from it in editable mode (`pip install -e .`):
+
 ```bash
 mkdir -p panther/plugins/protocols/client_server/myprotocol
 ```
 
 ## Step 2: Register the Protocol
+
+In `myprotocol/myprotocol.py`, the file that plugin discovery imports:
 
 ```python
 from panther.plugins.core.plugin_decorators import register_protocol

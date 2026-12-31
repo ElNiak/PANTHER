@@ -1,10 +1,11 @@
-"""ConfigService -- configuration validation, YAML generation, and form-model adaptation.
+"""ConfigService -- configuration loading, validation, and form-model adaptation.
 
 This module provides a service-layer facade over PANTHER's experiment
 configuration system.  It handles every configuration-related operation
 that the web UI needs: loading and saving YAML files, validating them
-against Pydantic schemas, resolving variable interpolations, and browsing
-existing config files on disk.
+against Pydantic schemas, merging the Config Builder's form data with the
+keys a loaded file holds beyond them, and browsing existing config files on
+disk.
 
 The service is intentionally stateless -- each method receives its inputs
 explicitly and returns plain Python objects (dicts, strings, lists).  This
@@ -127,10 +128,11 @@ class ConfigService:
         """Perform quick structural validation of a YAML config string.
 
         Runs a two-step check: first verifying YAML syntax, then applying
-        lightweight structural rules (presence of a ``tests`` section, valid
-        log-level if ``logging`` is provided).  This is faster than full
-        Pydantic validation and is suitable for on-keystroke feedback in
-        the config-builder UI.
+        lightweight structural rules (valid log-level if ``logging`` is
+        provided, a ``tests`` section that is a non-empty list of mappings,
+        and a ``metadata`` that is a mapping, null or absent).  This is
+        faster than full Pydantic validation and is suitable for
+        on-keystroke feedback in the config-builder UI.
 
         Args:
             yaml_content: Raw YAML text to validate.
@@ -142,7 +144,9 @@ class ConfigService:
         # Step 1: YAML syntax check
         try:
             data = yaml.safe_load(yaml_content)
-        except yaml.YAMLError as e:
+        except (yaml.YAMLError, ValueError) as e:
+            # PyYAML raises a plain ValueError, not a YAMLError, for some
+            # values, such as a date that does not exist.
             return f"YAML syntax error: {e}"
 
         if not isinstance(data, dict):
@@ -169,6 +173,14 @@ class ConfigService:
         if not isinstance(data["tests"], list) or len(data["tests"]) == 0:
             return "'tests' must be a non-empty list"
 
+        for index, test in enumerate(data["tests"]):
+            if not isinstance(test, dict):
+                return f"tests[{index}] must be a mapping"
+
+        metadata = data.get("metadata")
+        if metadata is not None and not isinstance(metadata, dict):
+            return "'metadata' must be a mapping"
+
         return None
 
     def yaml_to_dict(self, yaml_content: str) -> Optional[dict]:
@@ -178,25 +190,14 @@ class ConfigService:
             yaml_content: Raw YAML text.
 
         Returns:
-            The parsed dict, or ``None`` if the text is not valid YAML.
+            The parsed dict, or ``None`` if the text is not valid YAML or
+            holds a value the parser raises ``ValueError`` for.
         """
         try:
             return yaml.safe_load(yaml_content)
-        except yaml.YAMLError as e:
+        except (yaml.YAMLError, ValueError) as e:
             logger.warning("Failed to parse YAML: %s", e)
             return None
-
-    def dict_to_yaml(self, data: dict) -> str:
-        """Serialise a Python dict to a YAML string.
-
-        Args:
-            data: The dictionary to serialise.
-
-        Returns:
-            A YAML-formatted string with block style and original key order
-            preserved.
-        """
-        return yaml.dump(data, default_flow_style=False, sort_keys=False)
 
     def load_config(self, path) -> dict:
         """Load and parse an experiment-config YAML file from disk.
@@ -248,6 +249,9 @@ class ConfigService:
     def list_configs(self, directory=None) -> list[dict]:
         """List YAML config files in a single directory (non-recursive).
 
+        A file whose name starts with a dot is hidden and is left out, and so
+        is a file that is deleted while the directory is listed.
+
         Args:
             directory: Directory to scan.  Defaults to
                 ``<project_root>/experiment-config/base/``.
@@ -265,16 +269,22 @@ class ConfigService:
             return []
         results = []
         for f in sorted(d.iterdir()):
-            if f.is_file() and f.suffix in (".yaml", ".yml"):
-                results.append(
-                    {
-                        "name": f.name,
-                        "path": str(f),
-                        "modified": datetime.fromtimestamp(
-                            f.stat().st_mtime, tz=timezone.utc
-                        ),
-                    }
-                )
+            if f.name.startswith(".") or f.suffix not in (".yaml", ".yml"):
+                continue
+            if not f.is_file():
+                continue
+            try:
+                modified = f.stat().st_mtime
+            except FileNotFoundError:
+                logger.debug("Config file vanished while it was listed: %s", f)
+                continue
+            results.append(
+                {
+                    "name": f.name,
+                    "path": str(f),
+                    "modified": datetime.fromtimestamp(modified, tz=timezone.utc),
+                }
+            )
         logger.debug("Listed %d config files in %s", len(results), d)
         return results
 
@@ -299,30 +309,38 @@ class ConfigService:
         logger.debug("Listing configs recursively from: %s", root)
         return ConfigurationLoader.list_configs_recursive(root)
 
-    @staticmethod
-    def _extract_config_summary(path: Path) -> dict:
-        """Extract a lightweight summary dict from a config YAML file."""
-        return ConfigurationLoader.extract_config_summary(path)
-
     def validate_config_detailed(self, data: dict) -> list["FieldError"]:
-        """Run full Pydantic-based validation and return per-field findings.
+        """Validate a parsed config as panther run builds it; return per-field findings.
 
         Unlike ``validate_yaml`` (which performs quick structural checks on
-        raw YAML text), this method delegates to
+        raw YAML text), this method runs plugin discovery once per process,
+        so that each plugin's config class is registered, then delegates to
         ``panther.config.core.components.validators.validate_config_dict``
-        (PANTHER's exhaustive config validator) and converts the result into
-        a flat list of ``FieldError`` instances suitable for rendering in
-        the config-builder form.
+        and converts the result into a flat list of ``FieldError`` instances
+        suitable for rendering in the config-builder form. That check scans the
+        plugin folders again each time a service's plugin is not registered.
 
         Args:
-            data: A parsed config dict (as returned by ``yaml_to_dict``).
+            data: A parsed config dict (as returned by ``yaml_to_dict``). It
+                is not modified.
 
         Returns:
-            A list of ``FieldError`` instances.  An empty list means the
-            config is fully valid.
+            A list of ``FieldError`` instances. An empty list means the config
+            passed PANTHER's model check, the experiment build that panther
+            run performs (each plugin's config class included) and the
+            business rules, that a plugin of its type serves each service,
+            and that its top-level keys all name a section PANTHER knows; one
+            warning, right after the errors, names those that do not. Whether
+            an environment's plugin exists, environment-variable overrides,
+            undeclared service-level keys and the global sections other than
+            logging are not checked.
         """
         from panther.config.core.components.validators import validate_config_dict
+        from panther.webapp.components.forms.plugin_forms import (
+            ensure_plugins_discovered,
+        )
 
+        ensure_plugins_discovered()
         result = validate_config_dict(data)
 
         errors: list[FieldError] = []
@@ -356,51 +374,3 @@ class ConfigService:
             A new dict containing the merged result.
         """
         return deep_merge(copy.deepcopy(base), overlay)
-
-    def resolve_interpolations(self, data: dict) -> dict:
-        """Resolve ``${section.key}`` variable interpolations in config values.
-
-        Walks the config dict recursively and replaces every
-        ``${dot.separated.path}`` reference with the value found at that
-        path within the same dict.  References that cannot be resolved are
-        left as-is.  The input dict is not mutated.
-
-        Args:
-            data: A parsed config dict potentially containing interpolation
-                placeholders.
-
-        Returns:
-            A deep copy of *data* with all resolvable placeholders replaced
-            by their concrete values.
-        """
-        import re
-
-        result = copy.deepcopy(data)
-        pattern = re.compile(r"\$\{([^}]+)\}")
-
-        def _lookup(keys_str, root):
-            node = root
-            for k in keys_str.split("."):
-                if isinstance(node, dict) and k in node:
-                    node = node[k]
-                else:
-                    return None
-            return node if not isinstance(node, dict) else None
-
-        def _resolve(value, root):
-            if isinstance(value, str):
-                return pattern.sub(
-                    lambda m: (
-                        str(v)
-                        if (v := _lookup(m.group(1), root)) is not None
-                        else m.group(0)
-                    ),
-                    value,
-                )
-            elif isinstance(value, dict):
-                return {k: _resolve(v, root) for k, v in value.items()}
-            elif isinstance(value, list):
-                return [_resolve(v, root) for v in value]
-            return value
-
-        return _resolve(result, result)

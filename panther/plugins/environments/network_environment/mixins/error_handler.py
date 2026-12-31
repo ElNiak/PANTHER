@@ -1,12 +1,12 @@
-from typing import Any, Callable, Dict, List, Optional, Tuple, Type
-
 """Mixin for standardized error handling and recovery."""
 
 import re
+import shlex
 import subprocess
-import traceback
-from functools import wraps
+from types import SimpleNamespace
+from typing import Any, Callable, Dict, List, Optional, Type
 
+from panther.core.command_processor import masked_output
 from panther.core.exceptions.fast_fail import (
     CertificateException,
     ConfigurationException,
@@ -22,104 +22,68 @@ from panther.core.exceptions.fast_fail import (
     ServiceStartException,
     TimeoutCascadeException,
 )
+from panther.plugins.environments.network_environment.utils import first_error_line
+
+# What docker says, in lower case, of a container that is not there
+_NO_CONTAINER = "no such container"
+
+
+class ContainerRemoval:
+    """What is known of the removal of an environment's one container.
+
+    An environment without a lifecycle manager gets one of these in its place
+    when Docker does not remove its container. The environment's teardown and the
+    test case then find the error, and the command that removes what is left,
+    where they find those of a Docker Compose environment.
+    """
+
+    def __init__(self, container_name: str):
+        """Start with no error.
+
+        Args:
+            container_name: The name of the environment's container.
+        """
+        self.container_name = container_name
+        self.teardown_error: Optional[str] = None
+
+    def removal_command(self) -> str:
+        """Return the shell command that removes the container.
+
+        Returns:
+            The command, quoted for a shell.
+        """
+        return shlex.join(["docker", "rm", "-f", self.container_name])
 
 
 class ErrorHandlerMixin:
-    """
-
-    Mixin providing standardized error handling and recovery mechanisms.
+    """Mixin providing standardized error handling and recovery mechanisms.
 
     This mixin eliminates duplicated error handling patterns across network environments.
     """
 
-    def handle_deployment_error(
-        self,
-        error: Exception,
-        cleanup_func: Optional[Callable] = None,
-        context: str = "deployment",
-    ) -> None:
-        """
-        Handle deployment errors with consistent logging and optional cleanup.
+    def safe_docker_cleanup(self, container_name: Optional[str]) -> None:
+        """Stop and remove an environment's container, and remove its image.
+
+        All three commands are tried, whatever becomes of the one before, and
+        nothing is raised. A container that Docker did not remove, because it
+        refused or gave no answer in time, is a WARNING and is kept as the
+        ``teardown_error`` of the environment's lifecycle manager, so that the
+        teardown is told as failed. A container that was not stopped but then
+        was removed is a WARNING only. A container that is not there is
+        neither, and an image that was not removed is a DEBUG line, since
+        another container may use it.
 
         Args:
-            error: The exception that occurred
-            cleanup_func: Optional cleanup function to call
-            context: Context description for error messages
+            container_name: Name of the container to clean up; without one,
+                nothing was started and nothing is run
         """
-        # Log the error with full context
-        self.logger.error(f"Error during {context}: {type(error).__name__}: {error}")
+        # What an earlier clean-up kept says nothing about this one
+        if isinstance(getattr(self, "lifecycle_manager", None), ContainerRemoval):
+            self.lifecycle_manager = None
+        if not container_name:
+            self.logger.debug("No container to clean up: it was given no name")
+            return
 
-        # Log additional details for specific error types
-        if isinstance(error, subprocess.CalledProcessError):
-            self.logger.error(f"Command failed: {' '.join(error.cmd)}")
-            if error.stderr:
-                self.logger.error(f"Error output: {error.stderr}")
-            if error.stdout:
-                self.logger.debug(f"Standard output: {error.stdout}")
-
-        # Log full traceback at debug level
-        self.logger.debug(f"Full traceback:\n{traceback.format_exc()}")
-
-        # Attempt cleanup if function provided
-        if cleanup_func:
-            try:
-                self.logger.info(f"Attempting cleanup after {context} error")
-                cleanup_func()
-            except Exception as cleanup_error:
-                self.logger.error(f"Cleanup failed: {cleanup_error}")
-
-    def safe_cleanup(self, *cleanup_functions: Callable) -> None:
-        """
-        Execute multiple cleanup functions safely without raising exceptions.
-
-        Args:
-            *cleanup_functions: Variable number of cleanup functions to execute
-        """
-        for func in cleanup_functions:
-            try:
-                func_name = getattr(func, "__name__", str(func))
-                self.logger.debug(f"Executing cleanup function: {func_name}")
-                func()
-            except Exception as e:
-                self.logger.error(f"Cleanup function {func_name} failed: {e}")
-                # Continue with other cleanup functions
-
-    def with_error_handling(self, operation: str, cleanup_on_error: bool = True):
-        """
-        Decorator for methods that need consistent error handling.
-
-        Args:
-            operation: Description of the operation being performed
-            cleanup_on_error: Whether to call cleanup on error
-        """
-
-        def decorator(func):
-            @wraps(func)
-            def wrapper(self, *args, **kwargs):
-                try:
-                    self.logger.info(f"Starting {operation}")
-                    result = func(self, *args, **kwargs)
-                    self.logger.info(f"Completed {operation} successfully")
-                    return result
-                except Exception as e:
-                    self.handle_deployment_error(
-                        e,
-                        cleanup_func=self._safe_cleanup if cleanup_on_error else None,
-                        context=operation,
-                    )
-                    raise
-
-            return wrapper
-
-        return decorator
-
-    def safe_docker_cleanup(self, container_name: str) -> None:
-        """
-        Safely clean up Docker containers and images.
-
-        Args:
-            container_name: Name of the container to clean up
-        """
         cleanup_commands = [
             (["docker", "stop", container_name], "stop container"),
             (["docker", "rm", "--force", container_name], "remove container"),
@@ -127,98 +91,73 @@ class ErrorHandlerMixin:
         ]
 
         for command, description in cleanup_commands:
-            try:
-                self.logger.debug(f"Attempting to {description}: {container_name}")
-                if hasattr(self, "execute_command"):
-                    self.execute_command(command, check=False, timeout=30)
-                else:
-                    subprocess.run(command, capture_output=True, text=True, timeout=30)
+            self.logger.debug(f"Attempting to {description}: {container_name}")
+            refusal = self._docker_refusal(command)
+            if refusal is None:
                 self.logger.debug(f"Successfully {description}")
-            except Exception as e:
-                self.logger.debug(f"Failed to {description}: {e}")
-                # Continue with next cleanup command
+            elif command[1] == "rmi" or _NO_CONTAINER in refusal.lower():
+                self.logger.debug(f"docker did not {description}: {refusal}")
+            else:
+                verb = description.split()[0]
+                error = (
+                    f"docker did not {verb} the container '{container_name}': {refusal}"
+                )
+                self.logger.warning(error)
+                if command[1] == "rm":
+                    self._keep_removal_error(container_name, error)
 
-    def safe_process_cleanup(self, processes: List[subprocess.Popen]) -> None:
-        """
-        Safely terminate a list of processes.
-
-        Args:
-            processes: List of Popen objects to terminate
-        """
-        for proc in processes:
-            if proc and proc.poll() is None:
-                try:
-                    self.logger.debug(f"Terminating process {proc.pid}")
-                    proc.terminate()
-
-                    # Wait for graceful termination
-                    try:
-                        proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        self.logger.debug(f"Force killing process {proc.pid}")
-                        proc.kill()
-                        proc.wait()
-
-                    # Close log files if they exist
-                    if hasattr(proc, "_log_files"):
-                        for file_handle in proc._log_files:
-                            try:
-                                file_handle.close()
-                            except Exception:
-                                pass
-
-                except Exception as e:
-                    self.logger.error(f"Error terminating process {proc.pid}: {e}")
-
-    def retry_on_error(
-        self,
-        func: Callable,
-        max_retries: int = 3,
-        retry_exceptions: tuple = (Exception),
-        delay: int = 5,
-        context: str = "operation",
-    ) -> Any:
-        """
-        Retry a function on specified exceptions.
+    def _docker_refusal(self, command: List[str]) -> Optional[str]:
+        """Run one docker command of a clean-up and say why it did not work.
 
         Args:
-            func: Function to execute
-            max_retries: Maximum number of retries
-            retry_exceptions: Tuple of exceptions to retry on
-            delay: Delay between retries in seconds
-            context: Context description for logging
+            command: The command and its arguments.
 
         Returns:
-            Result of successful function execution
-
-        Raises:
-            The last exception if all retries fail
+            None when the command worked; else one line, with no secret in it:
+            docker's own error, or what kept docker from answering.
         """
-        import time
+        try:
+            if hasattr(self, "execute_command"):
+                result = self.execute_command(command, check=False, timeout=30)
+            else:
+                result = subprocess.run(
+                    command,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=30,
+                )
+            if result.returncode == 0:
+                return None
+            # Masked before it is cut to a line: a secret may run over several
+            said = masked_output(result.stderr or "")
+            return first_error_line(
+                SimpleNamespace(stderr=said, returncode=result.returncode)
+            )
+        except subprocess.TimeoutExpired as e:
+            # Its own text prints the command
+            return f"no answer within {e.timeout} s"
+        except Exception as e:
+            self.logger.debug(f"No answer of docker {command[1]}: {type(e).__name__}")
+            lines = masked_output(str(e)).strip().splitlines()
+            return lines[0] if lines else type(e).__name__
 
-        last_exception = None
+    def _keep_removal_error(self, container_name: str, error: str) -> None:
+        """Keep the error of a removal where a teardown's error is looked for.
 
-        for attempt in range(max_retries + 1):
-            try:
-                return func()
-            except retry_exceptions as e:
-                last_exception = e
-                if attempt < max_retries:
-                    self.logger.warning(
-                        f"{context} failed (attempt {attempt + 1}/{max_retries + 1}): {e}"
-                    )
-                    self.logger.info(f"Retrying in {delay} seconds...")
-                    time.sleep(delay)
-                else:
-                    self.logger.error(
-                        f"{context} failed after {max_retries + 1} attempts: {e}"
-                    )
-
-        raise last_exception
+        Args:
+            container_name: Name of the container that was not removed.
+            error: What to tell of it.
+        """
+        manager = getattr(self, "lifecycle_manager", None)
+        if manager is None:
+            manager = self.lifecycle_manager = ContainerRemoval(container_name)
+        known = getattr(manager, "teardown_error", None)
+        manager.teardown_error = f"{known}; {error}" if known else error
 
     def ensure_cleanup_on_exit(self, cleanup_func: Callable) -> None:
-        """
-        Register a cleanup function to be called on exit.
+        """Register a cleanup function to be called on exit.
 
         Args:
             cleanup_func: Function to call on exit
@@ -387,8 +326,7 @@ class ErrorClassifier:
         command: Optional[str] = None,
         returncode: Optional[int] = None,
     ) -> Optional[PantherException]:
-        """
-        Classify an error message and return appropriate PantherException.
+        """Classify an error message and return appropriate PantherException.
 
         Args:
             error_message: The error message to classify
@@ -536,8 +474,7 @@ class ErrorClassifier:
         error: subprocess.CalledProcessError,
         context: Optional[Dict[str, Any]] = None,
     ) -> PantherException:
-        """
-        Classify a subprocess.CalledProcessError into appropriate PantherException.
+        """Classify a subprocess.CalledProcessError into appropriate PantherException.
 
         Args:
             error: The subprocess error

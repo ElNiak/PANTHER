@@ -1,12 +1,15 @@
 """Protocol plugins for the PANTHER network testing framework.
 
 Provides protocol-specific implementations for network protocol testing
-and validation. Each protocol plugin defines metadata, configuration
-schemas, and version-specific parameters.
+and validation. Each protocol plugin registers its metadata with
+`@register_protocol()`, and a configuration schema only where it has one;
+version-specific settings live with each implementation.
 
 Protocol Categories:
-    - **client_server** – QUIC, HTTP, MiniP (traditional client-server)
-    - **peer_to_peer** – BitTorrent (peer-to-peer)
+    - **client_server** – QUIC, MiniP, BGP (traditional client-server); HTTP
+      is an empty placeholder
+    - **peer_to_peer** – BitTorrent (peer-to-peer), an empty placeholder: no
+      protocol is registered yet
 
 Design Principles:
     1. **Protocol Agnostic** – core framework never hard-codes protocol logic.
@@ -17,9 +20,11 @@ Design Principles:
        scenario categories.
 
 Key Components:
-    - `IProtocolManager` – abstract base providing `validate_config()`,
-      `load_config()`, `get_version_parameters(version)`,
-      `get_default_server_port()`, `get_default_client_port()`.
+    - `IProtocolManager` – base class providing `validate_config()`,
+      `load_config()` and a `handle_event()` that does nothing by
+      itself; each protocol class adds `get_default_server_port()`,
+      `get_default_client_port()` and `get_transport()` (`"udp"` or
+      `"tcp"`, which a service's default port mapping takes).
     - Protocol decorators – metadata registration for discovery
       (name, type, versions, capabilities, config_schema).
     - Version management – e.g. QUIC rfc9000, draft29, draft27,
@@ -35,6 +40,6 @@ Example:
     from panther.plugins.protocols.client_server.quic import QUICProtocol
     protocol = QUICProtocol()
     config = protocol.load_config()
-    params = protocol.get_version_parameters('rfc9000')
+    port = QUICProtocol.get_default_server_port()
     ```
 """

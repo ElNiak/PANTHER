@@ -1,0 +1,188 @@
+{# Macros that read how the variables of one service refer to each other. The
+   compose file and the entrypoint import them. Each but the last two answers
+   with names a shell can export, separated by blanks: split() makes a list of
+   them. #}
+
+{# The names a value refers to, as $NAME or ${NAME...}, also inside a $(...) or
+   another ${...}. $$ is one dollar and refers to nothing. The pattern turns each
+   reference into its name and every other character into a blank. #}
+{% macro names_in(value) %}
+{{ value | string | regex_replace('(?s)\\$\\$|\\$(?:\\{[#!]?)?([A-Za-z_][A-Za-z0-9_]*)|.', '\\1 ') }}
+{% endmacro %}
+
+{# The names of an environment that a shell can export, in the file's order. #}
+{% macro shell_names(environment) %}
+{% for name in environment or {} if name and not name | regex_replace('[A-Za-z_][A-Za-z0-9_]*\\Z', '') %}
+{{ name }}
+{% endfor %}
+{% endmacro %}
+
+{# The names a variable's value leads to: those it refers to, those their values
+   refer to, and so on. The list grows while the loop reads it, by names it does
+   not hold yet, so a circle of names ends the loop. #}
+{% macro names_behind(name, environment) %}
+{% set found = names_in(environment[name]).split() | unique(true) | list %}
+{% for other in found if other in environment %}
+{% for further in names_in(environment[other]).split() if further not in found %}
+{% set _ = found.append(further) %}
+{% endfor %}
+{% endfor %}
+{{ found | join(' ') }}
+{% endmacro %}
+
+{# The variables whose value leads back to their own name, such as P=$P:/mine, or
+   A=$B and B=$A. Only the container has the value they start from: its image's. #}
+{% macro names_in_a_circle(environment) %}
+{% for name in shell_names(environment).split() if name in names_behind(name, environment).split() %}
+{{ name }}
+{% endfor %}
+{% endmacro %}
+
+{# The order that exports each variable after those its value leads to: the file's
+   order, but for a variable that an earlier one needs. The variables of a circle
+   keep the file's order, so the first of them reads the others' earlier values. #}
+{% macro export_order(environment) %}
+{% set names = shell_names(environment).split() %}
+{% set needs = {} %}
+{% for name in names %}
+{% set _ = needs.update({name: names_behind(name, environment).split() | select('in', names) | list}) %}
+{% endfor %}
+{% set ordered = [] %}
+{% for name in names if name not in ordered %}
+{# What a variable needs is needed by all that need it: fewer needs come first. #}
+{% set first = [] %}
+{% for other in names if other in needs[name] and name not in needs[other] and other not in ordered %}
+{% set _ = first.append(((needs[other] + [other]) | unique(true) | list | length, loop.index, other)) %}
+{% endfor %}
+{% for _, _, other in first | sort %}
+{% set _ = ordered.append(other) %}
+{% endfor %}
+{% set _ = ordered.append(name) %}
+{% endfor %}
+{{ ordered | join(' ') }}
+{% endmacro %}
+
+{# The names behind a variable that Docker Compose would read with a value that is
+   not the service's own. It reads every service's $NAME from one environment, where
+   the last service that sets a name wins, and PANTHER sets the five names below
+   over any service's. #}
+{% macro names_of_others(name, service, services) %}
+{% set own = service.environments or {} %}
+{% for needed in names_behind(name, own).split() %}
+{% set of_panther = needed in ('COMPOSE_PROJECT_NAME', 'COMPOSE_FILE', 'OUTPUT_DIR', 'UID', 'GID') %}
+{% set differs = namespace(found=of_panther and needed in own) %}
+{% for other in services or [] if other.service_name != service.service_name and needed in (other.environments or {}) and not of_panther %}
+{% if needed not in own or own[needed] | string != other.environments[needed] | string %}
+{% set differs.found = true %}
+{% endif %}
+{% endfor %}
+{% if differs.found %}
+{{ needed }}
+{% endif %}
+{% endfor %}
+{% endmacro %}
+
+{# The variables of a service that the compose file leaves to the entrypoint,
+   which works them out in the container: those whose value leads to a variable
+   that names itself, and those whose value leads to a name that another service
+   or PANTHER sets otherwise. #}
+{% macro left_to_the_entrypoint(service, services) %}
+{% set own = service.environments or {} %}
+{% set circle = names_in_a_circle(own).split() %}
+{% for name in shell_names(own).split() if name in circle or names_behind(name, own).split() | select('in', circle) | list or names_of_others(name, service, services).split() %}
+{{ name }}
+{% endfor %}
+{% endmacro %}
+
+{# A text with the variables of values put in, as Docker Compose reads $NAME,
+   ${NAME} and ${NAME:-word} with its -, :+, +, :? and ? forms. What is put in
+   holds each dollar as $$, so nothing that follows it can join it to a name. The
+   words are read with a stack: a word can hold references and braces of its own.
+   Without kept, the text is itself one to put in: each reference is worked out,
+   and any other dollar is doubled. With kept, it is a text of the compose file,
+   where these stay as written, for Docker Compose to read or to refuse:
+   - a reference to a name in kept;
+   - a :? or ? form without a value, so that Docker Compose stops with its text;
+   - in the word of a reference that stays, a name whose value holds a brace or a
+     line break, which cannot be written there;
+   - a dollar that opens nothing, but for one in a word, which is doubled;
+   - all that stands inside a ${ which opens no reference or is not closed.
+   The second and the third need a name in unshared, or Docker Compose would read
+   another service's value. It reads a value of its own command there, in which
+   $$ and a name that is not set stand as text. For any other name an empty text
+   takes the place of the second, and nothing right can be written for the third:
+   the value is put in, and Docker Compose reads it wrong or refuses the file. #}
+{% macro with_values(text, values, kept=none, unshared=()) %}
+{% set in_file = kept is not none %}
+{% set stack = [{'opened': '', 'name': '', 'text': ''}] %}
+{% set tokens = text | string | regex_replace('(?s)(\\$\\$|\\$\\{[A-Za-z_][A-Za-z0-9_]*(?::?[-+?]|(?=\\}))|\\$[A-Za-z_][A-Za-z0-9_]*|\\$\\{|[{}$]|[^${}]+)', '\\1\x00') %}
+{% for token in tokens.split('\x00') if token %}
+{% set piece = namespace(text=token) %}
+{% set refused = in_file and stack | selectattr('opened', 'equalto', '${') | list %}
+{% set opens = token == '{' or token[0] == '$' and token not in ('$', '$$') %}
+{% if opens %}
+{% set name = token | regex_replace('[^A-Za-z0-9_]', '') %}
+{% set given = values.get(name) if ':' in token else name in values %}
+{% set stays = refused or not name or name in (kept or []) or '?' in token and not given and name in unshared %}
+{% set _ = stack.append({'opened': token if in_file or token != '${' else '$${', 'name': name, 'given': given, 'stays': stays, 'text': ''}) %}
+{% set piece.text = '' %}
+{% elif token == '$' and not refused and (not in_file or stack | selectattr('name') | list) %}
+{% set piece.text = '$$' %}
+{% endif %}
+{% if token == '}' and stack | length > 1 or opens and '{' not in token %}
+{% set part = stack.pop() %}
+{% set value = values.get(part.name, '') %}
+{% set in_a_word = stack | selectattr('name') | selectattr('stays') | list %}
+{% set written = part.opened ~ part.text ~ '}' if '{' in part.opened else '${' ~ part.name ~ '}' %}
+{% if refused and '{' not in part.opened %}
+{% set piece.text = part.opened %}
+{% elif part.stays %}
+{% set piece.text = written %}
+{% elif '+' in part.opened or '-' in part.opened and not part.given %}
+{% set piece.text = part.text if '-' in part.opened or part.given else '' %}
+{% elif in_a_word and part.name in unshared and value != value | regex_replace('[{}\n]', '') %}
+{% set piece.text = written %}
+{% else %}
+{% set piece.text = value %}
+{% endif %}
+{% endif %}
+{% set _ = stack[-1].update(text=stack[-1].text ~ piece.text) %}
+{% endfor %}
+{% if in_file and stack | selectattr('name') | list %}
+{{- text -}}
+{% else %}
+{% for part in stack %}{{ '$' if part.name }}{{ part.opened ~ part.text }}{% endfor %}
+{% endif %}
+{% endmacro %}
+
+{# The value the compose file gives a variable: the text as written. A name no
+   shell can export, such as my.key, reaches the container through this file only,
+   so there the service's own variables are put in, worked out in the order the
+   entrypoint exports them. Nothing knows the image's value before the container
+   exists: a variable that names itself starts from an empty text there, with or
+   without another service. A name this service does not set is empty in the
+   values put in. In the text itself it is empty when another service sets it,
+   and stays when none does: Docker Compose then reads the host's value. #}
+{% macro compose_value(name, service, services) %}
+{% set own = service.environments or {} %}
+{% set named = names_in(own[name]).split() %}
+{% if named and name not in shell_names(own).split() %}
+{% set of_others = names_of_others(name, service, services).split() %}
+{% set values = {} %}
+{# The names that no other service sets otherwise, nor any name behind them. A
+   PATH that leads back to itself is none of them: PANTHER keeps it from the
+   docker compose command, which would read the host's there. #}
+{% set unshared = [] %}
+{% for needed in export_order(own).split() %}
+{% set _ = values.update({needed: with_values(own[needed], values)}) %}
+{% set behind = names_behind(needed, own).split() %}
+{% if not ([needed] + behind) | select('in', of_others) | list and not (needed == 'PATH' and needed in behind) %}
+{% set _ = unshared.append(needed) %}
+{% endif %}
+{% endfor %}
+{% set kept = named | reject('in', own) | reject('in', of_others) | list %}
+{{- with_values(own[name], values, kept, unshared) -}}
+{% else %}
+{{- own[name] -}}
+{% endif %}
+{% endmacro %}

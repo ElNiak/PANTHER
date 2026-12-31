@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""
-Output Collection Test Runner
+"""Output Collection Test Runner.
 
 This script provides an easy way to run the output collection tests
 with different configurations and options.
@@ -177,11 +176,6 @@ Examples:
     parser.add_argument(
         "--no-capture", action="store_true", help="Don't capture test output"
     )
-    parser.add_argument(
-        "--keep-containers",
-        action="store_true",
-        help="Keep Docker containers after tests",
-    )
 
     args = parser.parse_args()
 
@@ -203,7 +197,6 @@ Examples:
     print("🚀 PANTHER Output Collection Test Runner")
     print(f"📁 Test directory: {Path(__file__).parent}")
 
-    # Check prerequisites
     if not check_prerequisites():
         print("\n❌ Prerequisites not met. Please fix the issues above.")
         return 1
@@ -284,12 +277,6 @@ Examples:
         else:
             tests_failed += 1
 
-    # Clean up containers if requested
-    if not args.keep_containers:
-        print("\n🧹 Cleaning up Docker containers...")
-        subprocess.run(["docker", "container", "prune", "-f"], capture_output=True)
-        subprocess.run(["docker", "system", "prune", "-f"], capture_output=True)
-
     # Final summary
     total_end_time = time.time()
     total_duration = total_end_time - total_start_time
@@ -309,7 +296,9 @@ Examples:
         print("\n🎉 All tests passed! Output collection is working correctly.")
         return 0
     else:
-        print(f"\n💥 {tests_failed} test(s) failed. Check the output above for details.")
+        print(
+            f"\n💥 {tests_failed} test(s) failed. Check the output above for details."
+        )
         return 1
 
 

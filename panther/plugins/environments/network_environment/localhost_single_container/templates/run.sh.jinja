@@ -1,22 +1,59 @@
 #!/bin/bash
 set -x;
 
-# Setup logging directory
-mkdir -p /app/logs
+{# Text of one service, with its paths where this container holds them. The
+   Dockerfile copies a formal tester's /opt to /opt and every other service's to
+   /opt/<service>, by the same check as here, and every service writes its logs
+   under /app/logs/<service>. Each /opt/ and /app/logs/ in the text is moved, and
+   so is a text that is /opt and nothing else. A /opt with no slash after it
+   inside a longer text, as in the list /opt:/usr, is not. #}
+{% macro in_place(service, text) -%}
+{% set logs = "/app/logs/" ~ service.service_name ~ "/" %}
+{% if service.is_formal_verification_tester is defined and service.is_formal_verification_tester() %}
+{{ text | replace("/app/logs/", logs) }}
+{%- elif text == "/opt" %}
+/opt/{{ service.service_name }}
+{%- else %}
+{{ text | replace("/opt/", "/opt/" ~ service.service_name ~ "/") | replace("/app/logs/", logs) }}
+{%- endif %}
+{%- endmacro %}
+{# A phase's steps, each on lines of its own: a step is its text or a dict whose
+   command is its text, and may hold several lines, a heredoc among them. As in
+   Docker Compose's entrypoint, a step that fails ends its service, unless its
+   metadata says that it is not critical or that it assigns a variable; a step
+   that is only text has no metadata, so it is critical. The true before a
+   critical step keeps a step of comments alone from reading the status of the
+   step before it. The blank line after each step ends a step whose last
+   character is a backslash, and keeps its status. #}
+{% macro steps(service, phase) %}
+{% for step in service.run_cmd[phase] or [] %}
+{% set text = in_place(service, step if step is string else step.command) %}
+{% set metadata = {} if step is string else step.metadata or {} %}
+{% if metadata.is_critical | default(true) and not metadata.is_environment_variable_assignment %}
+true
+{{ text }}
+
+end_if_failed $? '{{ service.service_name }}: critical {{ phase | replace("_cmds", "") | replace("_", "-") }} step {{ loop.index }} failed: {{ (text | trim).split("\n")[0] | replace("'", "'\\''") }}'
+{% else %}
+{{ text }}
+
+{% endif %}
+{% endfor %}
+{% endmacro %}
+{# Text for a double-quoted string that expands only its dollars, as the macro of
+   this name in Docker Compose's entrypoint writes it. #}
+{% macro shell_expanded(text) %}{{ text | replace("\\", "\\\\") | replace('"', '\\"') | replace("`", "\\`") }}{% endmacro %}
+# Setup logging and coordination directories
+mkdir -p /app/logs /app/coordination
 {% for service_data in services_with_outputs %}
 {% set service = service_data.service %}
-mkdir -p /app/logs/{{ service.service_name }}
-
+mkdir -p /app/logs/{{ service.service_name }}/artifacts /app/logs/{{ service.service_name }}/runtime
 {% if service_data.output_file_paths %}
 # Create service-specific output files
 {% for output_type, file_path in service_data.output_file_paths.items() %}
+mkdir -p "$(dirname "{{ file_path }}")"
 touch "{{ file_path }}"
-echo "Initializing {{ service.service_name }} {{ output_type }} log..." > "{{ file_path }}"
 {% endfor %}
-{% else %}
-# Fallback to default stdout/stderr
-echo "Initializing {{ service.service_name }} logs..." > /app/logs/{{ service.service_name }}/stdout.log
-echo "Initializing {{ service.service_name }} logs..." > /app/logs/{{ service.service_name }}/stderr.log
 {% endif %}
 {% endfor %}
 
@@ -25,66 +62,105 @@ log() {
   echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" >> /app/logs/combined.log
 }
 
-start_pcap() {
-  local interface=$1
-  local output=$2
-  local duration=$3
-  tshark -i "$interface" -a duration:"$duration" -w "$output" &
-  echo $!
+# End a service whose critical step failed: the step's status, then the log line
+end_if_failed() {
+  if [ "$1" -ne 0 ]; then
+    log "$2"
+    exit "$1"
+  fi
 }
 
 # TODO add loop for multiple iterations
 
-set_environment() {
-  {% for service_data in services_with_outputs %}
-  {% set service = service_data.service %}
-  log "Setting environment for {{ service.service_name }}..."
-  export ROLE="{{ service.role.name }}"
-  {% for key, value in service.environments.items() %}
-  export {{ key }}="{{ value }}"
-  {% endfor %}
-  {% endfor %}
-}
-
-# Initialize environment variables
-log "Setting up environment variables..."
-set_environment
-
-# Start PCAP recording for each service
-log "Starting PCAP recording..."
+# All services share this container: each one's name is this host. The hosts
+# file may end without a newline: end its last line
+echo >> /etc/hosts
 {% for service_data in services_with_outputs %}
-{% set service = service_data.service %}
-start_pcap "lo" "/app/logs/{{ service.service_name }}/pcap_pkt.pcap" {{service.run_cmd["run_cmd"]["timeout"]}}
+echo "127.0.0.1 {{ service_data.service.service_name }}" >> /etc/hosts
 {% endfor %}
 
+# A tester was compiled when this image was built: a service that waits for the
+# compilation can go on
+touch /app/coordination/localhost_ivy_ready
 
 # Start all services
 log "Starting all services..."
 {% for service_data in services_with_outputs %}
 {% set service = service_data.service %}
+{# A role is an enum (read by its name) or a str (read as itself), lowercased; a None role reads client, as the role property does; any other value reads empty. #}
+{# Every role but client is placed as a server: a peer starts at once and says that it is about to start. #}
+{% set role_name = service.role.name | default(service.role if service.role is string else ("client" if service.role is none else "")) | lower %}
+{% set run = service.run_cmd["run_cmd"] %}
+{# As in Docker Compose's entrypoint, a blank program is nothing to run, and so is
+   the echo stand-in of a manager that renders no run command. #}
+{% set program = run["command_binary"] | default("", true) | string | trim %}
+{% set is_stand_in = program == "echo" and run["command_args"] == "No run command implemented" %}
+{% set has_command = program and not is_stand_in %}
+{# The names no shell can export; PANTHER logs a WARNING for each. #}
+{% set left_out = (unexportable_names or {}).get(service.service_name, []) %}
 log "Starting {{ service.service_name }}..."
 (
-    {% if service.role.name == "client" %}
+    # Runs whatever ends the service: its command, a step or a wait
+    trap 'log "{{ service.service_name }} ended with exit status $?"' EXIT
+    log "Setting environment for {{ service.service_name }}..."
+    export ROLE="{{ role_name }}"
+    {% for key, value in service.environments.items() if key not in left_out %}
+    export {{ key }}="{{ in_place(service, value) | export_text }}"
+    {% endfor %}
+
+    # Post-compilation commands, the waits for the other services among them
+{{ steps(service, "post_compile_cmds") }}
+    # Pre-run commands
+{{ steps(service, "pre_run_cmds") }}
+    {% if role_name == "client" %}
     sleep 5;  # Delay to ensure server is ready
     {% endif %}
-    {% if not test_config.services[service.service_name].implementation.type.name == "testers" %}
-    {% set replacement_path = '/opt/' ~ service.service_name ~ '/' %}
-    {% else %}
-    {% set replacement_path = '/opt/'%}
+    {% if has_command and run["working_dir"] %}
+    {% set folder = shell_expanded(in_place(service, run["working_dir"])) %}
+    cd "{{ folder }}" || {
+      log "{{ service.service_name }}: its working folder {{ folder }} cannot be entered"
+      exit 1
+    }
     {% endif %}
-    cd {{ service.run_cmd["run_cmd"]["working_dir"] | replace('/opt/', replacement_path) }}
 
     # Set up output redirections
     {% if service_data.output_redirections and service_data.output_redirections.stdout and service_data.output_redirections.stderr %}
-    STDOUT_FILE="{{ service_data.output_redirections.stdout }}"
-    STDERR_FILE="{{ service_data.output_redirections.stderr }}"
+    STDOUT_FILE="{{ in_place(service, service_data.output_redirections.stdout) }}"
+    STDERR_FILE="{{ in_place(service, service_data.output_redirections.stderr) }}"
     {% else %}
-    STDOUT_FILE="/app/logs/{{ service.service_name }}/stdout.log"
-    STDERR_FILE="/app/logs/{{ service.service_name }}/stderr.log"
+    STDOUT_FILE="/app/logs/{{ service.service_name }}/runtime/stdout.log"
+    STDERR_FILE="/app/logs/{{ service.service_name }}/runtime/stderr.log"
+    {% endif %}
+    # The first line that the Docker Compose entrypoint writes in both: Ivy's
+    # analysis reads it in stderr as a sign that the tester was compiled
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] === Starting RUNTIME phase ===" > "$STDOUT_FILE"
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] === Starting RUNTIME phase ===" > "$STDERR_FILE"
+
+    {% for key, value in (run["environment"] or {}).items() if key not in left_out %}
+    export {{ key }}="{{ in_place(service, value) | export_text }}"
+    {% endfor %}
+    {% if role_name != "client" %}
+    touch /app/coordination/server_ready_{{ service.service_name }}
+    {% endif %}
+    {% if has_command %}
+    {# The command is one text for one bash, as Docker Compose's entrypoint writes
+       it: this shell expands its dollars, even between single quotes, and that
+       bash reads the rest, so the time limit and the two files hold for all of
+       a command that a ; splits or a # ends. A line break is a space. #}
+    {% set arguments = run["command_args"] | default("", true) %}
+    {% set command = run["command_binary"] ~ " " ~ (arguments if arguments is string else arguments | join(" ")) %}
+    timeout {{ run["timeout"] }} bash -c "{{ shell_expanded(in_place(service, command) | replace("\n", " ")) }}" >> "$STDOUT_FILE" 2>> "$STDERR_FILE"
+    run_status=$?
+    log "The command of {{ service.service_name }} ended with exit status $run_status"
+    {% else %}
+    {# The status Docker Compose's entrypoint gives a service with nothing to run #}
+    run_status=102
+    log "{{ service.service_name }} has no command to run"
     {% endif %}
 
-    {% for key, val in service.run_cmd["run_cmd"]["command_env"].items() %} {{key}}={{val}} {% endfor -%} timeout {{service.run_cmd["run_cmd"]["timeout"]}} {% for cmd in service.run_cmd["pre_run_cmds"] %} {{ cmd }}  {% endfor -%} {{service.run_cmd["run_cmd"]["command_binary"]}} {{service.run_cmd["run_cmd"]["command_args"] | replace("/app/logs/", "/app/logs/" ~ service.service_name ~ "/")}} >> "$STDOUT_FILE" 2>> "$STDERR_FILE"
-    log "{{ service.service_name }} completed successfully."
+    # Post-run commands
+{{ steps(service, "post_run_cmds") }}
+    exit "$run_status"
 ) &
 {% endfor %}
 
@@ -93,3 +169,7 @@ log "Waiting for services to complete..."
 wait
 
 log "All services have completed."
+
+# The container ends with this script, and the packet captures with it: the last
+# packets are in their files by then
+sleep 1

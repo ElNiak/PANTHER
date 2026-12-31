@@ -1,5 +1,4 @@
-"""
-Unit tests for LoggerMixin - reusable logging functionality for classes.
+"""Unit tests for LoggerMixin - reusable logging functionality for classes.
 
 This module tests the LoggerMixin integration with LoggerFactory and its
 convenience methods for consistent logging patterns.
@@ -136,32 +135,6 @@ class TestLoggerMixin:
             "Initializing TestClass for 'MyEntity'"
         )
 
-    def test_log_config_loaded(self):
-        """Test log_config_loaded convenience method."""
-        instance = TestClass()
-        config = {"key": "value", "nested": {"item": 123}}
-
-        instance._logger = MagicMock()
-        # log_config_loaded uses ConfigSummarizer.summarize(), not raw %s
-        instance.log_config_loaded(config, "MyEntity")
-
-        # Should have called debug with summarized config
-        instance._logger.debug.assert_called_once()
-        call_args = instance._logger.debug.call_args[0][0]
-        assert "Loaded TestClass configuration for 'MyEntity'" in call_args
-
-    def test_log_config_loaded_without_entity(self):
-        """Test log_config_loaded without entity name."""
-        instance = TestClass()
-        config = {"key": "value"}
-
-        instance._logger = MagicMock()
-        instance.log_config_loaded(config)
-
-        instance._logger.debug.assert_called_once()
-        call_args = instance._logger.debug.call_args[0][0]
-        assert "Loaded TestClass configuration:" in call_args
-
     def test_log_operation_start(self):
         """Test log_operation_start convenience method."""
         instance = TestClass()
@@ -193,7 +166,8 @@ class TestLoggerMixin:
 
         instance._logger = MagicMock()
         instance._logger.isEnabledFor.return_value = True
-        # log_operation_complete filters kwargs to ["name", "duration", "result", "count"]
+        # log_operation_complete filters kwargs to
+        # ["name", "duration", "result", "count"]
         instance.log_operation_complete("data_processing", name="test", count=500)
 
         instance._logger.info.assert_called_once()
@@ -279,7 +253,6 @@ class TestLoggerMixin:
         """Test convenience methods with actual logger output."""
         import io
 
-        # Initialize LoggerFactory
         LoggerFactory.initialize(
             {"level": "DEBUG", "format": "%(levelname)s - %(message)s"}
         )
@@ -295,7 +268,6 @@ class TestLoggerMixin:
 
         # Test various logging methods
         instance.log_initialization("TestEntity", "version 1.0")
-        instance.log_config_loaded({"debug": True}, "TestEntity")
         instance.log_operation_start("test_run", name="run1")
         instance.log_operation_complete("test_run", name="run1")
 
@@ -307,7 +279,6 @@ class TestLoggerMixin:
         assert "Initializing TestClass" in output
         assert "TestEntity" in output
         assert "version 1.0" in output
-        assert "Loaded TestClass configuration" in output
         assert "Starting test_run" in output
         assert "Completed test_run" in output
 

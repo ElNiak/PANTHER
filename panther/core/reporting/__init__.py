@@ -20,7 +20,6 @@ from .result_serialization import (
     save_implementation_logs,
     save_test_result,
 )
-from .sequence_trace import SequenceOff, SequenceOn
 from .status_collector import StatusCollector
 
 __all__ = [
@@ -29,6 +28,4 @@ __all__ = [
     "save_experiment_result",
     "save_test_result",
     "save_implementation_logs",
-    "SequenceOn",
-    "SequenceOff",
 ]

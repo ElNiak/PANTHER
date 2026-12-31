@@ -4,15 +4,20 @@ This module provides a Shadow network simulator environment implementation
 that uses the base class and mixins to eliminate code duplication.
 """
 
-import subprocess
+import logging
+import re
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from panther.config.core.models import GlobalConfig, TestConfig
 from panther.config.core.models.environment import EnvironmentConfig
 from panther.config.core.models.network_resolution import NetworkResolutionContext
-from panther.core.events.experiment.events import ExperimentFinishedEarlyEvent
+from panther.core.command_processor import masked_command_text
+from panther.core.docker_builder.caching.docker_image_cache import PANTHER_PROJECT_LABEL
+from panther.core.docker_builder.plugin_mixin.environment_manager_docker_mixin import (
+    StagedDockerMixin,
+)
+from panther.core.exceptions.fast_fail import ConfigurationException
 from panther.core.observer.management.event_manager import EventManager
 from panther.core.outputs.output_environment_mixins import StandardOutputCollectorMixin
 from panther.plugins.core.plugin_decorators import register_plugin
@@ -20,32 +25,43 @@ from panther.plugins.core.structures.plugin_type import PluginType
 from panther.plugins.environments.environment_event_methods import (
     EnvironmentPluginEventMixin,
 )
-from panther.plugins.environments.execution_environment.execution_environment_interface import (
-    IExecutionEnvironment,
-)
 from panther.plugins.environments.network_environment.base_network_environment import (
     BaseNetworkEnvironment,
 )
+from panther.plugins.environments.network_environment.certificate_pair import (
+    mounts_in_the_one_container,
+)
+from panther.plugins.environments.network_environment.docker_compose.docker_compose import (
+    _export_text,
+    _names_a_shell_cannot_export,
+    _yaml_text,
+)
+from panther.plugins.environments.network_environment.link_safe_copy import (
+    RefusedPlaceError,
+    copy_folder,
+    names_below,
+    opener_below,
+)
 from panther.plugins.environments.network_environment.mixins import (
-    ConfigurationProcessorMixin,
     ErrorHandlerMixin,
     StatusMonitorMixin,
     SubprocessExecutorMixin,
+)
+from panther.plugins.environments.network_environment.root_containers import (
+    HandBack,
+    warn_that_the_container_runs_as_root,
 )
 from panther.plugins.environments.network_environment.shadow_ns.shadow_network_resolver import (
     ShadowNetworkResolver,
 )
 from panther.plugins.environments.network_environment.shadow_ns.shadow_simulation_monitor import (
+    ENDED_STATES,
     ShadowSimulationMonitor,
-    ShadowSimulationState,
 )
 from panther.plugins.environments.network_environment.utils import (
     NetworkEnvironmentUtils,
 )
 from panther.plugins.services.services_interface import IServiceManager
-
-if TYPE_CHECKING:
-    from panther.plugins.plugin_manager import PluginManager
 
 
 @register_plugin(
@@ -59,9 +75,9 @@ if TYPE_CHECKING:
 )
 class ShadowNsEnvironment(
     BaseNetworkEnvironment,
+    StagedDockerMixin,
     SubprocessExecutorMixin,
     ErrorHandlerMixin,
-    ConfigurationProcessorMixin,
     StatusMonitorMixin,
     StandardOutputCollectorMixin,
     EnvironmentPluginEventMixin,
@@ -71,6 +87,16 @@ class ShadowNsEnvironment(
     This implementation reduces code duplication from 305 lines to ~100 lines
     by leveraging shared functionality from the base class and mixins.
     """
+
+    # Whether this launch's outputs were copied out of the container: they are
+    # copied once, so the files kept are the ones the test was graded on
+    _outputs_registered = False
+    # Why the simulation's end completed the test, None while it has not
+    _completion_reason: Optional[str] = None
+    # The -v values of the certificate pair, for the services that read it
+    _certificate_mounts: Sequence[str] = ()
+    # The simulator's own image, once the launch has built or found it
+    _simulator_image = ""
 
     def __init__(
         self,
@@ -86,6 +112,8 @@ class ShadowNsEnvironment(
         super().__init__(
             env_config_to_test, output_dir, env_type, env_sub_type, event_manager
         )
+
+        self.jinja_env.filters["yaml_text"] = _yaml_text
 
         # Explicitly ensure StandardOutputCollectorMixin is initialized
         # This ensures output_files dictionary is created
@@ -110,36 +138,101 @@ class ShadowNsEnvironment(
         self.simulation_duration = self.shadow_config.get("duration", "300s")
         self.network_topology = self.shadow_config.get("topology", "simple")
 
+        self._hand_back = HandBack(self.logger)
+
         # Shadow process reference
         self.shadow_process = None
 
         # Initialize network resolver for placeholder resolution
         self.network_resolver = ShadowNetworkResolver()
 
-    def prepare_environment(self) -> bool:
-        """Prepare Shadow NS environment."""
-        # Use base implementation
-        success = super().prepare()
+    def prepare_environment(self) -> None:
+        """Prepare Shadow NS environment.
 
-        if success:
-            # Create Shadow-specific directories
-            shadow_dirs = ["shadow-data", "shadow-results", "shadow-hosts"]
-            for dir_name in shadow_dirs:
-                dir_path = self.output_dir / dir_name
-                dir_path.mkdir(exist_ok=True)
-
-            # Mark plugin as successfully set up if preparation succeeded
-            self.plugin_setup = True
-            self.logger.debug(
-                "Shadow NS environment preparation completed successfully"
+        Raises:
+            ConfigurationException: When the test declares an execution
+                environment that this environment lists as incompatible.
+            RuntimeError: When a service is given the certificate pair and openssl
+                cannot be run, fails, or does not end within 30 seconds.
+            OSError: When a folder of the test cannot be made: a service's log
+                folder, the pair's or one of Shadow's own. Also when the pair's
+                cannot be read.
+            Exception: What else the shared preparation raises.
+        """
+        if incompatible := [
+            name
+            for name in (
+                getattr(execution_env, "env_sub_type", None)
+                or type(execution_env).__name__
+                for execution_env in self.execution_environment or []
             )
+            if name in self.env_config_to_test.incompatibility
+        ]:
+            listed = ", ".join(self.env_config_to_test.incompatibility)
+            raise ConfigurationException(
+                message=(
+                    f"Test {getattr(self.test_config, 'name', None)!r} declares "
+                    f"execution environments {', '.join(incompatible)}, which the "
+                    f"{self.env_sub_type} network environment lists as "
+                    f"incompatible (incompatibility: {listed}): remove them from "
+                    "the test's execution_environment, or run it under "
+                    "docker_compose"
+                ),
+                config_file="",
+                field="execution_environment",
+                validation_error=(
+                    f"{self.env_sub_type} is incompatible with "
+                    f"{', '.join(incompatible)}; incompatibility: {listed}"
+                ),
+            )
+        if getattr(self.env_config_to_test, "enable_ipv6", False) is True:
+            self.logger.warning(
+                "enable_ipv6 is ignored by the shadow_ns environment: "
+                "only docker_compose enables IPv6"
+            )
+        for service in self.services_managers or []:
+            network = getattr(
+                getattr(service, "service_config_to_test", None), "network", None
+            )
+            mtu = getattr(network, "mtu", None)
+            if isinstance(mtu, int) and not isinstance(mtu, bool):
+                self.logger.warning(
+                    f"network.mtu ({mtu}) of service {service.service_name} is "
+                    "ignored by the shadow_ns environment: only docker_compose "
+                    "sets a service MTU"
+                )
 
-        return success
+        # Use base implementation
+        super().prepare()
+
+        # Before the commands' paths are resolved and moved, and before an
+        # image is built: a pair that cannot be made ends the set-up
+        self._certificate_mounts = mounts_in_the_one_container(
+            self.services_managers,
+            self.output_dir,
+            "shadow_ns",
+            self.logger,
+        )
+
+        # Create Shadow-specific directories
+        shadow_dirs = ["shadow-data", "shadow-results", "shadow-hosts"]
+        for dir_name in shadow_dirs:
+            dir_path = self.output_dir / dir_name
+            dir_path.mkdir(exist_ok=True)
+
+        # The preparation raised nothing: the plugin is set up
+        self.plugin_setup = True
+        self.logger.debug("Shadow NS environment preparation completed successfully")
 
     def generate_environment_services(
         self, paths: Dict[str, str], timestamp: str
     ) -> None:
-        """Generate Shadow configuration files."""
+        """Generate Shadow configuration files.
+
+        Raises:
+            ConfigurationException: The test declares an execution environment,
+                which this environment cannot apply.
+        """
         self.logger.info("Generating Shadow NS configuration")
 
         # Add Shadow-specific paths
@@ -150,6 +243,10 @@ class ShadowNsEnvironment(
                 "shadow_hosts": str(self.output_dir / "shadow-hosts"),
             }
         )
+
+        # The Shadow config this environment renders applies no execution
+        # environment: refuse a declared one before preparing any service.
+        self.refuse_execution_environments()
 
         # Apply environment path adaptation and network resolution to all services before template generation
         services_with_resolved_commands = []
@@ -196,9 +293,12 @@ class ShadowNsEnvironment(
                 if hasattr(service, "finalize_commands")
                 else service.run_cmd
             )
-            self.logger.debug(
-                f"Service {service.service_name} commands before network resolution: {finalized_commands}"
-            )
+            if self.logger.isEnabledFor(logging.DEBUG):
+                self.logger.debug(
+                    "Service %s commands before network resolution: %s",
+                    service.service_name,
+                    masked_command_text(finalized_commands),
+                )
 
             # Apply network resolution to commands
             if isinstance(finalized_commands, dict):
@@ -223,9 +323,12 @@ class ShadowNsEnvironment(
                 service.run_cmd = resolved_commands.get("main", finalized_commands)
 
             services_with_resolved_commands.append(service)
-            self.logger.debug(
-                f"Service {service.service_name} commands after network resolution: {service.run_cmd}"
-            )
+            if self.logger.isEnabledFor(logging.DEBUG):
+                self.logger.debug(
+                    "Service %s commands after network resolution: %s",
+                    service.service_name,
+                    masked_command_text(service.run_cmd),
+                )
 
         # Generate Shadow configuration
         self.generate_from_template(
@@ -239,25 +342,40 @@ class ShadowNsEnvironment(
                 "network_topology": self.network_topology,
                 "services": self._prepare_shadow_services(),
                 "network_config": self._get_network_config(),
+                "network_graph_type": self.env_config_to_test.network.graph.type,
+                "network_graph_gml": self.env_config_to_test.network.graph_gml(),
+                "stop_time": self.env_config_to_test.general.stop_time,
+                "model_unblocked_syscall_latency": (
+                    self.env_config_to_test.general.model_unblocked_syscall_latency
+                ),
             },
+            # Shadow gives a program its variables as written, so a value that
+            # names another variable is expanded here
+            resolve_environment=self.resolve_environment_variables,
         )
 
         self.logger.info("Generated Shadow NS configuration files")
 
-    def _get_shadow_user_args(self) -> List[str]:
-        """Get user arguments for Shadow container."""
-        user_config = self._get_user_mapping_config()
-        if user_config:
-            return ["--user", user_config]
-        return []
-
     def launch_environment_services(self) -> None:
-        """Launch Shadow network simulator."""
-        self.logger.info("Launching Shadow NS environment")
+        """Launch Shadow network simulator and, unless it is off, its monitor.
 
-        # Build Docker image if needed
-        if self.global_config.docker.force_build_docker_image:
-            self._build_shadow_image()
+        Raises:
+            RuntimeError: The simulator's image cannot be built, or the container
+                is not there once started.
+            DockerComposeException: The test's image cannot be built, or the
+                container cannot be started.
+        """
+        self.logger.info("Launching Shadow NS environment")
+        self._outputs_registered = False
+        self._completion_reason = None
+        # The base class sets it once and has no way of its own to clear it
+        self._early_termination_requested = False
+
+        # The simulator's own image is kept between tests. The image the
+        # container starts also holds this test's programs: it is built at each
+        # test, and the teardown removes it.
+        self._simulator_image = self._build_shadow_image()
+        self._build_test_image(self._simulator_image)
 
         # Docker container name is already set in __init__
         # self.docker_name = "shadow_ns"
@@ -269,27 +387,41 @@ class ShadowNsEnvironment(
             "-d",
             "--name",
             self.docker_name,
+            # The label PANTHER's cleanups select by, as every container it starts
+            "--label",
+            f"{PANTHER_PROJECT_LABEL}={self.docker_name}",
             "--privileged",  # Required for Shadow NS
             "--cap-add=SYS_PTRACE",  # Required for ptrace
+            # Shadow's documentation asks for a larger /dev/shm than Docker's 64 MB.
+            # The size is only a limit, nothing is reserved. It also asks to disable
+            # seccomp, which --privileged already does
+            "--shm-size=1024g",
         ]
 
-        # Add user mapping if configured
-        shadow_run_cmd.extend(self._get_shadow_user_args())
+        warn_that_the_container_runs_as_root(
+            self._get_user_mapping_config(), "Shadow", self.logger
+        )
 
-        # Add volume mounts
+        # Add volume mounts; Docker reads a relative host path as a volume's name
+        output_dir = Path(self.output_dir).absolute()
+        config_name = self.rendered_services_network_config_file_path.name
         shadow_run_cmd.extend(
             [
                 "-v",
-                f"{self.output_dir}:/output",
+                f"{output_dir}:/output",
                 "-v",
-                f"{self.log_dirs}:/logs",
+                f"{Path(self.log_dirs).absolute()}:/logs",
                 "-v",
-                f"{self.output_dir}/shadow-data:/data",
+                f"{output_dir}/shadow-data:/data",
                 "-v",
-                f"{self.output_dir}/shadow-results:/results",
+                f"{output_dir}/shadow-results:/results",
+                *(word for mount in self._certificate_mounts for word in ("-v", mount)),
                 self.docker_name,
-                "shadow",
-                str(self.rendered_services_network_config_file_path),
+                "/bin/bash",
+                "-c",
+                # exec: the container ends with the simulator's own exit code
+                "exec shadow --data-directory /results/shadow.data "
+                f"/output/{config_name} > /results/shadow.log 2>&1",
             ]
         )
 
@@ -299,9 +431,161 @@ class ShadowNsEnvironment(
             log_prefix="shadow_run",
         )
 
-        user_info = self._get_user_mapping_config()
-        user_desc = f" (user: {user_info})" if user_info else " (user: root)"
-        self.logger.info(f"Shadow NS container started: {self.docker_name}{user_desc}")
+        self.logger.info(
+            f"Shadow NS container started: {self.docker_name} (user: root)"
+        )
+
+        # Nothing calls deploy_services after a launch, so the monitor, which
+        # ends the test's wait with the simulation, starts here
+        if getattr(self.env_config_to_test, "enable_background_monitoring", True):
+            if not self._deploy_services_non_blocking():
+                raise RuntimeError("Shadow container failed to start")
+
+    def _build_test_image(self, simulator_image: str) -> None:
+        """Build the image of this test: the simulator and the services' files.
+
+        Each service is prepared and compiled in a stage of its own image; the
+        last stage is the simulator's image with every service's files copied
+        in. The Dockerfile is kept in the test's output folder.
+
+        Args:
+            simulator_image: Tag of the simulator's image, which the last stage
+                starts from.
+
+        Raises:
+            DockerComposeException: The build fails.
+        """
+        build_exports = {}
+        for service in self.services_managers:
+            # The simulator hands a program its variables without a shell, so
+            # only the build leaves a name out
+            left_out = _names_a_shell_cannot_export(
+                service,
+                {},
+                self.logger,
+                left_out_by="the build of the test's image",
+            )
+            build_exports[service.service_name] = {
+                key: _export_text(value)
+                for key, value in (getattr(service, "environments", None) or {}).items()
+                if key not in left_out
+            }
+
+        dockerfile = Path(self.output_dir).absolute() / "Dockerfile"
+        self.generate_from_template(
+            template_name="Dockerfile.experience.jinja",
+            paths={},
+            timestamp="",
+            rendered_out_file=str(dockerfile),
+            out_file=str(dockerfile.with_suffix(".generated")),
+            additional_param={"simulator_image": simulator_image},
+            build_exports=build_exports,
+        )
+        self.build_environment_image(
+            dockerfile_path=dockerfile, image_name=f"{self.docker_name}:latest"
+        )
+
+    def container_state(self) -> Optional[Tuple[str, int]]:
+        """Return the simulator container's status and exit code.
+
+        Returns:
+            Docker's status, such as ``running`` or ``exited``, and the exit
+            code, which Docker gives as 0 while the container runs. The status
+            is ``missing``, with the code 0, when Docker has no such container.
+            None when the state cannot be read.
+        """
+        try:
+            result = self.execute_command(
+                [
+                    "docker",
+                    "inspect",
+                    # The test's image has the container's name
+                    "--type",
+                    "container",
+                    "--format",
+                    "{{.State.Status}} {{.State.ExitCode}}",
+                    self.docker_name,
+                ],
+                timeout=10,
+                check=False,
+            )
+            if result.returncode and re.search(
+                "no such (container|object)", result.stderr, re.IGNORECASE
+            ):
+                return "missing", 0
+            status, code = result.stdout.split()
+            return status, int(code)
+        except Exception as e:
+            self.logger.debug(f"Could not read the simulation's state: {e}")
+            return None
+
+    def end_wait_on_completion(self, reason: str) -> None:
+        """End the test's wait because the simulation finished, sending no error.
+
+        A failure still ends the wait through ``request_early_termination``,
+        which sends an ``early_termination`` environment error.
+
+        Args:
+            reason: Why the wait ends.
+        """
+        self._completion_reason = reason
+
+    def should_terminate_early(self) -> bool:
+        """Whether the test's wait ends now.
+
+        Returns:
+            True once the simulation completed the test (see
+            :meth:`end_wait_on_completion`) or an early termination was
+            requested.
+        """
+        return self._completion_reason is not None or super().should_terminate_early()
+
+    def collect_outputs(self) -> Dict[str, str]:
+        """Collect the test's outputs once its wait is over.
+
+        The first call reads how the simulation ended, with what its log gained
+        since the monitor's last check, and copies the outputs out of the
+        container, since the grading comes before the teardown. A later call, as
+        the teardown's once the container is removed, collects what was copied.
+
+        Returns:
+            Dictionary mapping output type to file path
+        """
+        if self._outputs_registered:
+            return super().collect_outputs()
+
+        monitor = getattr(self, "background_monitor", None)
+        if monitor:
+            monitor.stop_monitoring()
+        state = self.container_state()
+        if monitor:
+            monitor._check_simulation_progress(
+                ended=state is not None and state[0] in ENDED_STATES
+            )
+        if state is None:
+            self.logger.warning(
+                "The Shadow container's state could not be read: the outputs are "
+                "collected without knowing how the simulation ended"
+            )
+        elif state[0] not in ENDED_STATES:
+            self.logger.warning(
+                "The test's wait is over and the Shadow simulation has not ended: "
+                f"its container is {state[0]}. Its outputs are collected as they are"
+            )
+        elif (state[0] == "missing" or state[1]) and (
+            not super().should_terminate_early()
+        ):
+            # It ended after the monitor's last check, or without a monitor
+            if monitor:
+                monitor._handle_end(*state)
+            elif state[0] == "missing":
+                self.logger.error("The Shadow container is gone")
+            else:
+                self.logger.error(
+                    f"Shadow simulation failed with exit code: {state[1]}"
+                )
+        self._perform_final_output_registration()
+        return super().collect_outputs()
 
     def deploy_services(self) -> bool:
         """Deploy and monitor Shadow simulation with optional non-blocking monitoring."""
@@ -370,7 +654,8 @@ class ShadowNsEnvironment(
 
         # Check if container started
         result = self.execute_docker_command(
-            docker_args=["ps", "-q", "-f", f"name=^{self.docker_name}$"],
+            # -a: a simulation that already ended did start
+            docker_args=["ps", "-a", "-q", "-f", f"name=^{self.docker_name}$"],
             check=False,
         )
 
@@ -423,7 +708,7 @@ class ShadowNsEnvironment(
         return possible_dirs[0]
 
     def _perform_final_output_registration(self) -> None:
-        """Perform final output registration while simulation is still running."""
+        """Copy the outputs out of the container and register them."""
         self.logger.info(
             "Performing final output registration for Shadow NS simulation..."
         )
@@ -433,6 +718,7 @@ class ShadowNsEnvironment(
 
         # Copy any additional files from running container to host
         self._copy_container_outputs_to_host()
+        self._outputs_registered = True
 
         # Clear and re-register all service outputs
         self.output_files.clear()
@@ -447,61 +733,135 @@ class ShadowNsEnvironment(
         self._log_actual_output_files()
 
     def _copy_container_outputs_to_host(self) -> None:
-        """Copy any remaining outputs from Shadow container to host directories."""
+        """Copy any remaining outputs from Shadow container to host directories.
+
+        The container has the host's folders mounted and can leave links there:
+        an output whose place is a link, or lies below one, is not copied, and
+        a WARNING names it.
+        """
         if not hasattr(self, "services_managers"):
             return
 
         self.logger.debug("Copying final outputs from Shadow container to host...")
 
-        # Copy Shadow simulation results
-        shadow_copy_cmd = [
-            "docker",
-            "cp",
-            f"{self.docker_name}:/root/shadow-results/.",
-            f"{self.output_dir}/shadow-results/",
-        ]
-
+        lost = "The services' outputs could not be copied out of the Shadow container"
         try:
-            result = self.execute_command(
-                command=shadow_copy_cmd,
-                timeout=30,
-                log_prefix="copy_shadow_results",
-                check=False,
+            # Copy the services' outputs: each one's folder is /app/logs/<service>
+            result = copy_folder(
+                lambda command: self.execute_command(
+                    command=command, timeout=30, log_prefix="copy_outputs", check=False
+                ),
+                self.docker_name,
+                "/app/logs",
+                Path(self.output_dir),
+                "logs",
+                self.logger,
             )
 
             if result.returncode == 0:
-                self.logger.debug("Successfully copied Shadow simulation results")
+                self.logger.debug("Successfully copied the services' outputs")
+            elif (self.container_state() or ("", 0))[0] == "missing":
+                # As after a launch that failed
+                self.logger.debug("No container to copy the services' outputs from")
             else:
-                self.logger.debug("No additional Shadow results to copy")
+                self.logger.warning(f"{lost}: {result.stderr.strip()}")
 
         except Exception as e:
-            self.logger.debug(f"Could not copy Shadow results: {e}")
+            self.logger.warning(f"{lost}: {e}")
 
-        # Copy service-specific outputs
-        for service_manager in self.services_managers:
-            service_name = getattr(service_manager, "service_name", "unknown")
+        self._write_runtime_logs()
 
-            copy_cmd = [
-                "docker",
-                "cp",
-                f"{self.docker_name}:/app/logs/.",
-                f"{self.output_dir}/logs/{service_name}/",
-            ]
+    def _write_runtime_logs(self) -> None:
+        """Write what each program printed to its service's log folder.
 
+        A service whose logs cannot be written is named in a WARNING and the
+        others are still written: the teardown comes through here too, and it
+        goes on to remove the container. The container can leave links in the
+        folders read and written here: none is followed, and one WARNING names
+        each, with the services whose logs lack something for it.
+        """
+        refused: Dict[str, Set[str]] = {}
+        for service in self.services_managers:
             try:
-                result = self.execute_command(
-                    command=copy_cmd, timeout=30, log_prefix="copy_outputs", check=False
-                )
-
-                if result.returncode == 0:
-                    self.logger.debug(f"Successfully copied outputs for {service_name}")
-                else:
-                    self.logger.debug(
-                        f"No additional outputs to copy for {service_name}"
-                    )
-
+                self._write_runtime_logs_of(service, refused)
             except Exception as e:
-                self.logger.debug(f"Could not copy outputs for {service_name}: {e}")
+                self.logger.warning(
+                    f"The output of service {service.service_name} is not in its "
+                    "logs: it stays under shadow-results/shadow.data/hosts"
+                )
+                self.logger.debug(f"Could not write {service.service_name}'s logs: {e}")
+        for reason, names in refused.items():
+            self.logger.warning(
+                f"{reason}: it is left alone, and the logs of these services lack "
+                f"output for it: {', '.join(sorted(names))}"
+            )
+
+    def _write_runtime_logs_of(
+        self, service: IServiceManager, refused: Dict[str, Set[str]]
+    ) -> None:
+        """Write one service's standard output and error where the graders look.
+
+        The simulator keeps them in a folder named as the simulated host, which
+        shadow-template.jinja names after the service. Nothing is written for a
+        program that left neither: a log that opens with the phase's line would
+        say that the program started.
+
+        Args:
+            service: The service whose program ran on the host.
+            refused: What stands in the way of a file and is not followed, each
+                with the names of the services it concerns. Added to.
+        """
+        name = service.service_name
+        output_dir = Path(self.output_dir)
+        opener = opener_below(output_dir)
+        host = (
+            output_dir
+            / "shadow-results/shadow.data/hosts"
+            / name.replace("-", ".").replace("_", ".")
+        )
+        try:
+            files = names_below(output_dir, host)
+        except RefusedPlaceError as e:
+            refused.setdefault(e.reason, set()).add(name)
+            return
+        except (FileNotFoundError, NotADirectoryError):
+            # Where a folder stands there all the same, it was swapped while it was
+            # opened: what the program printed is not known to be missing
+            if host.is_dir():
+                raise
+            files = []
+        except PermissionError:
+            # This raises again where a folder above the host's is closed: what
+            # the program printed is then not known to be missing
+            host.lstat()
+            files = []
+        kept = {
+            stream: [host / file for file in files if file.endswith(f".{stream}")]
+            for stream in ("stdout", "stderr")
+        }
+        if not any(kept.values()):
+            # Where the launch failed, no program was to run
+            log_it = self.logger.warning if self.deployed else self.logger.debug
+            log_it(f"The program of service {name} left no output")
+            return
+        redirections = service.get_standard_redirections()
+        for stream, parts in kept.items():
+            path = redirections.get(stream, f"/app/logs/runtime/{stream}.log")
+            log = output_dir / "logs" / name / path.removeprefix("/app/logs/")
+            # The line every environment's runtime logs open with; bytes, as the
+            # program printed them
+            printed = b"=== Starting RUNTIME phase ===\n"
+            for part in parts:
+                try:
+                    with open(part, "rb", opener=opener) as file:
+                        printed += file.read()
+                except RefusedPlaceError as e:
+                    refused.setdefault(e.reason, set()).add(name)
+            try:
+                with open(log, "wb", opener=opener) as file:
+                    file.write(printed)
+            except RefusedPlaceError as e:
+                refused.setdefault(e.reason, set()).add(name)
 
     def _log_actual_output_files(self) -> None:
         """Log what output files actually exist on the host."""
@@ -541,11 +901,9 @@ class ShadowNsEnvironment(
         """Perform Shadow NS specific teardown with background monitor cleanup."""
         self.logger.info("Tearing down Shadow NS environment")
 
-        # Wait for simulation to fully complete if needed
-        self._wait_for_simulation_completion()
-
-        # Perform final output registration before container teardown
-        if hasattr(self, "services_managers"):
+        # Perform final output registration before container teardown, for a test
+        # that ended before its outputs were collected
+        if hasattr(self, "services_managers") and not self._outputs_registered:
             self._perform_final_output_registration()
 
         # Stop background monitoring if active
@@ -560,34 +918,21 @@ class ShadowNsEnvironment(
         # Stop and remove container
         self.safe_docker_cleanup(self.docker_name)
 
+        # The simulator wrote its data as root in a folder of this computer. The
+        # test's own image is gone with its container, the simulator's stays
+        self._hand_back.run(
+            f"{self.docker_name}-hand-back",
+            Path(self.output_dir),
+            ("shadow-results",),
+            lambda: (self._simulator_image, None),
+        )
+
         # Clean up Shadow resources
         NetworkEnvironmentUtils.cleanup_docker_resources(
             prefix=self.network_name,
             remove_volumes=True,
             remove_networks=True,
         )
-
-    def _wait_for_simulation_completion(self) -> None:
-        """Wait for Shadow simulation to complete if still running."""
-        if not hasattr(self, "docker_name"):
-            return
-
-        try:
-            # Check if container is still running
-            check_cmd = ["docker", "ps", "-q", "-f", f"name={self.docker_name}"]
-            result = self.execute_command(check_cmd, timeout=10)
-
-            if result and result.strip():
-                self.logger.info("Waiting for Shadow simulation to complete...")
-                # Wait for container to finish
-                wait_cmd = ["docker", "wait", self.docker_name]
-                self.execute_command(wait_cmd, timeout=300)  # 5 minute max wait
-                self.logger.info("Shadow simulation completed")
-            else:
-                self.logger.debug("Shadow simulation already completed")
-
-        except Exception as e:
-            self.logger.warning(f"Could not wait for simulation completion: {e}")
 
     def _get_shadow_config(self) -> Dict[str, Any]:
         """Get Shadow-specific configuration from the typed environment config."""
@@ -645,10 +990,18 @@ class ShadowNsEnvironment(
             "packet_loss": "0.1%",
         }
 
-    def _build_shadow_image(self) -> None:
-        """Build Shadow Docker image using the docker_builder approach."""
-        self.logger.info("Building Shadow NS Docker image using docker_builder")
+    def _build_shadow_image(self) -> str:
+        """Build the simulator's image when it is absent or a build is forced.
 
+        A forced build happens once per experiment, as for the services' images:
+        a later test or replay uses the image while Docker still has it.
+
+        Returns:
+            The image's tag, as the Docker builder names it.
+
+        Raises:
+            RuntimeError: The build fails.
+        """
         # Import the docker builder
         from panther.core.docker_builder.docker_builder import DockerBuilder
 
@@ -661,18 +1014,30 @@ class ShadowNsEnvironment(
         )
         docker_builder = DockerBuilder.get_instance(
             build_log_file=build_log_file,
-            enable_cache=True,
             global_config=self.global_config,
             experiment_context=getattr(self, "experiment_context", None),
         )
 
-        # Check if image already exists
-        image_tag = f"{self.docker_name}:latest"
-        if docker_builder.image_exists(image_tag):
+        # The platform is the one of the simulator's own Dockerfile: the builder's
+        # own reading follows the last Dockerfile it worked on, a service's
+        image_tag = docker_builder.generate_image_tag(
+            impl_name=self.docker_name,
+            version="latest",
+            tag_version="latest",
+            target_platform=docker_builder.get_effective_build_platform(
+                self.services_network_docker_file_path
+            ),
+        )
+        if (
+            not self.global_config.docker.force_build_docker_image
+            or DockerBuilder.was_built_this_session(image_tag)
+        ) and docker_builder.image_exists(image_tag):
             self.logger.info(
                 f"Shadow NS Docker image {image_tag} already exists, skipping build"
             )
-            return
+            return image_tag
+
+        self.logger.info("Building Shadow NS Docker image using docker_builder")
 
         # Build configuration for Shadow NS environment
         build_config = {
@@ -690,10 +1055,12 @@ class ShadowNsEnvironment(
                 config=build_config,
                 tag_version="latest",
                 remove_dangling=True,
+                image_tag=image_tag,
             )
 
             if result:
                 self.logger.info(f"Successfully built Shadow NS Docker image: {result}")
+                return result
             else:
                 raise RuntimeError("Docker build returned None")
 
@@ -716,19 +1083,19 @@ class ShadowNsEnvironment(
         return results_file.exists()
 
     def _collect_shadow_results(self) -> None:
-        """Collect Shadow simulation results."""
+        """Collect Shadow simulation results, following no link among them."""
         self.logger.info("Collecting Shadow NS results")
 
-        # Copy results from container
-        copy_cmd = [
-            "docker",
-            "cp",
-            f"{self.docker_name}:/results/.",
-            str(self.output_dir / "shadow-results/"),
-        ]
-
         try:
-            self.execute_command(copy_cmd, timeout=60)
+            # Copy results from container
+            copy_folder(
+                lambda command: self.execute_command(command, timeout=60),
+                self.docker_name,
+                "/results",
+                Path(self.output_dir),
+                "shadow-results",
+                self.logger,
+            )
         except Exception as e:
             self.logger.error(f"Failed to collect Shadow results: {e}")
 
@@ -822,20 +1189,7 @@ class ShadowNsEnvironment(
             # Populate service network information
             self.network_resolver.populate_service_network_info(context)
 
-            # Resolve placeholders in each command phase
-            resolved_commands = {}
-            for phase, command_list in commands.items():
-                resolved_commands[phase] = []
-
-                for command in command_list:
-                    if isinstance(command, str):
-                        resolved_command = self._resolve_placeholders_in_command(
-                            command, context
-                        )
-                        resolved_commands[phase].append(resolved_command)
-                    else:
-                        # Non-string commands pass through unchanged
-                        resolved_commands[phase].append(command)
+            resolved_commands = self._resolve_placeholders_in_phases(commands, context)
 
             self.logger.debug(
                 f"Resolved network placeholders for Shadow NS service {service.service_name}"
@@ -877,14 +1231,18 @@ class ShadowNsEnvironment(
                 placeholder, value = result.to_substitution_pair()
                 resolved_command = resolved_command.replace(placeholder, value)
 
-            self.logger.debug(
-                f"Resolved Shadow NS command: {command} -> {resolved_command}"
-            )
+            if self.logger.isEnabledFor(logging.DEBUG):
+                self.logger.debug(
+                    "Resolved Shadow NS command: %s -> %s",
+                    masked_command_text(command),
+                    masked_command_text(resolved_command),
+                )
             return resolved_command
 
         except Exception as e:
             self.logger.warning(
-                f"Failed to resolve placeholders in command '{command}': {e}"
+                "Failed to resolve placeholders in command "
+                f"'{masked_command_text(command)}': {e}"
             )
             return command
 

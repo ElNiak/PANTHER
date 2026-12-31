@@ -1,22 +1,16 @@
-from typing import Any, Dict
-
 """Base class for Python QUIC implementations (aioquic)."""
 
 from abc import abstractmethod
-from typing import Any, Dict, List, Optional, Protocol
+from typing import Any, Dict
 
 from .quic_service_base import BaseQUICServiceManager
 
 
 class PythonQUICServiceManager(BaseQUICServiceManager):
     """Provides common functionality for Python implementations like aioquic.
-    that use Python modules and async patterns.
-    """
 
-    def generate_compile_command(self, **kwargs) -> str:
-        """Python implementations typically don't need compilation."""
-        # Install dependencies if requirements.txt exists
-        return "[ -f requirements.txt ] && pip install -r requirements.txt || true"
+    They use Python modules and async patterns.
+    """
 
     def _extract_common_params(self, **kwargs) -> Dict[str, Any]:
         """Extract Python-specific common parameters."""
@@ -56,7 +50,16 @@ class PythonQUICServiceManager(BaseQUICServiceManager):
 
     @abstractmethod
     def _get_python_module(self) -> str:
-        """Get the Python module to execute."""
+        """Get the Python module to execute.
+
+        This is the binary hook of a Python manager: ``_get_binary_name``
+        turns it into ``python -m <module>`` unless the manager overrides
+        ``_get_binary_name`` itself, as aioquic does. That is a command line,
+        not a path: ``_get_binary_path`` joins it to a working_dir as it would
+        a path, which then names no file, and without a working_dir
+        ServiceManagerMixin's placeholder gets a whole command line where it
+        expects one binary. So a Python manager renders its own run command.
+        """
         pass
 
     def _get_binary_name(self) -> str:

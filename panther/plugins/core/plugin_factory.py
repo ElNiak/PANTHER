@@ -40,21 +40,25 @@ The factory seamlessly integrates with version-specific plugin configurations,
 automatically loading and applying version configs based on protocol version:
 ```python
 # Automatic version config application
-if protocol.version:  # e.g., "rfc9000", "draft-29"
+if protocol.version:  # e.g., "rfc9000", "draft29"
     version_config = get_version_config(plugin_name, protocol.version)
     if version_config:
         service_config.implementation.version_config = version_config
 ```
+A version config of that same version is kept: loading the configuration merged
+the service's own version settings over the version file there.
 
 **Thread Safety**: Not thread-safe. Designed for single-threaded use during initialization phase.
 **Memory Management**: Automatic cleanup of cached classes and dependency references
 """
 
 import importlib
-import inspect
+import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Type, Union
 
+from panther.config.core.utils.sensitive_keys import mask_sensitive
+from panther.core.command_processor import masked_command_text
 from panther.core.exceptions.fast_fail import (
     ErrorSeverity,
     FastFailHandler,
@@ -219,6 +223,20 @@ class PluginFactory(LoggerMixin):
     def _find_plugin_file(self, plugin_name: str, plugin_type: str) -> Path:
         """Find the plugin file based on plugin name and type.
 
+        The search paths start at this package's own plugins folder, so the
+        search does not depend on the working directory. An IUT plugin is
+        looked for in every protocol folder under ``services/iut`` that plugin
+        discovery scans, then directly under ``services/iut``.
+
+        The IUT search differs from discovery in three ways. The protocol
+        folders are tried in sorted order, and the first one that holds
+        ``<name>/<name>.py`` wins. The plugin's own folder name is not checked
+        against the folder names discovery skips. And
+        ``services/iut/<name>/<name>.py``, which discovery's scan of the
+        package never imports, is tried last. When ``services/iut`` is not a
+        folder, only that last path is searched, so the error still lists the
+        paths searched.
+
         Args:
             plugin_name: Name of the plugin
             plugin_type: Type of the plugin (iut, tester, etc.)
@@ -229,38 +247,45 @@ class PluginFactory(LoggerMixin):
         Raises:
             PluginLoadException: If plugin file not found
         """
+        from panther.plugins.core.plugin_discovery import is_skipped_plugin_folder
+
         # Common plugin locations
+        plugins_root = Path(__file__).resolve().parent.parent
         search_paths = []
 
         if plugin_type in ["iut", "testers", "tester"]:
             # Service plugins
             if plugin_type == "tester" or plugin_type == "testers":
                 search_paths.append(
-                    Path("panther/plugins/services/testers")
+                    plugins_root
+                    / "services"
+                    / "testers"
                     / plugin_name
                     / f"{plugin_name}.py"
                 )
             else:
-                # IUT plugins might be in protocol subdirectories
-                for protocol in ["quic", "http", "minip"]:
-                    search_paths.append(
-                        Path(f"panther/plugins/services/iut/{protocol}")
-                        / plugin_name
-                        / f"{plugin_name}.py"
-                    )
-                search_paths.append(
-                    Path("panther/plugins/services/iut")
-                    / plugin_name
-                    / f"{plugin_name}.py"
-                )
+                # IUT plugins live in protocol subdirectories
+                iut_root = plugins_root / "services" / "iut"
+                if iut_root.is_dir():
+                    for protocol_dir in sorted(iut_root.iterdir()):
+                        if protocol_dir.is_dir() and not is_skipped_plugin_folder(
+                            protocol_dir.name
+                        ):
+                            search_paths.append(
+                                protocol_dir / plugin_name / f"{plugin_name}.py"
+                            )
+                search_paths.append(iut_root / plugin_name / f"{plugin_name}.py")
         elif plugin_type == "environment":
             # Environment plugins
+            environments_root = plugins_root / "environments"
             search_paths.extend(
                 [
-                    Path("panther/plugins/environments/network_environment")
+                    environments_root
+                    / "network_environment"
                     / plugin_name
                     / f"{plugin_name}.py",
-                    Path("panther/plugins/environments/execution_environment")
+                    environments_root
+                    / "execution_environment"
                     / plugin_name
                     / f"{plugin_name}.py",
                 ]
@@ -313,7 +338,11 @@ class PluginFactory(LoggerMixin):
         )
 
         if experiment_context:  # If experiment context is provided, use it for logging
-            self.logger.debug("Experiment context: %s", experiment_context)
+            if self.logger.isEnabledFor(logging.DEBUG):
+                self.logger.debug(
+                    "Experiment context: %s",
+                    masked_command_text(experiment_context, configuration=True),
+                )
             self.plugin_manager.docker_builder.set_experiment_context(
                 experiment_context
             )
@@ -329,13 +358,32 @@ class PluginFactory(LoggerMixin):
         if protocol and hasattr(protocol, "version") and protocol.version:
             from panther.plugins.core.plugin_decorators import get_version_config
 
-            if version_config := get_version_config(
-                implementation_name, protocol.version
-            ):
+            version_config = get_version_config(implementation_name, protocol.version)
+            # The builder leaves the service's own settings merged over this
+            # version's file; one of another version is replaced. Its image is
+            # still built from the registered version. A key that a config built
+            # in code leaves out is not filled in
+            attached = getattr(
+                getattr(service_config_to_test, "implementation", None),
+                "version_config",
+                None,
+            )
+            if attached and attached.get("version") == protocol.version:
+                if version_config:
+                    image = ("commit", "dependencies")
+                    attached = {
+                        **{k: v for k, v in attached.items() if k not in image},
+                        **{k: v for k, v in version_config.items() if k in image},
+                    }
+                version_config = attached
+
+            if version_config:
                 self.logger.info(
                     f"Loading version configuration for {implementation_name}:{protocol.version}"
                 )
-                self.logger.debug(f"Found version_config: {version_config}")
+                self.logger.debug(
+                    f"Found version_config: {mask_sensitive(version_config)}"
+                )
                 self.logger.debug(
                     f"Commit in version_config: {version_config.get('commit', 'NOT_FOUND')}"
                 )

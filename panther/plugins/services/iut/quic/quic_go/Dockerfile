@@ -4,7 +4,8 @@ FROM ${BASE_IMAGE}
 ENV DEBIAN_FRONTEND=noninteractive
 # Define build arguments for version-specific configurations
 ARG VERSION=master
-ARG DEPENDENCIES="[]"  # JSON-formatted list of dependencies
+# JSON-formatted list of dependencies
+ARG DEPENDENCIES="[]"
 ENV VERSION=${VERSION}
 ENV DEPENDENCIES=${DEPENDENCIES}
 
@@ -21,11 +22,18 @@ RUN wget https://go.dev/dl/go1.21.10.linux-amd64.tar.gz
 RUN rm -rf /usr/local/go && tar -C /usr/local -xzf go1.21.10.linux-amd64.tar.gz
 RUN export PATH="$PATH:/usr/local/go/bin"
 
+# The repository quic-go is cloned from. PANTHER passes SOURCE_REPOSITORY
+# only when a repository is named (a service's source_repository or a
+# SOURCE_REPOSITORY build argument); otherwise this default applies.
+# The files PANTHER lays over the clone below (file_to_change/) replace a fork's own copies.
+ARG SOURCE_REPOSITORY=https://github.com/lucas-clemente/quic-go
+# From any other repository, a failed checkout of v0.45.2 fails the build;
+# from the default one it is ignored, as every other step here is.
 RUN cd /opt && \
-    git clone https://github.com/lucas-clemente/quic-go; \
+    git clone -- "${SOURCE_REPOSITORY}" quic-go; \
     cd quic-go; \
     git fetch; \
-    git checkout v0.45.2;  \
+    git checkout v0.45.2 || [ "${SOURCE_REPOSITORY}" = "https://github.com/lucas-clemente/quic-go" ] || exit 1; \
     git submodule update --init --recursive; \
     mkdir client server
 

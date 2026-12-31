@@ -5,49 +5,36 @@ to compose capabilities from specialized components.
 
 **Mixin Composition** (order matters for MRO):
 1. ConfigLoadingMixin: Core configuration file loading and parsing
-2. EnvironmentHandlingMixin: Environment variable resolution and path handling
-3. ValidationOperationsMixin: Multi-stage validation with error enrichment
-4. CachingMixin: Performance optimization through intelligent caching
-5. ErrorHandlerMixin: Centralized error handling and recovery
+2. ValidationOperationsMixin: Multi-stage validation with error enrichment
+3. ErrorHandlerMixin: Centralized error handling and recovery
 
 **Integration Points**:
 - Plugin system integration for dynamic configuration discovery
-- MetricsCollector integration for performance monitoring
 - Context manager support for automatic cleanup and error handling
 """
 
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 from panther.core.exceptions.error_handler_mixin import ErrorHandlerMixin
-from panther.core.metrics.metrics_collector import MetricsCollector
 
 if TYPE_CHECKING:
-    from .components.validators import ValidationResult
     from .models import ExperimentConfig, GlobalConfig, ServiceConfig
 
-from .mixins import (
-    CachingMixin,
-    ConfigLoadingMixin,
-    EnvironmentHandlingMixin,
-    ValidationOperationsMixin,
-)
+from .mixins import ConfigLoadingMixin, ValidationOperationsMixin, validation_ops
 
 
 class ConfigurationManager(
     ConfigLoadingMixin,
-    EnvironmentHandlingMixin,
     ValidationOperationsMixin,
-    CachingMixin,
     ErrorHandlerMixin,
 ):
     """Primary configuration manager combining all functionality via mixins.
 
-    Composed from 4 mixins + ErrorHandlerMixin:
-    - ConfigLoadingMixin: YAML/JSON parsing with environment variable substitution
-    - EnvironmentHandlingMixin: ``${VAR}`` interpolation and PANTHER_* env mappings
+    Composed from 2 mixins + ErrorHandlerMixin:
+    - ConfigLoadingMixin: YAML loading, with PANTHER_* environment overrides
     - ValidationOperationsMixin: Schema validation + business rules + auto-fix
-    - CachingMixin: In-memory caching for experiments, validations, plugins
 
     Usage::
 
@@ -66,13 +53,12 @@ class ConfigurationManager(
         net_env_dir: Optional[str] = "",
         iut_dir: Optional[str] = "",
         testers_dir: Optional[str] = "",
-        metrics_collector: Optional[MetricsCollector] = None,
         debug_override: bool = False,
         panther_dir: Optional[Path] = None,
-        enable_cache: bool = True,
+        enable_cache: Optional[bool] = None,
         auto_fix_configs: bool = True,
     ):
-        """Initialize with all legacy parameters preserved.
+        """Initialize the manager, its mixins, validators and plugin discovery.
 
         Args:
             experiment_file: Path to experiment configuration file
@@ -81,10 +67,13 @@ class ConfigurationManager(
             net_env_dir: Network environment plugins directory
             iut_dir: IUT plugins directory
             testers_dir: Testers plugins directory
-            metrics_collector: Metrics collector instance
             debug_override: Override debug settings
             panther_dir: PANTHER installation directory
-            enable_cache: Enable configuration caching
+            enable_cache: Turn plugin-discovery caching on or off in the
+                process-wide PluginManager, which every configuration manager
+                shares. None keeps the setting it has, and turns caching on
+                when this manager is the first to build it. The cache's
+                time-to-live is never changed here. No configuration is cached.
             auto_fix_configs: Enable automatic configuration fixing
         """
         # Initialize all mixins
@@ -97,43 +86,21 @@ class ConfigurationManager(
         self.net_env_dir = net_env_dir
         self.iut_dir = iut_dir
         self.testers_dir = testers_dir
-        self.metrics_collector = metrics_collector
         self.debug_override = debug_override
         self.panther_dir = panther_dir or self._get_default_panther_dir()
         self.enable_cache = enable_cache
         self.auto_fix_configs = auto_fix_configs
 
-        # Initialize components
         self._initialize_components()
 
         # State tracking
         self.current_experiment_config: Optional["ExperimentConfig"] = None
         self.current_global_config: Optional["GlobalConfig"] = None
-        self.validation_results: Dict[str, "ValidationResult"] = {}
-
-        # Statistics tracking
-        self._total_validations = 0
-        self._validation_failures = 0
-        self._auto_fixes_applied = 0
 
         self.logger.info("ConfigurationManager initialized")
 
     def _initialize_components(self):
         """Initialize all components used by mixins."""
-        # Initialize caches
-        self._loaded_experiments: Dict[str, "ExperimentConfig"] = {}
-        self._validation_cache: Dict[str, bool] = {}
-        self._plugin_cache: Optional[Dict[str, Any]] = None
-        self._schema_cache: Optional[Dict[str, Any]] = None
-        self._version_cache: Dict[str, Dict[str, List[str]]] = {}
-
-        # Timing statistics
-        self._timing_stats = {
-            "config_loads": [],
-            "validations": [],
-            "plugin_discoveries": [],
-        }
-
         # Initialize validators
         try:
             from .components.validators import BusinessRulesValidator, ConfigValidator
@@ -157,6 +124,7 @@ class ConfigurationManager(
 
         # Initialize plugin components using unified plugin manager
         try:
+            from panther.plugins.core.plugin_discovery import home_plugin_directories
             from panther.plugins.plugin_manager import PluginManager
 
             # Set up plugin discovery
@@ -173,12 +141,13 @@ class ConfigurationManager(
                     str(plugin_base / "environments"),
                     str(plugin_base / "services"),
                 ]
+                plugin_dirs.extend(home_plugin_directories())
 
             self.plugin_discovery = PluginManager(
                 plugin_directories=plugin_dirs,
                 enable_cache=self.enable_cache,
-                cache_ttl=3600,
             )
+            self.add_custom_validator(self._check_required_plugins)
 
         except Exception as e:
             self.logger.error(
@@ -187,6 +156,27 @@ class ConfigurationManager(
                 e,
             )
             self.plugin_discovery = None
+
+    def _check_required_plugins(
+        self, config: "ExperimentConfig"
+    ) -> "validation_ops.ValidationResult":
+        """Report each plugin the experiment names that discovery cannot find.
+
+        ``panther run`` refuses such an experiment when it starts; this check
+        gives every validation of the experiment the same verdict.
+
+        Args:
+            config: The experiment configuration being validated.
+
+        Returns:
+            One error per missing IUT, tester or environment plugin.
+        """
+        result = validation_ops.ValidationResult()
+        self.plugin_discovery.discover_plugins()
+        _, messages = self.plugin_discovery.validate_experiment_plugins(config)
+        for message in messages:
+            result.add_error("plugins", message)
+        return result
 
     def _get_default_panther_dir(self) -> Path:
         """Get default PANTHER directory.
@@ -224,97 +214,18 @@ class ConfigurationManager(
         return None
 
     def __repr__(self) -> str:
-        """String representation."""
+        """String representation.
+
+        ``plugin_cache`` is the present setting of the shared PluginManager,
+        which a later caller may have changed; without one it is disabled.
+        """
+        cache_on = self.plugin_discovery and self.plugin_discovery.enable_cache
         return (
             f"ConfigurationManager("
-            f"experiments={len(self._loaded_experiments)}, "
-            f"cache={'enabled' if self.enable_cache else 'disabled'}, "
+            f"plugin_cache={'enabled' if cache_on else 'disabled'}, "
             f"auto_fix={'enabled' if self.auto_fix_configs else 'disabled'}"
             f")"
         )
-
-    # Additional utility methods
-    def list_plugin_parameters(
-        self,
-        name: str,
-        plugin_type: Optional[str] = None,
-        protocol: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        """List parameters for a plugin (ConfigLoader compatibility).
-
-        Args:
-            name: Plugin name
-            plugin_type: Optional plugin type
-            protocol: Optional protocol
-
-        Returns:
-            Plugin parameters with descriptions
-        """
-        if self.plugin_discovery:
-            # Auto-detect plugin type if not provided
-            if not plugin_type:
-                plugin_type = self._auto_detect_plugin_type(name, protocol)
-
-            if not plugin_type:
-                return {"error": f"Could not determine plugin type for '{name}'"}
-
-            # Get plugin metadata
-            metadata = self.plugin_discovery.get_plugin(name)
-            if metadata:
-                return {
-                    "plugin": name,
-                    "type": plugin_type,
-                    "protocol": protocol,
-                    "parameters": [param.to_dict() for param in metadata.parameters],
-                }
-
-            # Try schema registry for config model
-            try:
-                from panther.plugins.core.plugin_decorators import get_config_model
-
-                config_model = get_config_model(name)
-                if config_model is not None:
-                    return {
-                        "plugin": name,
-                        "type": plugin_type,
-                        "protocol": protocol,
-                        "parameters": {
-                            k: str(v.annotation)
-                            for k, v in config_model.model_fields.items()
-                        },
-                    }
-            except ImportError:
-                pass
-
-        return {"error": f"Plugin '{name}' not found or plugin discovery not available"}
-
-    def _auto_detect_plugin_type(
-        self, name: str, protocol: Optional[str] = None
-    ) -> Optional[str]:
-        """Auto-detect plugin type (ConfigLoader compatibility).
-
-        Args:
-            name: Plugin name
-            protocol: Optional protocol hint
-
-        Returns:
-            Detected plugin type or None
-        """
-        if self.plugin_discovery:
-            # Check enhanced plugin metadata
-            metadata = self.plugin_discovery.get_plugin(name)
-            if metadata:
-                return metadata.type.value
-
-        # Pattern matching fallback
-        if name.startswith("panther_"):
-            return "testers"
-
-        if protocol:
-            # Protocol-specific implementations are usually IUTs
-            return "iut"
-
-        return None
 
     # Plugin Discovery Delegation Methods
     def discover_plugins(self, force_refresh: bool = False) -> Dict[str, Any]:
@@ -354,10 +265,14 @@ class ConfigurationManager(
             protocol: Optional protocol to filter by
 
         Returns:
-            Dictionary mapping protocol names to version lists
+            Dictionary mapping protocol names to version lists; empty when a
+            plugin folder refuses entry, which a WARNING names
         """
         if self.plugin_discovery:
-            return self.plugin_discovery.discover_protocol_versions(protocol)
+            try:
+                return self.plugin_discovery.discover_protocol_versions(protocol)
+            except OSError as error:
+                self.logger.warning("Could not look for protocol versions: %s", error)
         return {}
 
     def get_plugin_schemas(self) -> Dict[str, type]:
@@ -376,17 +291,26 @@ class ConfigurationManager(
 
 # Global instance management
 _global_config_manager: Optional[ConfigurationManager] = None
+_global_config_manager_lock = threading.Lock()
 
 
 def get_config_manager() -> ConfigurationManager:
     """Get the global configuration manager instance (lazy initialization).
+
+    Threads that call this first at the same time get the same instance. Each
+    may build one, and the first that is finished is kept.
 
     Returns:
         Global ConfigurationManager instance
     """
     global _global_config_manager
     if _global_config_manager is None:
-        _global_config_manager = ConfigurationManager()
+        # Built without the lock: a build can import plugin modules, and one
+        # that asks for this manager as it is imported needs the lock
+        built = ConfigurationManager()
+        with _global_config_manager_lock:
+            if _global_config_manager is None:
+                _global_config_manager = built
     return _global_config_manager
 
 

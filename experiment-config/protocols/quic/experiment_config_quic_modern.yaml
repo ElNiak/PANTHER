@@ -5,7 +5,6 @@ logging:
 paths:
   output_dir: "outputs"
   log_dir: "outputs/logs"
-  config_dir: "panther/configs"
   plugin_dir: "panther/plugins"
 
 docker:
@@ -18,7 +17,7 @@ fast_fail:
   port_conflict_failures: true
   ivy_compilation_failures: true
   resource_exhaustion: true
-  disk_space_threshold_gb: 2.0
+  disk_space_threshold_gb: 2.0  # Only logged below this: fast-fail is off
   timeout_cascade_threshold: 2
 
 progress:
@@ -46,7 +45,6 @@ observers:
     storage_path: "outputs/storage"
     enable_compression: true
     log_level: "INFO"
-    retention_days: 30
 
   experiment:
     enabled: true
@@ -57,20 +55,17 @@ observers:
     track_steps: true
 
 tests:
-  - name: "Modern QUIC Communication Test with Plugin Config"
-    description: "QUIC test demonstrating modern plugin configuration usage."
+  - name: "picoquic Server and quinn Client under strace"
+    description: "A picoquic server and a quinn client under strace; the background monitor checks each service every 10 s and fails it after 2 failed checks in a row."
     network_environment:
       type: "docker_compose"
-      plugin_config:
-        enable_background_monitoring: true
-        monitoring_interval_seconds: 10
-        failure_threshold_count: 2
+      enable_background_monitoring: true
+      monitoring_interval_seconds: 10
+      failure_threshold_count: 2
     execution_environment:
-      type: "strace"
-      plugin_config:
-        timeout: 120
+      - type: "strace"
         trace_network_syscalls: true
-        timestamps: true
+        trace_all_syscalls: false
         output_format: "verbose"
         string_limit: 64
     iterations: 1
@@ -88,13 +83,6 @@ tests:
         ports:
           - "4443:4443"
         generate_new_certificates: False
-        plugin_config:
-          # Picoquic-specific configuration
-          alpn: "h3"
-          max_stream_data: 1048576
-          initial_rtt: 100
-          qlog_enabled: true
-          keylog_enabled: true
 
       quinn_client:
         name: "quinn_client"
@@ -110,28 +98,18 @@ tests:
         ports:
           - "5002:5002"
         generate_new_certificates: False
-        plugin_config:
-          # Quinn-specific configuration
-          version:
-            client:
-              connect_timeout: 30
-              idle_timeout: 60
-              max_concurrent_streams: 100
-              keylog: true
     steps:
       wait: 30
 
-  - name: "Advanced QUIC Test with Multiple Plugin Configs"
-    description: "Demonstrates various plugin configurations across different service types."
+  - name: "quic-go Server and Ivy Client under memcheck"
+    description: "A quic-go server tested by the Ivy tester's quic_server_test_stream, run under Valgrind memcheck."
     network_environment:
       type: "docker_compose"
     execution_environment:
-      type: "memcheck"
-      plugin_config:
-        leak_check: true
-        show_reachable: false
+      - type: "memcheck"
+        leak_check: "full"
+        show_reachable: "no"
         track_origins: true
-        timeout: 300
     iterations: 1
     services:
       quic_go_server:
@@ -146,13 +124,6 @@ tests:
           role: "server"
         ports:
           - "4444:4444"
-        plugin_config:
-          # QUIC-Go specific configuration
-          cert_file: "/app/certs/server.crt"
-          key_file: "/app/certs/server.key"
-          qlog_dir: "/app/logs/qlog"
-          enable_0rtt: true
-          max_streams: 256
 
       ivy_client:
         name: "ivy_client"
@@ -169,12 +140,5 @@ tests:
         ports:
           - "5001:5001"
         generate_new_certificates: False
-        plugin_config:
-          # Panther Ivy specific configuration
-          test_iterations: 5
-          connection_timeout: 30
-          stream_count: 10
-          data_size: 4096
-          verify_data: true
     steps:
       wait: 540

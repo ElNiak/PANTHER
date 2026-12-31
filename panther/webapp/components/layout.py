@@ -9,11 +9,11 @@ activity feed showing recent important events, and a footer.
 The activity feed subscribes to the ``WebObserver`` event system so that
 HIGH-importance events appear in the sidebar in real time, and CRITICAL
 events trigger toast notifications.  Subscriptions are cleaned up
-automatically when the browser client disconnects.
+automatically when NiceGUI deletes the page's client, not when the browser
+only loses its connection for a moment.
 """
 
 import logging
-from pathlib import Path
 
 from nicegui import ui
 
@@ -23,16 +23,14 @@ from panther.webapp.services.experiment_service import get_experiment_service
 
 logger = logging.getLogger(__name__)
 
-# Resolve static directory relative to this file
-STATIC_DIR = Path(__file__).parent.parent / "static"
-
 NAV_ITEMS = [
     ("/", "Dashboard", "dashboard"),
     ("/config", "Config Builder", "settings"),
-    ("/topology", "Topology Editor", "hub"),
+    ("/topology", "Topology", "hub"),
     ("/experiments", "Experiments", "science"),
     ("/results", "Results", "assessment"),
     ("/plugins", "Plugins", "extension"),
+    ("/my-page", "My Page", "description"),
 ]
 
 
@@ -45,8 +43,9 @@ def create_layout(page_title: str = "PANTHER"):
     * **CRITICAL** events produce toast notifications (immediate, unbatched).
     * **HIGH** events are appended to the sidebar activity feed (batched).
 
-    Both subscriptions are unsubscribed on client disconnect to avoid
-    stale callbacks.
+    Both subscriptions are unsubscribed when the client is deleted to avoid
+    stale callbacks.  A tab that comes back to its client after a lost
+    connection gets the toasts and activity it missed.
 
     Args:
         page_title: Title shown next to the PANTHER logo in the header.
@@ -55,6 +54,21 @@ def create_layout(page_title: str = "PANTHER"):
     observer = experiment_svc.web_observer
 
     ui.colors(primary="#1a237e", secondary="#283593", accent="#536dfe")
+    ui.add_head_html(
+        """
+        <style>
+        .panther-highlight {
+            background-color: #fff3cd;
+            border-radius: 2px;
+            font-weight: 600;
+            padding: 0 2px;
+        }
+        .panther-inline-status {
+            min-height: 1.25rem;
+        }
+        </style>
+        """
+    )
 
     with ui.header().classes("items-center justify-between bg-primary"):
         with ui.row().classes("items-center gap-4"):
@@ -137,8 +151,8 @@ def create_layout(page_title: str = "PANTHER"):
         importance=EventImportance.HIGH,
     )
 
-    # Cleanup on disconnect
-    client.on_disconnect(
+    # Cleanup on deletion: a client that lost its connection can get it back
+    client.on_delete(
         lambda: (
             observer.unsubscribe(toast_sub),
             observer.unsubscribe(feed_sub),

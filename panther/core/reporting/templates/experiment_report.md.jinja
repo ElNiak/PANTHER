@@ -16,6 +16,15 @@
 {% if summary.total_tests > 0 %}
 - **Success Rate**: {{ "%.1f"|format(summary.success_rate) }}%
 {% endif %}
+{% if summary.replays %}
+
+## Replays
+{{ replays_note }}
+
+{% for counts in summary.replays %}
+- **{{ counts.test }}**: {{ counts }}
+{% endfor %}
+{% endif %}
 
 {% if summary.tests %}
 ## Individual Test Results
@@ -33,20 +42,35 @@
 ### ❌ Failed/Problem Tests ({{ failed_tests|length }})
 {% for test in failed_tests %}
 - **{{ test.name }}** - Status: {{ test.status.value|title }} - Duration: {{ "%.1f"|format(test.duration) }}s
-{%- if test.error_message %}
-  - Error: {{ test.error_message }}
+{% if test.error_message %}
+  - Error: {{ test.error_message|markdown_text }}
 {% endif %}
-{%- if test.fast_fail_triggered %}
+{% if test.fast_fail_triggered %}
   - ⚡ Fast-fail triggered
 {% endif %}
 {% endfor %}
 {% endif %}
 {% endif %}
 
+{% if summary.teardown_failures %}
+## Failed Teardowns
+
+{% for failure in summary.teardown_failures %}
+- **{{ failure.test }}** (`{{ failure.folder }}`, {{ failure.environment }}): {{ failure.error }}
+{% if failure.command %}
+  - Remove what is left with: `{{ failure.command }}`
+{% endif %}
+{% endfor %}
+{% if summary.services %}
+
+{% endif %}
+{% endif %}
 {% if summary.services %}
 ## Service Health Summary
 
-{% for test_name, test_services in summary.services|groupby("test_name") %}
+{# Not groupby: it sorts by name, which puts test 10 before test 2 #}
+{% for test_name in summary.services|map(attribute="test_name")|unique(true) %}
+{% set test_services = summary.services|selectattr("test_name", "equalto", test_name)|list %}
 ### Test: {{ test_name or "Unknown" }}
 
 {%- set iut_services = test_services|selectattr("service_type", "equalto", "iut")|list %}
@@ -57,7 +81,7 @@
 | Service | Status | Compilation | Phases | Exit Code | Errors |
 |---------|--------|-------------|--------|-----------|--------|
 {% for svc in iut_services %}
-| {{ svc.service_name }} | {{ svc.status }} | {{ 'OK' if svc.compilation_succeeded else 'FAIL' }} | {{ (svc.phases_completed.values()|select|list|length ~ '/' ~ svc.phases_completed|length) if svc.phases_completed else 'N/A' }} | {{ svc.exit_code if svc.exit_code is not none else 'N/A' }} | {{ svc.error_summary or 'None' }} |
+| {{ svc.service_name }} | {{ svc.status }} | {{ 'OK' if svc.compilation_succeeded else 'FAIL' }} | {{ (svc.phases_completed.values()|select|list|length ~ '/' ~ svc.phases_completed|length) if svc.phases_completed else 'N/A' }} | {{ svc.exit_code_text }} | {{ (svc.error_summary or 'None')|markdown_cell }} |
 {% endfor %}
 {% endif %}
 
@@ -66,7 +90,7 @@
 | Service | Status | Compilation | Phases | Exit Code | Errors |
 |---------|--------|-------------|--------|-----------|--------|
 {% for svc in tester_services %}
-| {{ svc.service_name }} | {{ svc.status }} | {{ 'OK' if svc.compilation_succeeded else 'FAIL' }} | {{ (svc.phases_completed.values()|select|list|length ~ '/' ~ svc.phases_completed|length) if svc.phases_completed else 'N/A' }} | {{ svc.exit_code if svc.exit_code is not none else 'N/A' }} | {{ svc.error_summary or 'None' }} |
+| {{ svc.service_name }} | {{ svc.status }} | {{ 'OK' if svc.compilation_succeeded else 'FAIL' }} | {{ (svc.phases_completed.values()|select|list|length ~ '/' ~ svc.phases_completed|length) if svc.phases_completed else 'N/A' }} | {{ svc.exit_code_text }} | {{ (svc.error_summary or 'None')|markdown_cell }} |
 {% endfor %}
 {% endif %}
 
@@ -80,7 +104,7 @@
 {% endif %}
 {% if summary.fast_fail.triggered %}
 - **⚡ Fast-Fail Triggered**: Yes
-- **Termination Reason**: {{ summary.fast_fail.reason or 'Unknown' }}
+- **Termination Reason**: {{ (summary.fast_fail.reason or 'Unknown')|markdown_text }}
 {% if summary.fast_fail.error_category %}
 - **Error Category**: {{ summary.fast_fail.error_category }}
 {% endif %}
@@ -99,7 +123,7 @@
 - **Disk Usage**: {{ "%.1f"|format(summary.resources.disk_usage_mb) }} MB
 {% endif %}
 {% if summary.resources.docker_images_created %}
-- **Docker Images Created**: {{ summary.resources.docker_images_created }}
+- **Docker Image Builds**: {{ summary.resources.docker_images_created }}
 {% endif %}
 {% if summary.resources.total_log_size_mb %}
 - **Total Log Size**: {{ "%.1f"|format(summary.resources.total_log_size_mb) }} MB
@@ -140,8 +164,8 @@ This experiment failed. Key points to investigate:
 
 {% set ns = namespace(step=1) %}
 {% if summary.fast_fail.triggered %}
-{{ ns.step }}. **Fast-fail was triggered**: {{ summary.fast_fail.reason }}
-{%- if summary.fast_fail.error_category %}
+{{ ns.step }}. **Fast-fail was triggered**: {{ summary.fast_fail.reason|markdown_text }}
+{% if summary.fast_fail.error_category %}
    - Error category: {{ summary.fast_fail.error_category }}
 {% endif %}
 {% set ns.step = ns.step + 1 %}

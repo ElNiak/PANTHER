@@ -5,19 +5,18 @@ import pytest
 pytest.importorskip("panther_ivy.api", reason="panther_ivy package not installed")
 
 import json
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from api.types import (
+from click.testing import CliRunner
+
+from panther.cli.commands.ivy import ivy
+from panther.plugins.services.testers.panther_ivy.api.types import (
     CommandResult,
     CompileResult,
     DiagnosticItem,
     ExecutionResult,
     TestInfo,
 )
-from click.testing import CliRunner
-
-from panther.cli.commands.ivy import ivy
 
 
 @pytest.fixture
@@ -38,6 +37,14 @@ class TestIvyGroup:
         assert "list-tests" in result.output
         assert "test" in result.output
         assert "run-test" in result.output
+
+    @pytest.mark.parametrize("command", ["run-test", "test"])
+    def test_iterations_are_steps_and_not_replays(self, cli_runner, command):
+        result = cli_runner.invoke(ivy, [command, "--help"])
+        assert result.exit_code == 0
+        text = " ".join(result.output.split())
+        assert "--iterations INTEGER Steps of Ivy's inner loop in this one run." in text
+        assert "To replay a whole test, set the iterations line of a test" in text
 
 
 class TestCompileCommand:
@@ -164,6 +171,17 @@ class TestListTestsCommand:
         assert "tests" in data
         assert len(data["tests"]) == 1
         assert data["tests"][0]["name"] == "quic_server_test_stream"
+
+    def test_a_protocol_in_capitals_lists_the_same_tests(self, cli_runner):
+        """Also where the file system does not open ``quic`` as ``QUIC``."""
+        listed = [
+            json.loads(
+                cli_runner.invoke(ivy, ["list-tests", "--protocol", name]).stdout
+            )
+            for name in ("quic", "QUIC")
+        ]
+        assert listed[0]["tests"] != []
+        assert listed[0] == listed[1]
 
     @patch("panther.cli.commands.ivy.list_tests")
     def test_list_tests_raw(self, mock_list, cli_runner):

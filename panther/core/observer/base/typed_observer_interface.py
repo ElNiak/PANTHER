@@ -106,7 +106,10 @@ from panther.core.events.plugin.events import (
 from panther.core.events.service.events import (
     CommandGeneratedEvent,
     CommandGenerationStartedEvent,
+    CommandModifiedEvent,
+    ConfigGeneratedEvent,
     DockerBuildCompletedEvent,
+    DockerBuildFailedEvent,
     DockerBuildStartedEvent,
     ServiceCreatedEvent,
     ServiceDeploymentCompletedEvent,
@@ -263,8 +266,11 @@ class ITypedObserver(IObserver):
             ServiceTestResultsEvent: self.on_service_test_results,
             CommandGenerationStartedEvent: self.on_command_generation_started,
             CommandGeneratedEvent: self.on_command_generated,
+            CommandModifiedEvent: self.on_command_modified,
+            ConfigGeneratedEvent: self.on_config_generated,
             DockerBuildStartedEvent: self.on_docker_build_started,
             DockerBuildCompletedEvent: self.on_docker_build_completed,
+            DockerBuildFailedEvent: self.on_docker_build_failed,
             TesterAnalysisStartedEvent: self.on_tester_analysis_started,
             TesterAnalysisCompletedEvent: self.on_tester_analysis_completed,
             # Environment events
@@ -275,6 +281,8 @@ class ITypedObserver(IObserver):
             EnvironmentTeardownStartedEvent: self.on_environment_teardown_started,
             EnvironmentTeardownCompletedEvent: self.on_environment_teardown_completed,
             EnvironmentErrorEvent: self.on_environment_error,
+            OutputCollectionStartedEvent: self.on_output_collection_started,
+            OutputCollectionCompletedEvent: self.on_output_collection_completed,
             NetworkSetupStartedEvent: self.on_network_setup_started,
             NetworkSetupCompletedEvent: self.on_network_setup_completed,
             NetworkSetupFailedEvent: self.on_network_setup_failed,
@@ -638,6 +646,22 @@ class ITypedObserver(IObserver):
         """Handle command generated event."""
         return True
 
+    def on_command_modified(self, event: CommandModifiedEvent) -> bool:
+        """Handle command modified event.
+
+        The default hands the event to ``on_unknown_event``, so an observer that
+        stores unknown events, such as ``StorageObserver``, also stores this one.
+        """
+        return self.on_unknown_event(event)
+
+    def on_config_generated(self, event: ConfigGeneratedEvent) -> bool:
+        """Handle config generated event.
+
+        The default hands the event to ``on_unknown_event``, so an observer that
+        stores unknown events, such as ``StorageObserver``, also stores this one.
+        """
+        return self.on_unknown_event(event)
+
     def on_docker_build_started(self, event: DockerBuildStartedEvent) -> bool:
         """Handle Docker build started event."""
         return True
@@ -645,6 +669,14 @@ class ITypedObserver(IObserver):
     def on_docker_build_completed(self, event: DockerBuildCompletedEvent) -> bool:
         """Handle Docker build completed event."""
         return True
+
+    def on_docker_build_failed(self, event: DockerBuildFailedEvent) -> bool:
+        """Handle Docker build failed event.
+
+        The default hands the event to ``on_unknown_event``, so an observer that
+        stores unknown events, such as ``StorageObserver``, also stores this one.
+        """
+        return self.on_unknown_event(event)
 
     def on_tester_analysis_started(self, event: TesterAnalysisStartedEvent) -> bool:
         """Handle tester analysis started event."""
@@ -688,6 +720,24 @@ class ITypedObserver(IObserver):
     def on_environment_error(self, event: EnvironmentErrorEvent) -> bool:
         """Handle environment error event."""
         return True
+
+    def on_output_collection_started(self, event: OutputCollectionStartedEvent) -> bool:
+        """Handle output collection started event.
+
+        The default hands the event to ``on_unknown_event``, so an observer that
+        stores unknown events, such as ``StorageObserver``, also stores this one.
+        """
+        return self.on_unknown_event(event)
+
+    def on_output_collection_completed(
+        self, event: OutputCollectionCompletedEvent
+    ) -> bool:
+        """Handle output collection completed event.
+
+        The default hands the event to ``on_unknown_event``, so an observer that
+        stores unknown events, such as ``StorageObserver``, also stores this one.
+        """
+        return self.on_unknown_event(event)
 
     # Network Environment event handlers
     def on_network_setup_started(self, event: NetworkSetupStartedEvent) -> bool:

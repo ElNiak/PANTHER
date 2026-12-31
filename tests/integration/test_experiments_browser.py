@@ -4,11 +4,8 @@ Uses NiceGUI's ``screen`` fixture (real Chrome via Selenium).
 Run with: pytest tests/integration/test_experiments_browser.py -m integration -x
 """
 
-import pytest
 from nicegui import app, ui
 from nicegui.testing.screen import Screen
-
-pytestmark = [pytest.mark.integration]
 
 
 def _setup_experiments(mock_experiment_service, screen):

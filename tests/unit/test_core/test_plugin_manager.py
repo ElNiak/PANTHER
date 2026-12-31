@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-pytestmark = [pytest.mark.unit, pytest.mark.plugin_manager]
+pytestmark = [pytest.mark.plugin_manager]
 
 
 # ---------------------------------------------------------------------------
@@ -391,11 +391,10 @@ class TestExperimentValidation:
             },
         )
         experiment_config = ExperimentConfig(tests=[test_config])
-        is_valid, errors = real_plugin_manager.validate_experiment_plugins(
-            experiment_config
+        assert real_plugin_manager.validate_experiment_plugins(experiment_config) == (
+            True,
+            [],
         )
-        assert isinstance(is_valid, bool)
-        assert isinstance(errors, list)
 
 
 # ---------------------------------------------------------------------------
@@ -483,12 +482,6 @@ class TestExperimentContext:
         context = {"experiment_name": "test_exp", "run_id": 42}
         real_plugin_manager.set_experiment_context(context)
         assert real_plugin_manager.experiment_context == context
-
-    def test_experiment_context_for_plugins_property(self, real_plugin_manager):
-        """experiment_context_for_plugins returns the stored context."""
-        context = {"experiment_name": "test_exp"}
-        real_plugin_manager.set_experiment_context(context)
-        assert real_plugin_manager.experiment_context_for_plugins == context
 
 
 # ---------------------------------------------------------------------------

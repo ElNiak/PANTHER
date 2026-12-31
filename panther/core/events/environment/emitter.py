@@ -12,6 +12,11 @@ from panther.core.events.environment.events import (
     EnvironmentCreatedEvent,
     EnvironmentDestroyedEvent,
     EnvironmentErrorEvent,
+    EnvironmentInitializationCompletedEvent,
+    EnvironmentInitializationFailedEvent,
+    EnvironmentInitializationStartedEvent,
+    EnvironmentMonitoringEvent,
+    EnvironmentReadyEvent,
     EnvironmentResourceEvent,
     EnvironmentSetupCompletedEvent,
     EnvironmentSetupFailedEvent,
@@ -19,12 +24,37 @@ from panther.core.events.environment.events import (
     EnvironmentTeardownCompletedEvent,
     EnvironmentTeardownFailedEvent,
     EnvironmentTeardownStartedEvent,
-    OutputCollectedEvent,
     OutputCollectionCompletedEvent,
     OutputCollectionStartedEvent,
     OutputsCollectedEvent,
 )
-from panther.core.events.experiment.events import ExperimentFinishedEarlyEvent
+from panther.core.events.service.events import (
+    CommandModifiedEvent,
+    ConfigGeneratedEvent,
+)
+
+
+def _masked_error(error_message: Any) -> str:
+    """Return an error's text with its secrets masked.
+
+    The masks are imported here and not with the module: their package loads
+    LoggerFactory, which replaces ``logging.getLogger``, and importing the events
+    must not do that.
+
+    Args:
+        error_message: The error, or its text.
+
+    Returns:
+        The masked text.
+    """
+    from panther.core.command_processor.utils.summarizer import masked_output
+
+    return masked_output(str(error_message))
+
+
+def _given_details(**details: Any) -> Dict[str, Any]:
+    """Return the details the caller gave, leaving out each one that is None."""
+    return {name: value for name, value in details.items() if value is not None}
 
 
 class EnvironmentEventEmitter:
@@ -62,6 +92,81 @@ class EnvironmentEventEmitter:
             environment_name=environment_name,
             environment_type=environment_type,
             config=environment_config,
+        )
+        self.event_manager.notify(event)
+
+    def emit_environment_initialization_started(
+        self,
+        environment_id: str,
+        environment_name: str,
+        environment_type: str,
+        initialization_type: str = "default",
+    ) -> None:
+        """Emit an environment initialization started event.
+
+        Args:
+            environment_id: Unique environment identifier
+            environment_name: Human-readable environment name
+            environment_type: Type of environment
+            initialization_type: Kind of environment being initialized
+        """
+        event = EnvironmentInitializationStartedEvent(
+            environment_id=environment_id,
+            environment_name=environment_name,
+            environment_type=environment_type,
+            initialization_type=initialization_type,
+        )
+        self.event_manager.notify(event)
+
+    def emit_environment_initialization_completed(
+        self,
+        environment_id: str,
+        environment_name: str,
+        environment_type: str,
+        duration_seconds: Optional[float] = None,
+        initialization_details: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Emit an environment initialization completed event.
+
+        Args:
+            environment_id: Unique environment identifier
+            environment_name: Human-readable environment name
+            environment_type: Type of environment
+            duration_seconds: Time taken for initialization in seconds
+            initialization_details: Details about the initialization
+        """
+        event = EnvironmentInitializationCompletedEvent(
+            environment_id=environment_id,
+            environment_name=environment_name,
+            environment_type=environment_type,
+            duration=duration_seconds or 0.0,
+            initialization_details=initialization_details,
+        )
+        self.event_manager.notify(event)
+
+    def emit_environment_initialization_failed(
+        self,
+        environment_id: str,
+        environment_name: str,
+        environment_type: str,
+        error_message: str,
+        error_details: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Emit an environment initialization failed event.
+
+        Args:
+            environment_id: Unique environment identifier
+            environment_name: Human-readable environment name
+            environment_type: Type of environment
+            error_message: Error message describing the failure
+            error_details: Additional error details, such as the error type
+        """
+        event = EnvironmentInitializationFailedEvent(
+            environment_id=environment_id,
+            environment_name=environment_name,
+            environment_type=environment_type,
+            error_message=error_message,
+            error_details=error_details,
         )
         self.event_manager.notify(event)
 
@@ -129,15 +234,45 @@ class EnvironmentEventEmitter:
             environment_id: Unique environment identifier
             environment_name: Human-readable environment name
             environment_type: Type of environment
-            error_message: Error message describing the failure
-            error_type: Type/category of error
-            failed_component: Component that failed during setup
+            error_message: Error message describing the failure; the event holds
+                it with its secrets masked
+            error_type: Type/category of error, in the event's error_details
+                when given
+            failed_component: Component that failed during setup, in the event's
+                error_details when given
         """
         event = EnvironmentSetupFailedEvent(
             environment_id=environment_id,
             environment_name=environment_name,
             environment_type=environment_type,
-            error_message=error_message,
+            error_message=_masked_error(error_message),
+            error_details=_given_details(
+                error_type=error_type, failed_component=failed_component
+            ),
+        )
+        self.event_manager.notify(event)
+
+    def emit_environment_ready(
+        self,
+        environment_id: str,
+        environment_name: str,
+        environment_type: str,
+        readiness_checks: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Emit an environment ready event.
+
+        Args:
+            environment_id: Unique environment identifier
+            environment_name: Human-readable environment name
+            environment_type: Type of environment
+            readiness_checks: What was checked before the environment was
+                declared ready
+        """
+        event = EnvironmentReadyEvent(
+            environment_id=environment_id,
+            environment_name=environment_name,
+            environment_type=environment_type,
+            readiness_checks=readiness_checks,
         )
         self.event_manager.notify(event)
 
@@ -154,12 +289,14 @@ class EnvironmentEventEmitter:
             environment_id: Unique environment identifier
             environment_name: Human-readable environment name
             environment_type: Type of environment
-            reason: Reason for teardown
+            reason: Reason for teardown, "test_completed" in the event when not
+                given
         """
         event = EnvironmentTeardownStartedEvent(
             environment_id=environment_id,
             environment_name=environment_name,
             environment_type=environment_type,
+            teardown_reason=reason or "test_completed",
         )
         self.event_manager.notify(event)
 
@@ -204,15 +341,21 @@ class EnvironmentEventEmitter:
             environment_id: Unique environment identifier
             environment_name: Human-readable environment name
             environment_type: Type of environment
-            error_message: Error message describing the failure
-            error_type: Type/category of error
-            partial_cleanup: Whether partial cleanup was achieved
+            error_message: Error message describing the failure; the event holds
+                it with its secrets masked
+            error_type: Type/category of error, in the event's error_details
+                when given
+            partial_cleanup: Whether partial cleanup was achieved, in the
+                event's error_details when given (False included)
         """
         event = EnvironmentTeardownFailedEvent(
             environment_id=environment_id,
             environment_name=environment_name,
             environment_type=environment_type,
-            error_message=error_message,
+            error_message=_masked_error(error_message),
+            error_details=_given_details(
+                error_type=error_type, partial_cleanup=partial_cleanup
+            ),
         )
         self.event_manager.notify(event)
 
@@ -236,6 +379,7 @@ class EnvironmentEventEmitter:
             environment_name=environment_name,
             environment_type=environment_type,
             cleanup_duration=0.0,
+            cleanup_details=cleanup_summary,
         )
         self.event_manager.notify(event)
 
@@ -250,37 +394,27 @@ class EnvironmentEventEmitter:
     ) -> None:
         """Emit an environment error event.
 
+        An error_type of "early_termination" is an environment asking for the
+        experiment to end early; it is sent as an environment error like any
+        other, so the event names the environment and keeps the caller's type.
+
         Args:
             environment_id: Unique environment identifier
             environment_name: Human-readable environment name
             environment_type: Type of environment
             error_message: Error message
-            error_type: Type/category of error
+            error_type: Type/category of error, "unknown" in the event when not
+                given
             error_details: Additional error details
         """
-        if error_type == "early_termination":
-            # Special case for early termination errors
-            error_message = f"Early termination: {error_message}"
-            error_type = "environment_error"
-            event = ExperimentFinishedEarlyEvent(
-                experiment_id=environment_id,  # Use environment_id as experiment_id
-                reason=error_message,
-                details={
-                    "environment_name": environment_name,
-                    "environment_type": environment_type,
-                    "error_type": error_type,
-                    "error_details": error_details or {},
-                },
-            )
-        else:
-            event = EnvironmentErrorEvent(
-                environment_id=environment_id,
-                environment_name=environment_name,
-                environment_type=environment_type,
-                error_message=error_message,
-                error_type=error_type,
-                error_details=error_details,
-            )
+        event = EnvironmentErrorEvent(
+            environment_id=environment_id,
+            environment_name=environment_name,
+            environment_type=environment_type,
+            error_message=error_message,
+            error_type="unknown" if error_type is None else error_type,
+            error_details=error_details,
+        )
         self.event_manager.notify(event)
 
     def emit_environment_resource(
@@ -312,28 +446,37 @@ class EnvironmentEventEmitter:
         )
         self.event_manager.notify(event)
 
-    def emit_environment_teardown(
-        self, environment_type: str, environment_name: str, reason: Optional[str] = None
+    def emit_environment_monitoring(
+        self,
+        environment_id: str,
+        environment_name: str,
+        environment_type: str,
+        metric_name: str,
+        metric_value: Any,
+        metric_unit: str = "",
+        additional_metrics: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """Emit environment teardown event (compatibility wrapper).
-
-        This is a convenience method that wraps emit_environment_teardown_started
-        for backward compatibility.
+        """Emit an environment monitoring event.
 
         Args:
+            environment_id: Unique environment identifier
+            environment_name: Human-readable environment name
             environment_type: Type of environment
-            environment_name: Name of the environment
-            reason: Reason for teardown
+            metric_name: Name of the monitored metric
+            metric_value: Value of the metric
+            metric_unit: Unit of the metric value, empty when it has none
+            additional_metrics: Further values that explain the reading
         """
-        # Generate a consistent environment ID
-        environment_id = f"{environment_type}_{environment_name}"
-
-        self.emit_environment_teardown_started(
+        event = EnvironmentMonitoringEvent(
             environment_id=environment_id,
             environment_name=environment_name,
             environment_type=environment_type,
-            reason=reason,
+            metric_name=metric_name,
+            metric_value=metric_value,
+            metric_unit=metric_unit,
+            additional_metrics=additional_metrics,
         )
+        self.event_manager.notify(event)
 
     def emit_environment_modification_started(
         self,
@@ -388,6 +531,70 @@ class EnvironmentEventEmitter:
             environment_type=environment_type,
             modifications=modifications,
             modification_summary=modification_summary,
+        )
+        self.event_manager.notify(event)
+
+    def emit_command_modified(
+        self,
+        service_id: str,
+        service_name: str,
+        phase: str,
+        original_command: str,
+        modified_command: str,
+        modifier: str,
+        modification_details: Optional[Dict[str, Any]] = None,
+        *,
+        test_name: Optional[str] = None,
+    ) -> None:
+        """Emit a command modified event for a service an environment changed.
+
+        Args:
+            service_id: Event entity id, distinct per service and modification
+                type
+            service_name: Name of the modified service
+            phase: Command phase the modification belongs to
+            original_command: The modified keys' commands before the change
+            modified_command: The same keys' commands after the change
+            modifier: Environment that made the change (strace, gdb, etc.)
+            modification_details: Further details, such as each key's original
+                and modified value
+            test_name: Name of the test the modified service runs in
+        """
+        event = CommandModifiedEvent(
+            service_id=service_id,
+            service_name=service_name,
+            phase=phase,
+            original_command=original_command,
+            modified_command=modified_command,
+            modifier=modifier,
+            modification_details=modification_details,
+            test_name=test_name,
+        )
+        self.event_manager.notify(event)
+
+    def emit_config_generated(
+        self,
+        service_id: str,
+        config_type: str,
+        config_path: str,
+        config_content: Optional[str] = None,
+        services_included: Optional[List[str]] = None,
+    ) -> None:
+        """Emit a config generated event for a rendered configuration file.
+
+        Args:
+            service_id: Event entity id, such as the environment's network name
+            config_type: Kind of configuration (docker-compose, etc.)
+            config_path: Path of the rendered configuration file
+            config_content: Rendered content, when the caller passes it
+            services_included: Names of the services the configuration holds
+        """
+        event = ConfigGeneratedEvent(
+            service_id=service_id,
+            config_type=config_type,
+            config_path=config_path,
+            config_content=config_content,
+            services_included=services_included,
         )
         self.event_manager.notify(event)
 
@@ -510,38 +717,6 @@ class EnvironmentEventEmitter:
             environment_type=environment_type,
             collection_targets=collection_targets or [],
             collection_config=collection_config or {},
-        )
-        self.event_manager.notify(event)
-
-    def emit_output_collected(
-        self,
-        environment_id: str,
-        environment_name: str,
-        environment_type: str,
-        output_type: str,
-        output_path: str,
-        output_size: Optional[int] = None,
-        metadata: Optional[Dict[str, Any]] = None,
-    ) -> None:
-        """Emit output collected event.
-
-        Args:
-            environment_id: Unique environment identifier
-            environment_name: Human-readable environment name
-            environment_type: Type of environment
-            output_type: Type of output collected (trace, profile, etc.)
-            output_path: Path to the collected output file
-            output_size: Size of the output file in bytes
-            metadata: Additional metadata about the output
-        """
-        event = OutputCollectedEvent(
-            environment_id=environment_id,
-            environment_name=environment_name,
-            environment_type=environment_type,
-            output_type=output_type,
-            output_path=output_path,
-            output_size=output_size,
-            metadata=metadata or {},
         )
         self.event_manager.notify(event)
 

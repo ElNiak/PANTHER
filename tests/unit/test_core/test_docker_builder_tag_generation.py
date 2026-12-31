@@ -1,5 +1,4 @@
-"""
-Comprehensive unit tests for Docker Builder tag generation with BUILD_MODE and RUNTIME_MODE support.
+"""Unit tests for Docker Builder tag generation with BUILD_MODE and RUNTIME_MODE.
 
 This module tests the enhanced Docker image tag generation functionality that includes
 build mode and runtime mode differentiation, ensuring proper cache isolation and
@@ -15,9 +14,32 @@ Tests cover:
 - Integration with service manager
 """
 
+import hashlib
+import re
+import unittest.mock
+from unittest.mock import MagicMock
+
 import pytest
 
-pytestmark = [pytest.mark.unit]
+from panther.core.docker_builder.tag_generator import (
+    DOCKER_TAG_PART_LIMIT,
+    MAX_TAG_LENGTH,
+    REPOSITORY_HASH_LENGTH,
+    effective_source_repository,
+    generate_image_tag,
+    sanitize_docker_tag,
+)
+
+# Docker's reference grammar: lowercase name components joined by '.', '_',
+# '__' or a run of '-', then an optional tag part of at most 128 characters.
+NAME_COMPONENT = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
+DOCKER_REFERENCE = re.compile(
+    rf"{NAME_COMPONENT}(?:/{NAME_COMPONENT})*(?::[A-Za-z0-9_][A-Za-z0-9_.-]{{0,127}})?"
+)
+
+
+def is_docker_reference(tag):
+    return DOCKER_REFERENCE.fullmatch(tag) is not None
 
 
 class TestDockerBuilderTagGeneration:
@@ -155,9 +177,9 @@ class TestDockerBuilderTagGeneration:
         )
         assert tag == "test-impl-v1.0-:latest-mode-test-debug-mode"
 
-    def test_tag_sanitization_leading_invalid_chars(self, real_docker_builder):
+    def test_tag_sanitization_leading_invalid_chars(self):
         """Test tag sanitization removes leading periods and dashes."""
-        sanitized = real_docker_builder._sanitize_docker_tag(".-invalid-tag:latest")
+        sanitized = sanitize_docker_tag(".-invalid-tag:latest")
         assert sanitized == "invalid-tag:latest"
 
     def test_tag_length_limit_with_tag_preservation(self, real_docker_builder):
@@ -176,12 +198,25 @@ class TestDockerBuilderTagGeneration:
             or len(tag) == real_docker_builder.MAX_TAG_LENGTH
         )
 
-    def test_tag_length_limit_without_colon(self, real_docker_builder):
+    def test_a_cut_name_keeps_a_trailing_separator(self):
+        """A plain name cut to fit keeps a trailing '-'; the tag is not repaired.
+
+        Such a tag is no Docker reference. Dropping the '-' would turn it into
+        the valid tag of the same name without a version.
+        """
+        tag = generate_image_tag("a" * 80, "x", "latest", target_platform="linux/amd64")
+        assert tag == "a" * 80 + "-:latest-linux-amd64"
+        assert not is_docker_reference(tag)
+        assert tag != generate_image_tag(
+            "a" * 80, "", "latest", target_platform="linux/amd64"
+        )
+
+    def test_tag_length_limit_without_colon(self):
         """Test tag length limit handling when no colon separator exists."""
         # This shouldn't happen in normal usage, but test the edge case
-        long_tag = "a" * (real_docker_builder.MAX_TAG_LENGTH + 10)
-        sanitized = real_docker_builder._sanitize_docker_tag(long_tag)
-        assert len(sanitized) <= real_docker_builder.MAX_TAG_LENGTH
+        long_tag = "a" * (MAX_TAG_LENGTH + 10)
+        sanitized = sanitize_docker_tag(long_tag)
+        assert len(sanitized) <= MAX_TAG_LENGTH
 
     def test_cache_differentiation_scenarios(self, real_docker_builder):
         """Test that different mode combinations produce different tags for cache isolation."""
@@ -263,19 +298,19 @@ class TestDockerBuilderTagGeneration:
 class TestDockerBuilderTagSanitization:
     """Test suite specifically for Docker tag sanitization functionality."""
 
-    def test_sanitize_valid_tag(self, real_docker_builder):
+    def test_sanitize_valid_tag(self):
         """Test that valid tags pass through unchanged."""
         valid_tag = "picoquic-v1.0:latest-debug-asan"
-        sanitized = real_docker_builder._sanitize_docker_tag(valid_tag)
+        sanitized = sanitize_docker_tag(valid_tag)
         assert sanitized == valid_tag
 
-    def test_sanitize_uppercase_conversion(self, real_docker_builder):
+    def test_sanitize_uppercase_conversion(self):
         """Test uppercase to lowercase conversion."""
         tag = "PICOQUIC-V1.0:LATEST"
-        sanitized = real_docker_builder._sanitize_docker_tag(tag)
+        sanitized = sanitize_docker_tag(tag)
         assert sanitized == "picoquic-v1.0:latest"
 
-    def test_sanitize_invalid_character_replacement(self, real_docker_builder):
+    def test_sanitize_invalid_character_replacement(self):
         """Test invalid character replacement."""
         test_cases = [
             ("test@image:latest", "test-image:latest"),
@@ -286,10 +321,10 @@ class TestDockerBuilderTagSanitization:
         ]
 
         for input_tag, expected in test_cases:
-            sanitized = real_docker_builder._sanitize_docker_tag(input_tag)
+            sanitized = sanitize_docker_tag(input_tag)
             assert sanitized == expected
 
-    def test_sanitize_leading_invalid_characters(self, real_docker_builder):
+    def test_sanitize_leading_invalid_characters(self):
         """Test removal of leading periods and dashes."""
         test_cases = [
             (".-test:latest", "test:latest"),
@@ -299,16 +334,16 @@ class TestDockerBuilderTagSanitization:
         ]
 
         for input_tag, expected in test_cases:
-            sanitized = real_docker_builder._sanitize_docker_tag(input_tag)
+            sanitized = sanitize_docker_tag(input_tag)
             assert sanitized == expected
 
-    def test_sanitize_preserve_valid_separators(self, real_docker_builder):
+    def test_sanitize_preserve_valid_separators(self):
         """Test that valid separators (colon, underscore, period, dash) are preserved."""
         tag = "test_image.v1-0:latest"
-        sanitized = real_docker_builder._sanitize_docker_tag(tag)
+        sanitized = sanitize_docker_tag(tag)
         assert sanitized == tag  # Should be unchanged
 
-    def test_sanitize_complex_scenarios(self, real_docker_builder):
+    def test_sanitize_complex_scenarios(self):
         """Test complex sanitization scenarios."""
         test_cases = [
             # (input, expected)
@@ -321,7 +356,7 @@ class TestDockerBuilderTagSanitization:
         ]
 
         for input_tag, expected in test_cases:
-            sanitized = real_docker_builder._sanitize_docker_tag(input_tag)
+            sanitized = sanitize_docker_tag(input_tag)
             assert sanitized == expected
 
 
@@ -643,26 +678,26 @@ class TestZ3SourceValidation:
 
 
 class TestSanitizeDockerTagEmptyFallback:
-    """Tests for _sanitize_docker_tag empty string guard (Gap 6)."""
+    """Tests for sanitize_docker_tag empty string guard (Gap 6)."""
 
-    def test_pathological_input_produces_unknown(self, real_docker_builder):
+    def test_pathological_input_produces_unknown(self):
         """Input with only invalid chars becomes 'unknown' not empty."""
-        result = real_docker_builder._sanitize_docker_tag("!!!###$$$")
+        result = sanitize_docker_tag("!!!###$$$")
         assert result == "unknown"
 
-    def test_all_leading_dashes_produces_unknown(self, real_docker_builder):
+    def test_all_leading_dashes_produces_unknown(self):
         """Input that becomes all dashes (then stripped) falls back to 'unknown'."""
-        result = real_docker_builder._sanitize_docker_tag("@@@")
+        result = sanitize_docker_tag("@@@")
         assert result == "unknown"
 
-    def test_empty_string_input_produces_unknown(self, real_docker_builder):
+    def test_empty_string_input_produces_unknown(self):
         """Empty string input falls back to 'unknown'."""
-        result = real_docker_builder._sanitize_docker_tag("")
+        result = sanitize_docker_tag("")
         assert result == "unknown"
 
-    def test_normal_input_unchanged(self, real_docker_builder):
+    def test_normal_input_unchanged(self):
         """Normal input is not affected by the empty guard."""
-        result = real_docker_builder._sanitize_docker_tag("picoquic:latest")
+        result = sanitize_docker_tag("picoquic:latest")
         assert result == "picoquic:latest"
 
 
@@ -794,7 +829,193 @@ class TestResolveDockerBuildConfigLogging:
             assert "KEY" in call_args
 
 
-import unittest.mock
+class TestSourceRepositoryInTag:
+    """The ``source_repository`` parameter: a short hash ends a fork's tag."""
+
+    FORK = "https://github.com/someone/picoquic-fork.git"
+
+    def fork_suffix(self, url):
+        digest = hashlib.sha256(url.encode("utf-8")).hexdigest()
+        return f"-src{digest[:REPOSITORY_HASH_LENGTH]}"
+
+    @pytest.mark.parametrize("unset", [None, ""])
+    def test_an_unset_repository_leaves_the_tag_unchanged(
+        self, real_docker_builder, unset
+    ):
+        """No repository, or an empty one, gives the tag it always gave."""
+        args = ("picoquic", "rfc9000", "latest", "debug-asan", "debug", "linux/amd64")
+        plain = real_docker_builder.generate_image_tag(*args)
+        assert (
+            real_docker_builder.generate_image_tag(*args, source_repository=unset)
+            == plain
+        )
+        assert plain == "picoquic-rfc9000:latest-debug-asan-debug-linux-amd64"
+
+    def test_a_repository_hash_ends_the_tag(self, real_docker_builder):
+        """The builder's method passes the repository to the tag generator."""
+        tag = real_docker_builder.generate_image_tag(
+            "picoquic",
+            "rfc9000",
+            "latest",
+            target_platform="linux/amd64",
+            source_repository=self.FORK,
+        )
+        assert tag == "picoquic-rfc9000:latest-linux-amd64" + self.fork_suffix(
+            self.FORK
+        )
+
+    def test_each_repository_gets_its_own_hash(self):
+        """Two URLs give two tags; one URL always gives the same tag."""
+        other = "https://github.com/someone-else/picoquic-fork.git"
+        first = generate_image_tag(
+            "picoquic", "rfc9000", "latest", source_repository=self.FORK
+        )
+        assert first == generate_image_tag(
+            "picoquic", "rfc9000", "latest", source_repository=self.FORK
+        )
+        assert first != generate_image_tag(
+            "picoquic", "rfc9000", "latest", source_repository=other
+        )
+
+    def test_the_hash_survives_a_cut_of_the_name(self):
+        """A long name is cut to fit; the repository suffix stays whole."""
+        tag = generate_image_tag(
+            "a_very_long_implementation_name_" * 3 + "end",
+            "rfc9000",
+            "latest",
+            "release-static-pgo",
+            "profile",
+            "linux/amd64",
+            "pip",
+            source_repository=self.FORK,
+        )
+        assert len(tag) <= MAX_TAG_LENGTH
+        assert tag.endswith(
+            ":latest-release-static-pgo-profile-z3pip-linux-amd64"
+            + self.fork_suffix(self.FORK)
+        )
+        assert is_docker_reference(tag)
+
+    def test_the_hash_survives_a_cut_of_the_tail(self):
+        """A registry port's colon becomes '-'; the tag part stays whole.
+
+        The uncut text has two colons, which is no Docker reference. The cut
+        keeps only the last colon as the tag separator, so the version tag
+        and the platform survive, and the name loses its end, which holds the
+        version: a digest of the uncut tag ends the cut name instead.
+        """
+        name = "registry.example:5000/" + "a_very_long_implementation_name_" * 4
+        tag = generate_image_tag(
+            name,
+            "rfc9000",
+            "latest",
+            target_platform="linux/amd64",
+            source_repository=self.FORK,
+        )
+        assert len(tag) == MAX_TAG_LENGTH
+        assert is_docker_reference(tag)
+        assert tag.startswith("registry.example-5000-a_very_long_")
+        assert tag.endswith(":latest-linux-amd64" + self.fork_suffix(self.FORK))
+        assert tag != generate_image_tag(
+            name,
+            "draft29",
+            "latest",
+            target_platform="linux/amd64",
+            source_repository=self.FORK,
+        )
+
+    @pytest.mark.parametrize("name_length", range(60, 141))
+    @pytest.mark.parametrize("version", ["x", "rfc9000"])
+    def test_every_cut_is_a_docker_reference(self, name_length, version):
+        """No cut leaves a separator before the hash or passes the budget.
+
+        A name of 68 'a' and version 'x' once cut to 'aaa…a-:latest-…', which
+        Docker refuses.
+        """
+        suffix = self.fork_suffix(self.FORK)
+        tag = generate_image_tag(
+            "a" * name_length,
+            version,
+            "latest",
+            target_platform="linux/amd64",
+            source_repository=self.FORK,
+        )
+        assert is_docker_reference(tag), tag
+        assert len(tag) <= MAX_TAG_LENGTH
+        assert tag.endswith(":latest-linux-amd64" + suffix)
+        assert not tag[: -len(suffix)].split(":")[0].endswith(("-", ".", "_"))
+
+    @pytest.mark.parametrize("name_length", [70, 89, 120])
+    def test_a_cut_keeps_versions_and_platforms_apart(self, name_length):
+        """Two versions or two platforms of a long name give two fork tags."""
+        tags = {
+            generate_image_tag(
+                "a" * name_length,
+                version,
+                "latest",
+                target_platform=platform,
+                source_repository=self.FORK,
+            )
+            for version in ("rfc9000", "draft29")
+            for platform in ("linux/amd64", "linux/arm64")
+        }
+        assert len(tags) == 4
+        assert all(is_docker_reference(tag) for tag in tags)
+
+    def test_a_long_tag_part_keeps_docker_limits(self):
+        """A tag part too long for the budget leaves the digest as the name.
+
+        The tag then passes ``MAX_TAG_LENGTH``, but its part after ':' stays
+        within Docker's 128 characters and the suffix still ends it.
+        """
+        suffix = self.fork_suffix(self.FORK)
+        for tag_version in ("t" * 95, "t" * 200):
+            tag = generate_image_tag(
+                "picoquic", "rfc9000", tag_version, source_repository=self.FORK
+            )
+            assert is_docker_reference(tag), tag
+            assert len(tag.split(":")[1]) <= DOCKER_TAG_PART_LIMIT
+            assert tag.endswith(suffix)
+
+    @pytest.mark.parametrize(
+        "unusable",
+        ["   ", "\t\n", 42, MagicMock(name="source_repository")],
+        ids=["spaces", "whitespace", "int", "mock"],
+    )
+    def test_an_unusable_repository_leaves_the_tag_unchanged(self, unusable):
+        """A blank or non-str repository gives the plain tag, with no crash."""
+        args = ("picoquic", "rfc9000", "latest")
+        assert generate_image_tag(*args, source_repository=unusable) == (
+            generate_image_tag(*args)
+        )
+
+    def test_the_field_comes_before_the_build_argument(self):
+        """The field wins; the build argument counts when the field is unusable."""
+        other = "https://github.com/someone-else/picoquic-fork.git"
+        build_args = {"SOURCE_REPOSITORY": other}
+        assert effective_source_repository(self.FORK, build_args) == self.FORK
+        assert effective_source_repository(None, build_args) == other
+        assert effective_source_repository("  ", build_args) == other
+        assert effective_source_repository(42, {"SOURCE_REPOSITORY": " "}) is None
+        assert effective_source_repository(None, MagicMock()) is None
+        assert effective_source_repository() is None
+
+    @pytest.mark.parametrize(
+        "padded",
+        [f"  {FORK}  ", f"\t{FORK}\n", f"{FORK} "],
+        ids=["spaces", "tab-newline", "trailing"],
+    )
+    def test_a_padded_repository_is_stripped(self, padded):
+        """Surrounding whitespace is dropped, from the URL and from the hash."""
+        assert effective_source_repository(padded) == self.FORK
+        assert effective_source_repository(None, {"SOURCE_REPOSITORY": padded}) == (
+            self.FORK
+        )
+        args = ("picoquic", "rfc9000", "latest")
+        assert generate_image_tag(*args, source_repository=padded) == (
+            generate_image_tag(*args, source_repository=self.FORK)
+        )
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

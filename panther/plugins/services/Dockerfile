@@ -58,7 +58,9 @@ ENV PYENV_ROOT=/root/.pyenv
 ENV PATH=$PYENV_ROOT/shims:$PYENV_ROOT/bin:$PATH
 
 # Build gperftools from source (needed for profiling)
-RUN git clone https://github.com/gperftools/gperftools /tmp/gperftools
+# The tag is pinned so that every rebuild gets the same sources; Dockerfile.buildkit
+# pins the same tag, so change both together
+RUN git clone --branch gperftools-2.19.3 https://github.com/gperftools/gperftools /tmp/gperftools
 
 WORKDIR /tmp/gperftools
 

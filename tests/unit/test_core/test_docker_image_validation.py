@@ -20,9 +20,6 @@ from panther.core.docker_builder.caching.docker_image_cache import (
 from panther.core.docker_builder.docker_builder import DockerBuilder
 from panther.core.exceptions.fast_fail import DockerComposeException
 
-pytestmark = [pytest.mark.unit]
-
-
 # ---------------------------------------------------------------------------
 # TestDockerImageExistenceValidation
 # ---------------------------------------------------------------------------
@@ -127,6 +124,7 @@ class TestDockerImageExistenceValidation:
             },
             "last_refresh": time.time() - 100,
             "saved_at": time.time(),
+            "version": "1.0",
         }
 
         with open(cache_file, "w") as f:

@@ -40,6 +40,9 @@ class QuicheConfig(ServiceConfig):
               role: server
     """
 
+    # The start command is rendered from the templates of the service's protocol
+    RENDERS_PROTOCOL_TEMPLATES: ClassVar[bool] = True
+
     VERSION_CLASS: ClassVar[Optional[type]] = QuicheVersion
 
     implementation: ImplementationConfig = Field(

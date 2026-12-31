@@ -20,16 +20,17 @@ class MetricsCollector:
         """Initialize the metrics collector.
 
         Args:
-            storage_path: Path to store metrics files. Defaults to .panther-metrics/
+            storage_path: Path to store metrics files. Defaults to
+                ``.panther-metrics/`` in the current working directory, so a
+                command run at the repository root writes beside the checkout
+                and never into an installed package's directory.
         """
         self._metrics: Dict[str, float] = {}
         self._tags: Dict[str, Dict[str, str]] = {}
         self._lock = Lock()
 
         if storage_path is None:
-            # Default to .panther-metrics in the project root
-            project_root = Path(__file__).parent.parent.parent
-            storage_path = project_root / ".panther-metrics"
+            storage_path = Path.cwd() / ".panther-metrics"
 
         self.storage = JSONLinesStorage(storage_path)
         self.run_id = str(uuid.uuid4())
@@ -77,7 +78,6 @@ class MetricsCollector:
             if extra:
                 record_data |= extra
 
-            # Store the record
             self.storage.write_record(record_data)
 
             # Clear metrics for next collection

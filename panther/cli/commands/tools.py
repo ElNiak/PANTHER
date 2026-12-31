@@ -3,7 +3,6 @@
 Install and manage development/runtime tools for PANTHER.
 """
 
-import logging
 import subprocess
 import sys
 from pathlib import Path
@@ -28,7 +27,7 @@ from panther.cli.core.base import (
 @click.option("--verbose", "-v", is_flag=True, help="Enable verbose output")
 @click.pass_context
 def tools(ctx, verbose):
-    r"""Install and manage development/runtime tools.
+    """Install and manage development/runtime tools.
 
     PANTHER tools management for Docker optimization, code quality,
     and development environment setup. Provides unified interface
@@ -43,11 +42,13 @@ def tools(ctx, verbose):
 
     \b
     Examples:
-      panther tools install-slim              # Install Docker optimization tool
-      panther tools install-precommit         # Setup code quality hooks
-      panther tools status                    # Show installation status
-      panther tools list                      # List available tools
-    """
+
+    \b
+        panther tools install-slim              # Install Docker optimization tool
+        panther tools install-precommit         # Setup code quality hooks
+        panther tools status                    # Show installation status
+        panther tools list                      # List available tools
+    """  # noqa: D301
     ctx.ensure_object(dict)
     ctx.obj["verbose"] = verbose
 
@@ -63,7 +64,7 @@ def tools(ctx, verbose):
 @handle_errors
 @pass_context_and_setup_logging
 def install_slim(ctx, force, config, verbose, dry_run):
-    r"""Install slim tool for Docker image optimization.
+    """Install slim tool for Docker image optimization.
 
     The slim tool helps reduce Docker image sizes by up to 30x by removing
     unnecessary files and optimizing the container structure. Essential for
@@ -78,10 +79,12 @@ def install_slim(ctx, force, config, verbose, dry_run):
 
     \b
     Examples:
-      panther tools install-slim               # Standard installation
-      panther tools install-slim --force      # Force reinstall
-      panther tools install-slim --verbose    # Verbose output
-    """
+
+    \b
+        panther tools install-slim               # Standard installation
+        panther tools install-slim --force      # Force reinstall
+        panther tools install-slim --verbose    # Verbose output
+    """  # noqa: D301
     verbose = verbose or ctx.obj.get("verbose", False)
 
     if verbose:
@@ -161,6 +164,10 @@ def install_slim(ctx, force, config, verbose, dry_run):
     except subprocess.CalledProcessError as e:
         error_message(f"Installation failed: {e}")
         raise click.Abort()
+    except (click.Abort, click.ClickException):
+        # Each abort above was already told and has no text of its own;
+        # handle_errors tells a click error
+        raise
     except Exception as e:
         error_message(f"Unexpected error during installation: {e}")
         raise click.Abort()
@@ -172,7 +179,7 @@ def install_slim(ctx, force, config, verbose, dry_run):
 @handle_errors
 @pass_context_and_setup_logging
 def install_precommit(ctx, update, config, verbose, dry_run):
-    r"""Install and configure pre-commit hooks.
+    """Install and configure pre-commit hooks.
 
     Sets up pre-commit framework for automated code quality checks including
     linting, formatting, security scanning, and test validation. Essential
@@ -188,9 +195,11 @@ def install_precommit(ctx, update, config, verbose, dry_run):
 
     \b
     Examples:
-      panther tools install-precommit         # Install hooks
-      panther tools install-precommit --update # Update to latest
-    """
+
+    \b
+        panther tools install-precommit         # Install hooks
+        panther tools install-precommit --update # Update to latest
+    """  # noqa: D301
     verbose = verbose or ctx.obj.get("verbose", False)
 
     if verbose:
@@ -201,7 +210,6 @@ def install_precommit(ctx, update, config, verbose, dry_run):
         return
 
     try:
-        # Install pre-commit package
         info_message("Installing pre-commit package...")
         result = subprocess.run(
             [sys.executable, "-m", "pip", "install", "pre-commit"],
@@ -246,6 +254,10 @@ def install_precommit(ctx, update, config, verbose, dry_run):
 
         success_message("Pre-commit setup completed successfully")
 
+    except (click.Abort, click.ClickException):
+        # The abort above was already told and has no text of its own;
+        # handle_errors tells a click error
+        raise
     except Exception as e:
         error_message(f"Pre-commit installation failed: {e}")
         raise click.Abort()
@@ -255,7 +267,7 @@ def install_precommit(ctx, update, config, verbose, dry_run):
 @common_options
 @pass_context_and_setup_logging
 def status(ctx, config, verbose, dry_run):
-    r"""Show status of installed tools.
+    """Show status of installed tools.
 
     Displays comprehensive status of all development tools used by PANTHER,
     including installation status, versions, and configuration state.
@@ -269,9 +281,11 @@ def status(ctx, config, verbose, dry_run):
 
     \b
     Examples:
-      panther tools status                    # Show all tool status
-      panther tools status --verbose         # Include paths and versions
-    """
+
+    \b
+        panther tools status                    # Show all tool status
+        panther tools status --verbose         # Include paths and versions
+    """  # noqa: D301
     verbose = verbose or ctx.obj.get("verbose", False)
 
     click.echo(colored("🔧 PANTHER Tool Installation Status", "blue", attrs=["bold"]))
@@ -292,7 +306,7 @@ def status(ctx, config, verbose, dry_run):
             try:
                 from panther.core.docker_builder import DockerBuilder
 
-                builder = DockerBuilder.get_instance(enable_cache=False)
+                builder = DockerBuilder.get_instance()
                 is_available = builder.is_docker_available()
                 if is_available:
                     status_text = colored("✅ Installed (daemon running)", "green")
@@ -309,7 +323,8 @@ def status(ctx, config, verbose, dry_run):
                     status_text = colored(
                         "⚠️ Installed but daemon not running", "yellow"
                     )
-            except Exception:
+            except Exception as exc:
+                warning_message(f"Docker status check failed: {exc}")
                 status_text = colored("❌ Not found", "red")
         else:
             result = subprocess.run(["which", tool], capture_output=True)
@@ -335,7 +350,7 @@ def status(ctx, config, verbose, dry_run):
 @tools.command("list")
 @pass_context_and_setup_logging
 def list_tools(ctx):
-    r"""List all available tools for installation.
+    """List all available tools for installation.
 
     Shows comprehensive list of all tools that can be managed through
     the PANTHER tools system, including descriptions, installation
@@ -347,7 +362,7 @@ def list_tools(ctx):
     🔍 Quality Tools   - Code analysis and formatting
     🧪 Testing Tools   - Test automation and validation
     📝 Docs Tools      - Documentation generation
-    """
+    """  # noqa: D301
     click.echo(colored("🛠️  Available PANTHER Tools", "blue", attrs=["bold"]))
     click.echo()
 
@@ -394,16 +409,18 @@ def list_tools(ctx):
 @handle_errors
 @pass_context_and_setup_logging
 def uninstall(ctx, tool_name, confirm, config, verbose, dry_run):
-    r"""Uninstall specified tool.
+    """Uninstall specified tool.
 
     Removes tools installed through PANTHER tools system.
     Use with caution as this may affect PANTHER functionality.
 
     \b
     Examples:
-      panther tools uninstall slim           # Uninstall slim tool
-      panther tools uninstall pre-commit --confirm  # Skip confirmation
-    """
+
+    \b
+        panther tools uninstall slim           # Uninstall slim tool
+        panther tools uninstall pre-commit --confirm  # Skip confirmation
+    """  # noqa: D301
     verbose = verbose or ctx.obj.get("verbose", False)
 
     if not confirm:

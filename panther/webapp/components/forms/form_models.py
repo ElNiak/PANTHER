@@ -9,14 +9,16 @@ The core workflow is:
 
 1. ``classify_complex_field(annotation)`` inspects a type annotation and
    returns a category string (``"dict_str"``, ``"dict_model"``,
-   ``"list_model"``) or ``None`` for types that ``PydanticForm`` handles
-   inline.
+   ``"list_model"``) or ``None`` for any other type, a bare ``dict``
+   included, since it does not say what it holds.
 2. ``get_complex_fields(model_cls)`` iterates all model fields, calls
    ``classify_complex_field`` on each, and returns a dict mapping field
-   names to ``ComplexFieldInfo`` tuples.
+   names to ``ComplexFieldInfo`` tuples.  A bare ``dict`` field whose
+   default maps text to text counts as ``"dict_str"``.
 3. ``PydanticForm._render()`` uses that dict to decide whether to
    delegate a field to ``create_widget_for_field()`` (complex) or render
-   it directly (scalar / nested model / enum / literal).
+   it directly (scalar / nested model / enum / literal, and any other
+   bare ``dict`` as text).
 
 Additional helpers:
 
@@ -68,7 +70,7 @@ GLOBAL_SECTION_META: dict[str, tuple[str, str]] = {
     "logging": ("description", "Global log level and format settings."),
     "paths": ("folder", "Output, log, and plugin directory paths."),
     "docker": ("dns", "Build flags, Buildx, and user mapping configuration."),
-    "progress": ("hourglass_top", "Progress bar and spinner display options."),
+    "progress": ("hourglass_top", "Progress bar display options."),
     "fast_fail": ("flash_on", "Stop execution early on critical failures."),
     "metrics": ("monitor_heart", "System metrics collection and export."),
     "observers": ("visibility", "Observer pipeline configurations."),
@@ -91,7 +93,8 @@ def classify_complex_field(annotation) -> str | None:
         ``"dict_str"`` for ``Dict[str, str]`` / ``Dict[str, Any]``,
         ``"dict_model"`` for ``Dict[str, BaseModel]``,
         ``"list_model"`` for ``List[BaseModel]``,
-        ``None`` for types handled inline by ``PydanticForm``.
+        ``None`` for any other type; a bare ``dict`` is judged by its
+        default in ``get_complex_fields``.
     """
     origin = get_origin(annotation)
 
@@ -126,7 +129,10 @@ def get_complex_fields(model_cls: type[BaseModel]) -> dict[str, ComplexFieldInfo
 
     Iterates all fields of *model_cls*, classifies each annotation, and
     returns a mapping of field names to ``ComplexFieldInfo`` for every
-    ``Dict`` or ``List[BaseModel]`` field.
+    ``Dict`` or ``List[BaseModel]`` field.  A field annotated as a bare
+    ``dict`` is ``"dict_str"`` when its default is a non-empty mapping of
+    text to text, and is left out otherwise: the key-value editor would
+    turn a number or a nested mapping into text.
 
     Args:
         model_cls: A Pydantic ``BaseModel`` subclass to inspect.
@@ -138,6 +144,8 @@ def get_complex_fields(model_cls: type[BaseModel]) -> dict[str, ComplexFieldInfo
     result: dict[str, ComplexFieldInfo] = {}
     for name, field_info in model_cls.model_fields.items():
         category = classify_complex_field(field_info.annotation)
+        if category is None and _defaults_to_text_mapping(field_info):
+            category = "dict_str"
         if category is None:
             continue
         value_type = _extract_inner_type(field_info.annotation)
@@ -154,6 +162,34 @@ def get_complex_fields(model_cls: type[BaseModel]) -> dict[str, ComplexFieldInfo
             json_schema_extra=extra,
         )
     return result
+
+
+def _defaults_to_text_mapping(field_info) -> bool:
+    """Tell whether a bare ``dict`` field's default maps text to text.
+
+    Args:
+        field_info: The pydantic ``FieldInfo`` of the field.
+
+    Returns:
+        True for a field annotated exactly ``dict`` whose default, one a
+        ``default_factory`` builds included, is a non-empty mapping with
+        only text keys and text values.  False when the factory takes the
+        validated data, since a form has none to build the default from.
+    """
+    if field_info.annotation is not dict:
+        return False
+    # An older pydantic has no such factories and no such attribute
+    if getattr(field_info, "default_factory_takes_validated_data", False):
+        return False
+    default = field_info.get_default(call_default_factory=True)
+    return (
+        isinstance(default, dict)
+        and bool(default)
+        and all(
+            isinstance(key, str) and isinstance(value, str)
+            for key, value in default.items()
+        )
+    )
 
 
 def _extract_inner_type(annotation) -> type:

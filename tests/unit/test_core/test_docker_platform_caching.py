@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""
-Unit tests for Docker platform-specific caching implementation.
+"""Unit tests for Docker platform-specific caching implementation.
 
 Tests validate that platform-specific caching has been properly
 applied across all Dockerfiles in the PANTHER project.
@@ -8,7 +7,7 @@ applied across all Dockerfiles in the PANTHER project.
 
 import subprocess
 from pathlib import Path
-from typing import List, Tuple
+from typing import List
 
 import pytest
 
@@ -87,7 +86,10 @@ class TestDockerPlatformCaching:
         ), f"Dockerfiles missing ARG BUILDPLATFORM: {missing_buildplatform}"
 
     @pytest.mark.xfail(
-        reason="Dockerfile migration to platform-specific cache mounts not yet complete"
+        reason=(
+            "Dockerfile migration to platform-specific cache mounts not yet complete"
+        ),
+        strict=False,
     )
     def test_platform_specific_cache_mounts(self, dockerfiles_with_cache_mounts):
         """Test that cache mounts use platform-specific paths."""
@@ -120,7 +122,10 @@ class TestDockerPlatformCaching:
         assert len(issues) == 0, f"Dockerfiles with non-platform cache mounts: {issues}"
 
     @pytest.mark.xfail(
-        reason="Dockerfile migration to platform-specific CMake config not yet complete"
+        reason=(
+            "Dockerfile migration to platform-specific CMake config not yet complete"
+        ),
+        strict=False,
     )
     def test_cmake_platform_configuration(self, dockerfiles_with_cache_mounts):
         """Test that Dockerfiles with CMake have platform-specific configuration."""
@@ -167,7 +172,10 @@ class TestDockerPlatformCaching:
         ), f"Dockerfiles with CMake but no platform config: {filtered_issues}"
 
     @pytest.mark.xfail(
-        reason="Dockerfile migration to platform-specific cache mounts not yet complete"
+        reason=(
+            "Dockerfile migration to platform-specific cache mounts not yet complete"
+        ),
+        strict=False,
     )
     def test_platform_cache_consistency(self, dockerfiles_with_cache_mounts):
         """Test that all cache mounts are consistent in their platform usage."""
@@ -202,7 +210,10 @@ class TestDockerPlatformCaching:
         ), f"Dockerfiles with inconsistent cache mount patterns: {inconsistent_files}"
 
     @pytest.mark.xfail(
-        reason="Dockerfile migration to platform-specific cache mounts not yet complete"
+        reason=(
+            "Dockerfile migration to platform-specific cache mounts not yet complete"
+        ),
+        strict=False,
     )
     def test_apt_cache_platform_isolation(self, dockerfiles_with_cache_mounts):
         """Test that APT caches use platform-specific paths."""
@@ -229,7 +240,10 @@ class TestDockerPlatformCaching:
         ), f"APT caches without platform isolation: {non_platform_apt_caches}"
 
     @pytest.mark.xfail(
-        reason="Dockerfile migration to platform-specific cache mounts not yet complete"
+        reason=(
+            "Dockerfile migration to platform-specific cache mounts not yet complete"
+        ),
+        strict=False,
     )
     def test_pip_cache_platform_isolation(self, dockerfiles_with_cache_mounts):
         """Test that pip caches use platform-specific paths."""
@@ -279,7 +293,10 @@ class TestDockerPlatformCaching:
         ), f"Platform cache mounts missing sharing=locked: {missing_sharing_locked}"
 
     @pytest.mark.xfail(
-        reason="Dockerfile migration to platform-specific cache mounts not yet complete"
+        reason=(
+            "Dockerfile migration to platform-specific cache mounts not yet complete"
+        ),
+        strict=False,
     )
     def test_dockerfile_compliance_summary(self, dockerfiles_with_cache_mounts):
         """Test overall compliance and provide summary."""
@@ -303,7 +320,9 @@ class TestDockerPlatformCaching:
             compliance_rate == 100.0
         ), f"Only {compliant_count}/{total_dockerfiles} Dockerfiles ({compliance_rate:.1f}%) are fully compliant"
 
-    @pytest.mark.xfail(reason="panther_ivy Dockerfile compliance not yet complete")
+    @pytest.mark.xfail(
+        reason="panther_ivy Dockerfile compliance not yet complete", strict=False
+    )
     def test_panther_ivy_dockerfiles_specifically(self, dockerfiles_with_cache_mounts):
         """Test that panther_ivy Dockerfiles (original problem source) are compliant."""
         panther_ivy_files = [
@@ -331,7 +350,9 @@ class TestDockerPlatformCaching:
                 "CMAKE_ARGS" in content
             ), f"panther_ivy Dockerfile missing CMake platform config: {dockerfile}"
 
-    @pytest.mark.xfail(reason="Base service Dockerfile compliance not yet complete")
+    @pytest.mark.xfail(
+        reason="Base service Dockerfile compliance not yet complete", strict=False
+    )
     def test_base_service_dockerfiles_specifically(self, dockerfiles_with_cache_mounts):
         """Test that base service Dockerfiles are compliant (critical for all builds)."""
         base_service_files = [
@@ -388,8 +409,8 @@ class TestDockerBuilderPlatformSupport:
         try:
             from panther.core.docker_builder.docker_builder import DockerBuilder
 
-            # Create a test instance (with cache disabled to avoid initialization issues)
-            builder = DockerBuilder(enable_cache=False)
+            # Create a test instance
+            builder = DockerBuilder()
 
             # Test different platform scenarios
             test_cases = [

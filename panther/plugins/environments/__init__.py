@@ -15,14 +15,13 @@ Environment Categories:
         - **strace** – system-call tracing
         - **memcheck** / **helgrind** – Valgrind memory and thread analysis
         - **gdb** – automated crash analysis with GDB
-        - **iterations** – repeated execution for statistical analysis
+        - **iterations** – runs a service's command several times in its container
 
 Event-Driven Lifecycle:
     Environment plugins integrate with PANTHER's event system:
 
     ```
     EnvironmentSetupEvent
-      → EnvironmentConfigurationEvent
       → EnvironmentReadyEvent
       → MonitoringStartEvent / MetricsCollectionEvent
       → EnvironmentTeardownEvent

@@ -29,8 +29,10 @@ Example::
 
 Configuration:
     Each plugin provides a ``config_schema.py`` that defines its configuration
-    using Pydantic models. Base config classes live in
-    ``panther.config.core.models.plugin``. Example::
+    using Pydantic models. The shared base config classes, such as
+    ``ServiceConfig``, ``NetworkEnvironmentConfig`` and
+    ``ExecutionEnvironmentConfig``, live in ``panther.config.core.models``.
+    Example::
 
         # plugins/services/iut/quic/my_impl/config_schema.py
         from dataclasses import dataclass
@@ -78,15 +80,6 @@ class IPlugin(LoggerMixin, ABC):
         self.event_emitter = None
         self.config: TestConfig = {}
         self.is_initialized = False
-
-    def set_event_emitter(self, event_emitter):
-        """Set the event emitter for this plugin.
-
-        Args:
-            event_emitter: The event emitter instance
-        """
-        self.event_emitter = event_emitter
-        self.logger.debug("BaseEvent emitter set on plugin %s", self.name)
 
     def get_supported_events(self) -> List[str]:
         """Get the event types this plugin is interested in.

@@ -9,7 +9,9 @@ This page follows a **master-detail** navigation pattern:
 **Master view (experiment list):**
     A paginated ``ui.table`` lists all experiments discovered by
     ``ResultsService.list_experiments()`` from the configured output
-    directory.  Status badges are rendered via a Quasar template slot.
+    directory.  A run nested one level inside another folder, such as an
+    ``ivy_iut_test`` output root, is named ``<folder>/<run>``.  Status
+    badges are rendered via a Quasar template slot.
     Three client-side filters narrow the table:
 
     * Free-text search (bound to the table's built-in filter).
@@ -18,10 +20,14 @@ This page follows a **master-detail** navigation pattern:
 
     Above the table, ``stat_card`` components show totals, completed
     count, failed count, and the status of the most recent experiment.
+    The dropdown and the counts go by ``status_group``.
+
+    Below it, and at the head of the detail view and of a test's panel, a
+    note names the files and folders that could not be read.
 
 **Detail view (dialog modal):**
-    Clicking a table row opens a full-width ``ui.dialog`` with six
-    tabs:
+    Clicking a table row opens a full-width ``ui.dialog`` whose title
+    carries the row's status badge, with six tabs:
 
     * **Summary** -- aggregate stat cards, an Apache ECharts bar chart
       of per-test durations (with ``dataZoom`` for large sets), service
@@ -51,6 +57,7 @@ NiceGUI patterns used:
 
 import logging
 from collections import defaultdict
+from pathlib import Path
 
 from nicegui import app, ui
 
@@ -60,6 +67,11 @@ from panther.webapp.components.display.service_health_card import service_health
 from panther.webapp.components.display.stat_cards import stat_card
 from panther.webapp.components.display.test_detail_panel import test_detail_panel
 from panther.webapp.components.status.error_boundary import error_boundary
+from panther.webapp.components.status.status_badge import (
+    status_badge,
+    status_color,
+    status_group,
+)
 from panther.webapp.services.results import ResultsService
 
 logger = logging.getLogger(__name__)
@@ -72,6 +84,10 @@ _ARTIFACT_ICONS = {
     ".yml": "settings",
     ".log": "terminal",
 }
+
+
+# The note on what could not be read names this many paths and counts the others.
+_MAX_UNREAD_SHOWN = 10
 
 
 def content():
@@ -96,6 +112,7 @@ def content():
                 "text-body1 text-grey-7 q-mt-sm"
             )
             ui.label(f"Looking in: {output_dir}").classes("text-caption text-grey-5")
+        _render_unread_note(results_svc.unread_paths())
         return
 
     # --- Build rows ---
@@ -123,6 +140,7 @@ def content():
             "name": exp["name"],
             "test_count": exp.get("test_count", "?"),
             "status": exp.get("status", "unknown"),
+            "status_color": status_color(exp.get("status", "unknown")),
             "path": exp.get("path", ""),
         }
         for exp in experiments
@@ -180,9 +198,7 @@ def content():
         r"""
         <q-td :props="props">
             <q-badge
-                :color="{'completed': 'green', 'passed': 'green', 'failed': 'red',
-                          'running': 'amber', 'interrupted': 'orange', 'timeout': 'deep-orange',
-                          'unknown': 'grey'}[props.value] || 'grey'"
+                :color="props.row.status_color"
                 :label="props.value"
                 class="text-capitalize"
             />
@@ -200,7 +216,7 @@ def content():
         to_val = date_to.value or ""
         filtered = all_rows
         if status_val and status_val != "all":
-            filtered = [r for r in filtered if r["status"] == status_val]
+            filtered = [r for r in filtered if status_group(r["status"]) == status_val]
         if from_val:
             filtered = [r for r in filtered if r["date"] >= from_val]
         if to_val:
@@ -210,6 +226,8 @@ def content():
     status_select.on_value_change(lambda _: _refresh_table())
     date_from.on_value_change(lambda _: _refresh_table())
     date_to.on_value_change(lambda _: _refresh_table())
+
+    _render_unread_note(results_svc.unread_paths())
 
     # --- Detail dialog ---
     detail_dialog = ui.dialog().props("full-width")
@@ -223,6 +241,23 @@ def content():
     table.on("rowClick", _on_row_click)
 
 
+def _render_unread_note(paths: list[str]):
+    """Name the files and folders that could not be read, if there are any.
+
+    Args:
+        paths: Their paths, as ``ResultsService.unread_paths()`` gives them.
+            The first ten are named and the others counted.
+    """
+    if not paths:
+        return
+    text = ", ".join(paths[:_MAX_UNREAD_SHOWN])
+    if len(paths) > _MAX_UNREAD_SHOWN:
+        text += f" and {len(paths) - _MAX_UNREAD_SHOWN} more"
+    ui.label(f"Could not be read, or only in part: {text}").classes(
+        "text-caption text-orange-9"
+    )
+
+
 def _render_summary_cards(experiments: list[dict]):
     """Render a row of stat cards summarizing all experiments.
 
@@ -234,8 +269,9 @@ def _render_summary_cards(experiments: list[dict]):
             ``ResultsService.list_experiments()``.
     """
     total = len(experiments)
-    completed = sum(1 for e in experiments if e.get("status") == "completed")
-    failed = sum(1 for e in experiments if e.get("status") == "failed")
+    groups = [status_group(e.get("status", "unknown")) for e in experiments]
+    completed = groups.count("completed")
+    failed = groups.count("failed")
     latest = experiments[0].get("status", "N/A") if experiments else "N/A"
 
     with ui.row().classes("w-full gap-4 q-mb-md"):
@@ -248,16 +284,17 @@ def _render_summary_cards(experiments: list[dict]):
 def _show_detail(dialog: ui.dialog, results_svc: ResultsService, row: dict):
     """Render a six-tab detail view inside a full-width dialog modal.
 
-    Clears any previous dialog content, builds a header with a close
-    button, then populates tabs for Summary, Tests, Logs, Events,
-    Metrics, and Artifacts.  Each tab delegates to a dedicated
-    ``_render_*`` helper.
+    Clears any previous dialog content, builds a header with the row's
+    status badge and a close button, then populates tabs for Summary,
+    Tests, Logs, Events, Metrics, and Artifacts.  Each tab delegates to a
+    dedicated ``_render_*`` helper.
 
     Args:
         dialog: The pre-created ``ui.dialog`` instance to populate.
         results_svc: The results service for querying experiment data.
         row: The table row dict for the selected experiment, containing
-            at least ``"name"`` and ``"path"`` keys.
+            at least ``"name"`` and ``"path"`` keys.  The badge shows its
+            ``"status"``, so that the window and the open list agree.
     """
     dialog.clear()
     name = row["name"]
@@ -269,14 +306,18 @@ def _show_detail(dialog: ui.dialog, results_svc: ResultsService, row: dict):
             .classes("w-full")
             .style("display: flex; flex-direction: column; height: 90vh")
         ):
-            # Header row with close button
+            # Header row with status badge and close button
             with (
                 ui.row()
                 .classes("justify-between items-center w-full q-mb-sm")
                 .style("flex-shrink: 0")
             ):
-                ui.label(f"Experiment: {name}").classes("text-h6")
+                with ui.row().classes("items-center gap-3"):
+                    ui.label(f"Experiment: {name}").classes("text-h6")
+                    status_badge(row.get("status", "unknown"))
                 ui.button(icon="close", on_click=dialog.close).props("flat round")
+
+            unread_note = ui.element()
 
             detail = results_svc.get_experiment_detail(name)
             if not detail:
@@ -316,6 +357,10 @@ def _show_detail(dialog: ui.dialog, results_svc: ResultsService, row: dict):
                     with ui.tab_panel(artifacts_tab):
                         _render_artifacts_tab(detail)
 
+            # Filled last: every tab may have met one more.
+            with unread_note:
+                _render_unread_note(results_svc.unread_paths(exp_path))
+
     dialog.open()
 
 
@@ -340,7 +385,6 @@ def _render_summary_tab(results_svc: ResultsService, detail: dict, exp_path: str
         detail: The full experiment detail dict.
         exp_path: Filesystem path to the experiment output directory.
     """
-    # Aggregate stats
     with error_boundary("Aggregate Stats"):
         stats = results_svc.get_aggregate_stats(exp_path) if exp_path else {}
         if stats and stats.get("total", 0) > 0:
@@ -369,7 +413,7 @@ def _render_summary_tab(results_svc: ResultsService, detail: dict, exp_path: str
     with error_boundary("Test Results Chart"):
         test_results = results_svc.get_test_results(exp_path) if exp_path else []
         if test_results:
-            names = [r.get("name", f"Test {i}") for i, r in enumerate(test_results)]
+            names = [r.get("name", f"Test {i + 1}") for i, r in enumerate(test_results)]
             durations = [r.get("duration", 0) or 0 for r in test_results]
             colors = [
                 "#4caf50" if r.get("status") in ("passed", "completed") else "#f44336"
@@ -529,6 +573,7 @@ def _render_tests_tab(results_svc: ResultsService, exp_path: str):
             {
                 "name": t["name"],
                 "status": t.get("status", "unknown"),
+                "status_color": status_color(t.get("status", "unknown")),
                 "duration": f"{t['duration']:.1f}" if t.get("duration") else "-",
                 "service_count": t.get("service_count", 0),
                 "has_events": "Yes" if t.get("has_events") else "-",
@@ -550,8 +595,7 @@ def _render_tests_tab(results_svc: ResultsService, exp_path: str):
             r"""
             <q-td :props="props">
                 <q-badge
-                    :color="{'completed': 'green', 'passed': 'green', 'failed': 'red',
-                              'running': 'amber', 'unknown': 'grey'}[props.value] || 'grey'"
+                    :color="props.row.status_color"
                     :label="props.value"
                     class="text-capitalize"
                 />
@@ -568,7 +612,12 @@ def _render_tests_tab(results_svc: ResultsService, exp_path: str):
             detail_container.clear()
             with detail_container:
                 ui.separator().classes("q-my-sm")
+                unread_note = ui.element()
                 test_detail_panel(results_svc, exp_path, test_name)
+                with unread_note:
+                    _render_unread_note(
+                        results_svc.unread_paths(str(Path(exp_path, test_name)))
+                    )
 
         test_table.on("rowClick", _on_test_click)
 

@@ -4,15 +4,10 @@
 This module provides exhaustive testing based on the actual structure found in PANTHER.
 """
 
-import json
 import os
-import sys
 import tempfile
-from pathlib import Path
 
-import pytest
 import yaml
-from pydantic import ValidationError
 
 from panther.config.core.models.global_config import (
     DockerConfig,
@@ -104,7 +99,6 @@ class TestPathsConfig:
         assert config.log_dir == "outputs/logs"
         assert config.plugin_dir == "panther/plugins"
         assert config.cert_dir is None
-        assert config.temp_dir == "/tmp/panther"
 
     def test_paths_config_custom_values(self):
         """Test PathsConfig with all custom values."""
@@ -113,14 +107,12 @@ class TestPathsConfig:
             log_dir="/custom/logs",
             plugin_dir="/custom/plugins",
             cert_dir="/custom/certs",
-            temp_dir="/custom/temp",
         )
 
         assert config.output_dir == "/custom/output"
         assert config.log_dir == "/custom/logs"
         assert config.plugin_dir == "/custom/plugins"
         assert config.cert_dir == "/custom/certs"
-        assert config.temp_dir == "/custom/temp"
 
     def test_paths_config_serialization(self):
         """Test PathsConfig serialization."""
@@ -196,7 +188,6 @@ class TestDockerUserMappingConfig:
         assert config.run_as_host_user is False
         assert config.custom_uid is None
         assert config.custom_gid is None
-        assert config.user_name == "panther"
         assert config.fallback_to_root is True
 
     def test_docker_user_mapping_custom(self):
@@ -205,14 +196,12 @@ class TestDockerUserMappingConfig:
             run_as_host_user=True,
             custom_uid=1000,
             custom_gid=1000,
-            user_name="custom_user",
             fallback_to_root=False,
         )
 
         assert config.run_as_host_user is True
         assert config.custom_uid == 1000
         assert config.custom_gid == 1000
-        assert config.user_name == "custom_user"
         assert config.fallback_to_root is False
 
 
@@ -224,32 +213,37 @@ class TestFeatureLogLevelsConfig:
         config = FeatureLogLevelsConfig()
 
         # All should default to None (optional fields)
-        assert config.docker_build is None
-        assert config.service_start is None
+        assert config.docker_operations is None
+        assert config.service_managers is None
         assert config.test_execution is None
         assert config.metrics_collection is None
 
     def test_feature_log_levels_custom(self):
         """Test FeatureLogLevelsConfig with custom levels."""
         config = FeatureLogLevelsConfig(
-            docker_build="INFO",
-            service_start="WARNING",
+            docker_operations="INFO",
+            service_managers="WARNING",
             test_execution="ERROR",
             metrics_collection="CRITICAL",
         )
 
-        assert config.docker_build == "INFO"
-        assert config.service_start == "WARNING"
+        assert config.docker_operations == "INFO"
+        assert config.service_managers == "WARNING"
         assert config.test_execution == "ERROR"
         assert config.metrics_collection == "CRITICAL"
+        # Each key is a declared field, not an extra that keeps its raw value
+        assert config.model_extra == {}
 
     def test_feature_log_levels_to_dict_filters_none(self):
         """Test that to_dict filters out None values."""
-        config = FeatureLogLevelsConfig(docker_build="INFO")
+        config = FeatureLogLevelsConfig(docker_operations="INFO")
         config_dict = config.to_dict()
 
-        assert config_dict["docker_build"] == "INFO"
-        assert "service_start" not in config_dict  # None values filtered out
+        assert config_dict["docker_operations"] == "INFO"
+        assert "service_managers" not in config_dict  # None values filtered out
+        # docker_operations is a declared field, not an extra
+        assert "docker_operations" in FeatureLogLevelsConfig.model_fields
+        assert config.model_extra == {}
 
 
 class TestProgressConfig:
@@ -261,7 +255,6 @@ class TestProgressConfig:
 
         assert config.enable_progress_bar is True
         assert config.redirect_logging is True
-        assert config.show_spinner is True
         assert config.show_test_status is True
         assert config.use_emojis is True
         assert config.update_interval == 0.1
@@ -271,13 +264,11 @@ class TestProgressConfig:
         config = ProgressConfig(
             enable_progress_bar=False,
             redirect_logging=False,
-            show_spinner=False,
             update_interval=0.5,
         )
 
         assert config.enable_progress_bar is False
         assert config.redirect_logging is False
-        assert config.show_spinner is False
         assert config.update_interval == 0.5
 
 
@@ -320,27 +311,21 @@ class TestMetricsConfig:
         """Test MetricsConfig with defaults."""
         config = MetricsConfig()
 
-        assert config.enabled is True
-        assert config.collect_system_metrics is True
-        assert config.publish_interval == 30
+        assert config.enabled is False
+        assert config.collection_interval == 1
         assert config.export_format == "json"
-        assert config.retention_days == 30
 
     def test_metrics_config_custom(self):
         """Test MetricsConfig with custom values."""
         config = MetricsConfig(
-            enabled=False,
-            collect_system_metrics=False,
-            publish_interval=60,
+            enabled=True,
+            collection_interval=60,
             export_format="csv",
-            retention_days=7,
         )
 
-        assert config.enabled is False
-        assert config.collect_system_metrics is False
-        assert config.publish_interval == 60
+        assert config.enabled is True
+        assert config.collection_interval == 60
         assert config.export_format == "csv"
-        assert config.retention_days == 7
 
 
 class TestGlobalConfig:
@@ -490,25 +475,21 @@ class TestGlobalConfig:
 
 
 if __name__ == "__main__":
-    # Run comprehensive tests
     print("Running comprehensive GlobalConfig tests...")
 
     try:
-        # Test LoggingConfig
         test_logging = TestLoggingConfig()
         test_logging.test_logging_config_defaults()
         test_logging.test_logging_config_all_levels()
         test_logging.test_logging_config_serialization()
         print("✓ LoggingConfig tests passed")
 
-        # Test PathsConfig
         test_paths = TestPathsConfig()
         test_paths.test_paths_config_defaults()
         test_paths.test_paths_config_custom_values()
         test_paths.test_paths_config_merge()
         print("✓ PathsConfig tests passed")
 
-        # Test DockerConfig
         test_docker = TestDockerConfig()
         test_docker.test_docker_config_defaults()
         test_docker.test_docker_config_custom_values()

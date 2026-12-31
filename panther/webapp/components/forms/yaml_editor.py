@@ -9,9 +9,9 @@ structured form or raw YAML, with changes flowing in both directions:
 * ``set_from_dict(data)`` — serialises a Python dict to YAML and pushes
   it into the editor.
 * ``get_as_dict()`` — parses the current editor text back into a dict
-  (returns ``None`` on syntax errors).
-* ``validate()`` — checks YAML syntax without converting, returning an
-  error message string or ``None``.
+  (returns ``None`` when the YAML is invalid or the parser raises ``ValueError``).
+* ``validate()`` — parses the text without converting it, returning an
+  error message string for the same errors, or ``None``.
 """
 
 from typing import Callable, Optional
@@ -72,20 +72,23 @@ class YamlEditor:
     def get_as_dict(self) -> Optional[dict]:
         """Parse editor content as YAML and return as dict.
 
-        Returns None if the YAML is invalid.
+        Returns None if the YAML is invalid or holds a value the parser
+        raises ``ValueError`` for, such as a date that does not exist.
         """
         try:
             return yaml.safe_load(self.editor.value)
-        except yaml.YAMLError:
+        except (yaml.YAMLError, ValueError):
             return None
 
     def validate(self) -> Optional[str]:
         """Validate the YAML syntax.
 
-        Returns None if valid, or an error message string.
+        Returns None if valid, or an error message string.  A value the
+        parser raises ``ValueError`` for, such as a date that does not
+        exist, is an error too.
         """
         try:
             yaml.safe_load(self.editor.value)
             return None
-        except yaml.YAMLError as e:
+        except (yaml.YAMLError, ValueError) as e:
             return str(e)

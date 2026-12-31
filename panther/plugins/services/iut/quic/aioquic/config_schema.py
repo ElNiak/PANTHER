@@ -1,6 +1,6 @@
 """Aioquic QUIC plugin configuration schema."""
 
-from typing import Optional
+from typing import ClassVar, Optional, Tuple
 
 from pydantic import Field
 
@@ -35,6 +35,18 @@ class AioquicConfig(ServiceConfig):
               role: client
     """
 
+    # The start command is rendered from the templates of the service's protocol
+    RENDERS_PROTOCOL_TEMPLATES: ClassVar[bool] = True
+
+    # The aioquic project's repository does not have the commits these version
+    # files name, so no image can be built from it for them, and loading a
+    # configuration refuses them
+    UNBUILDABLE_VERSIONS: ClassVar[Tuple[str, ...]] = (
+        "draft29",
+        "draft27-vuln1",
+        "draft27-vuln2",
+    )
+
     # Override required fields with plugin-specific defaults
     implementation: ImplementationConfig = Field(
         default_factory=lambda: ImplementationConfig(name="aioquic", type="iut"),
@@ -50,10 +62,20 @@ class AioquicConfig(ServiceConfig):
         default="/var/www", description="Document root for serving files"
     )
     server_certificate: Optional[str] = Field(
-        default="/certs/cert.pem", description="Server certificate path"
+        default="/opt/certs/cert.pem",
+        description=(
+            "Server certificate path (the default is where Docker Compose "
+            "mounts the generated certificate; Localhost and Shadow mount it at "
+            "/opt/<service>/certs and move this path in the command)"
+        ),
     )
     server_private_key: Optional[str] = Field(
-        default="/certs/key.pem", description="Server private key path"
+        default="/opt/certs/key.pem",
+        description=(
+            "Server private key path (the default is where Docker Compose "
+            "mounts the generated key; Localhost and Shadow mount it at "
+            "/opt/<service>/certs and move this path in the command)"
+        ),
     )
     session_ticket_store: Optional[str] = Field(
         default=None, description="Session ticket store path"
@@ -67,7 +89,11 @@ class AioquicConfig(ServiceConfig):
         default=True, description="Skip certificate verification"
     )
     client_legacy_http: bool = Field(
-        default=False, description="Enable legacy HTTP support"
+        default=True,
+        description=(
+            "Pass --legacy-http to the client: the ALPN hq-interop, which the "
+            "Ivy QUIC tester offers, in place of h3"
+        ),
     )
 
     # Common options
@@ -84,11 +110,29 @@ class AioquicConfig(ServiceConfig):
         default="/opt/aioquic/examples", description="Examples directory"
     )
 
-    # HTTP/3 specific options
-    enable_http3: bool = Field(default=True, description="Enable HTTP/3 support")
-    enable_websockets: bool = Field(
-        default=True, description="Enable WebSocket support"
+    # HTTP/3 specific options. The example programs PANTHER runs take no option
+    # for them: --legacy-http alone decides between h3 and hq-interop.
+    enable_http3: bool = Field(
+        default=True,
+        description=(
+            "Not applied: --legacy-http in the run command decides. The client "
+            "passes it unless client_legacy_http is false, and the server when "
+            "its version config does"
+        ),
     )
-    enable_priority: bool = Field(default=True, description="Enable stream priority")
-    enable_push: bool = Field(default=True, description="Enable server push")
-    enable_datagram: bool = Field(default=True, description="Enable datagram support")
+    enable_websockets: bool = Field(
+        default=True,
+        description="Not applied: aioquic's example programs have no such option",
+    )
+    enable_priority: bool = Field(
+        default=True,
+        description="Not applied: aioquic's example programs have no such option",
+    )
+    enable_push: bool = Field(
+        default=True,
+        description="Not applied: aioquic's example programs have no such option",
+    )
+    enable_datagram: bool = Field(
+        default=True,
+        description="Not applied: aioquic's example programs have no such option",
+    )

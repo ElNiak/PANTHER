@@ -52,13 +52,16 @@ Module Organization::
 
     core/
     ├── experiment_manager.py      # Central orchestration
+    ├── experiment_observer.py     # Observer setup of the ExperimentManager
+    ├── experiment_analysis.py     # Log statistics and the experiment report
     ├── events/                    # Typed event system
     ├── observer/                  # Observer pattern implementation
     ├── command_processor/         # Structured command generation
+    ├── template/                  # Jinja2 template rendering
     ├── docker_builder/            # Container build system
     ├── test_cases/                # Mixin-based test execution
     ├── metrics/                   # Performance monitoring
-    ├── results/                   # Result collection
+    ├── outputs/                   # Output collection and aggregation
     ├── reporting/                 # Report generation
     ├── exceptions/                # Framework-specific errors
     └── utils/                     # Supporting utilities
@@ -69,16 +72,16 @@ Example::
     from panther.core.experiment_manager import ExperimentManager
 
     config_manager = ConfigurationManager()
-    config = config_manager.load_and_validate_config("config.yaml")
-    experiment = ExperimentManager(global_config=config)
-    experiment.run_tests()
+    global_config, experiment_config = config_manager.load_full_config("config.yaml")
+    with ExperimentManager(global_config=global_config) as experiment:
+        experiment.initialize_experiments(experiment_config)
+        experiment.run_tests()
 """
 
 # Define the public API - but use lazy imports to avoid circular dependencies
 __all__ = [
     "experiment_manager",
     "observer",
-    "results",
     "test_cases",
     "utils",
     "exceptions",
@@ -86,30 +89,26 @@ __all__ = [
 
 
 def __getattr__(name):  # pylint: disable=invalid-name
-    """Lazy import implementation to avoid circular imports."""
-    if name == "experiment_manager":
-        from . import experiment_manager  # pylint: disable=import-outside-toplevel
+    """Load a public submodule on first access, to avoid circular imports.
 
-        return experiment_manager
-    elif name == "observer":
-        from . import observer  # pylint: disable=import-outside-toplevel
+    Args:
+        name: The attribute looked up on ``panther.core``.
 
-        return observer
-    elif name == "results":
-        from . import results  # pylint: disable=import-outside-toplevel
+    Returns:
+        The submodule ``panther.core.<name>`` for a name in ``__all__``.
 
-        return results
-    elif name == "test_cases":
-        from . import test_cases  # pylint: disable=import-outside-toplevel
+    Raises:
+        AttributeError: For any other name.
+        ImportError: When the submodule named in ``__all__``, or a module it
+            imports, fails to import. ``hasattr`` does not catch it. Any
+            other exception such an import raises reaches the caller as it
+            is; an AttributeError then makes ``hasattr`` return False.
+    """
+    if name in __all__:
+        import importlib  # pylint: disable=import-outside-toplevel
 
-        return test_cases
-    elif name == "utils":
-        from . import utils  # pylint: disable=import-outside-toplevel
-
-        return utils
-    elif name == "exceptions":
-        from . import exceptions  # pylint: disable=import-outside-toplevel
-
-        return exceptions
+        # import_module, not ``from . import``: a from-import first asks this
+        # package for the name, which calls this function again.
+        return importlib.import_module(f"{__name__}.{name}")
     else:
         raise AttributeError(f"module '{__name__}' has no attribute '{name}'")

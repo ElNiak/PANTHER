@@ -34,7 +34,6 @@ def _call_and_parse(mcp_server, tool_name: str, arguments: dict | None = None) -
     return json.loads(text)
 
 
-@pytest.mark.integration
 class TestIvyServerStatus:
     """Tests for IvyServerStatusTool using ivy/serverStatus."""
 
@@ -65,7 +64,6 @@ class TestIvyServerStatus:
             assert isinstance(tools, dict)
 
 
-@pytest.mark.integration
 class TestIvyTestScopes:
     """Tests for IvyTestScopeTool using ivy/listTests."""
 
@@ -93,7 +91,6 @@ class TestIvyTestScopes:
         assert "activeTest" in data
 
 
-@pytest.mark.integration
 class TestIvyDiagnosticsWithFeatureStatus:
     """Tests for enhanced IvyDiagnosticsTool with featureStatus."""
 

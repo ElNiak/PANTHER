@@ -4,25 +4,25 @@ FROM ${BASE_IMAGE}
 ENV DEBIAN_FRONTEND=noninteractive
 # Define build arguments for version-specific configurations
 ARG VERSION=master
-ARG DEPENDENCIES="[]"  # JSON-formatted list of dependencies
-ARG USER_N=root  # Define USER_N with default value
+# JSON-formatted list of dependencies
+ARG DEPENDENCIES="[]"
+# Define USER_N with default value
+ARG USER_N=root
 ENV VERSION=${VERSION}
 ENV DEPENDENCIES=${DEPENDENCIES}
 
 
 
 # Install jq for JSON parsing
-RUN apt-get install --fix-missing --no-install-recommends -y jq
+RUN apt-get update && \
+    apt-get install --fix-missing --no-install-recommends -y jq && \
+    rm -rf /var/lib/apt/lists/*
 
 USER ${USER_N}
 
-# Function to parse and build dependencies
-RUN wget https://github.com/Kitware/CMake/releases/download/v3.12.4/cmake-3.12.4-Linux-x86_64.sh
-RUN chmod +x cmake-3.12.4-Linux-x86_64.sh
-RUN mkdir /opt/cmake
-RUN bash cmake-3.12.4-Linux-x86_64.sh --skip-license --prefix=/opt/cmake
-RUN ln -s /opt/cmake/bin/cmake /usr/local/bin/cmake
-RUN cmake --version
+# quiche's BoringSSL build needs CMake 3.5 or later and a C and a C++
+# compiler: the base image installs cmake and build-essential from the
+# distribution, for the image's own architecture.
 
 RUN curl https://sh.rustup.rs -sSf | sh -s -- -y
 ENV PATH="/root/.cargo/bin:${PATH}"
@@ -30,16 +30,32 @@ ENV PATH="/root/.cargo/bin:${PATH}"
 
 
 WORKDIR /opt
-RUN git clone https://github.com/cloudflare/quiche
+# The repository quiche is cloned from. PANTHER passes SOURCE_REPOSITORY
+# only when a repository is named (a service's source_repository or a
+# SOURCE_REPOSITORY build argument); otherwise this default applies.
+# The files PANTHER lays over the clone below (file_to_change/) replace a fork's own copies.
+ARG SOURCE_REPOSITORY=https://github.com/cloudflare/quiche
+RUN git clone -- "${SOURCE_REPOSITORY}" quiche
 
 WORKDIR /opt/quiche
 RUN git checkout 4bda0917dd5aa535f39214063ee85c2cad00ceb2 && \
     git submodule update --init
 
-COPY file_to_change/packet_0.9.0.rs /opt/quiche/src/packet.rs
+COPY file_to_change/rfc9000/packet_0.9.0.rs /opt/quiche/src/packet.rs
 
-RUN cargo build --examples && \
-    cargo test || true
+# The exact library versions this commit is built with; --locked stops the
+# build when the list does not fit the commit. cargo must choose a version of
+# every library the commit names, boring 2.x included, though this build does
+# not compile it. crates.io has withdrawn every 2.x; cargo still takes a
+# withdrawn version that a lock file names
+COPY file_to_change/rfc9000/Cargo.lock /opt/quiche/Cargo.lock
+
+# quiche-server and quiche-client, the binaries the run commands name, are
+# binaries of the apps package, not examples: cargo writes them to
+# /opt/quiche/target/debug/. A failed build fails the image; a failed test
+# does not
+RUN cargo build --locked --bin quiche-server --bin quiche-client && \
+    (cargo test || true)
 
 # Expose necessary ports
 EXPOSE 4443
@@ -49,6 +65,10 @@ EXPOSE 8080
 RUN mkdir -p /app/logs
 RUN mkdir -p /opt/certs
 RUN mkdir -p /opt/ticket
+# The directory the server serves, with the object the Ivy QUIC tester and
+# quiche's client request (GET /index.html)
+RUN mkdir -p /var/www && \
+    echo "<html><body>quiche</body></html>" > /var/www/index.html
 
 # Set entrypoint (can be overridden)
 ENTRYPOINT [ "/bin/bash", "-l", "-c" ]

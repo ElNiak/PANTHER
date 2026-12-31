@@ -53,21 +53,6 @@ class AssertionEvent(BaseEvent):
         self.test_case_id = test_case_id
         self.step_id = step_id
 
-    @property
-    def assertion_name_property(self) -> str:
-        """Return the assertion name."""
-        return self.data.get("assertion_name", "")
-
-    @property
-    def test_case_id_property(self) -> Optional[str]:
-        """Return the test case ID."""
-        return self.data.get("test_case_id")
-
-    @property
-    def step_id_property(self) -> Optional[str]:
-        """Return the step ID."""
-        return self.data.get("step_id")
-
 
 class AssertionsValidationStartedEvent(AssertionEvent):
     """Event emitted when assertion validation starts."""

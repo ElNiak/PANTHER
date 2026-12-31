@@ -1,4 +1,8 @@
-name: {{ experiment_name | lower }}
+{# The project PANTHER runs Compose as (-p and COMPOSE_PROJECT_NAME), so a #}
+{# hand compose command on this file reaches the same containers. Quoted: #}
+{# a project such as 0 or true stays a string. #}
+name: "{{ additional_param.network_name }}"
+{% import 'service_environment.jinja' as service_environment %}
 # When no services are provided, a placeholder service is used
 services:
 {% for service in services %}
@@ -6,7 +10,7 @@ services:
 {% if service.docker_image_tag %}
 {% set image_name = service.docker_image_tag %}
 {% else %}
-{# Fallback: recompute (should not happen in normal flow) #}
+{# Fallback: recompute (should not happen in normal flow) (no -src or -args hash: a service with source_repository or build_args always sets docker_image_tag) #}
 {% set base_version = service.service_protocol.version or 'latest' %}
 {% set build_suffix = ('-' + service.build_mode) if service.build_mode else '' %}
 {% set runtime_suffix = ('-' + service.runtime_mode) if service.runtime_mode and service.runtime_mode != 'minimal' else '' %}
@@ -41,31 +45,56 @@ services:
     pull_policy: never
 {% endif %}
     container_name: {{ service.service_name  }}
+    {# The end of a run, panther admin, a test's sweep and the busy-port #}
+    {# network prune select containers, networks and volumes by this label, #}
+    {# and the port check removes a stopped container for its name only when #}
+    {# it carries it. Its key is docker_image_cache.py's PANTHER_PROJECT_LABEL. #}
+    labels:
+      {{ additional_param.panther_project_label }}: "{{ additional_param.network_name }}"
     platform: {{ additional_param.computed_target_platform or 'linux/amd64' }}
     stop_grace_period: 15s
-    {% if docker_user_mapping %}
-    user: "{{ docker_user_mapping }}"
-    {% endif %}
     {% if service.service_config_to_test.ports %}
     ports:
       {% for port in service.service_config_to_test.ports %}
       - "{{ port }}"
       {% endfor %}
     {% endif %}
-    # Dependencies removed - coordination handled in entrypoint scripts
+    {% set compose_keys = (additional_param.compose_service_keys or {}).get(service.service_name, {}) %}
+    {% if compose_keys.restart %}
+    restart: "{{ compose_keys.restart }}"
+    {% endif %}
+    {% if compose_keys.depends_on %}
+    {# Compose starts this service after the services it lists; the entrypoint's #}
+    {# role-based coordination still decides when its program starts. #}
+    depends_on:
+      {% for dependency in compose_keys.depends_on %}
+      {# tojson writes a YAML double-quoted scalar, escaping quotes and backslashes. #}
+      - {{ dependency | tojson }}
+      {% endfor %}
+    {% endif %}
+    {# docker_compose.py's COMPOSE_FILE_ENVIRONMENT_KEYS names the keys written #}
+    {# before the loop; the loop skips a service's value for each of them. #}
+    {# yaml_text writes a name or value as a YAML string that reads back as #}
+    {# it; a value's dollars stay as written, for Docker Compose to read. #}
+    {# A variable that leads to one that names itself, such as P: $P:/mine, #}
+    {# or to a name another service sets otherwise is not written: it would #}
+    {# take the place of the image's value. The entrypoint exports it. #}
+    {# compose_value is the value as written, but for a name no shell #}
+    {# can export. #}
+    {% set left_out = service_environment.left_to_the_entrypoint(service, services).split() %}
     environment:
       SSLKEYLOGFILE: "/app/logs/sslkeylogfile.txt"
       ZRTT_SSLKEYLOG_FILE: "/app/logs/zrtt_sslkeylogfile.txt"
       UID: "${UID}"
       GID: "${GID}"
       AUX_NETWORK_SUBNET: "{{ additional_param.aux_network_subnet }}"
-      {% for key, value in service.environments.items() %}
-      {{ key }}: "{{ value }}"
+      {% for key in service.environments or {} if key not in (additional_param.compose_file_environment_keys or []) and key not in left_out %}
+      {{ key | yaml_text }}: {{ service_environment.compose_value(key, service, services) | yaml_text }}
       {% endfor %}
     tty: true
     stdin_open: true
     sysctls:
-      - net.ipv6.conf.all.disable_ipv6=1
+      - net.ipv6.conf.all.disable_ipv6={{ 0 if additional_param.enable_ipv6 else 1 }}
     security_opt: # TODO: check if this is needed
       - seccomp:unconfined
     #devices: # iGPU passthrough
@@ -96,15 +125,18 @@ services:
       - {{ log_dir | realpath }}/{{ service.service_name  }}:/app/logs/
       - {{ output_dir | realpath }}/entrypoint_{{ service.service_name  }}.sh:/app/entrypoint.sh
       # Certificate volume mounting
-      {% if service.service_config_to_test.generate_new_certificates %}
+      {% if service.service_config_to_test.generate_new_certificates or service.service_name in (additional_param.certificate_services or []) %}
       - {{ output_dir | realpath }}/certs:/opt/certs
       {% endif %}
+      {# The test's ticket folder, mounted twice: picoquic's client keeps its #}
+      {# ticket key in /opt/ticket, and mvfst's echo client saves to $PROOTPATH/tickets/. #}
       - {{ output_dir | realpath }}/ticket:/opt/ticket
+      - {{ output_dir | realpath }}/ticket:/opt/tickets
       {% for volume in service.volumes %}
       {% if volume | is_dict %}
       - "{{ volume.local | realpath }}:{{ volume.container }}"
       {% else %}
-      - "{{ volume }}"
+      - {{ volume | tojson }}
       {% endif %}
       {% endfor %}
     networks:
@@ -130,9 +162,16 @@ services:
 networks:
   panther_network:
     driver: bridge
+    labels:
+      {{ additional_param.panther_project_label }}: "{{ additional_param.network_name }}"
+    {% if additional_param.enable_ipv6 %}
+    enable_ipv6: true
+    {% endif %}
   {% if additional_param.any_service_has_secondary_endpoints %}
   {{ additional_param.aux_network_name }}:
     driver: bridge
+    labels:
+      {{ additional_param.panther_project_label }}: "{{ additional_param.network_name }}"
     ipam:
       config:
         - subnet: {{ additional_param.aux_network_subnet }}
@@ -142,11 +181,21 @@ networks:
 volumes:
   shared_logs:
     driver: local
+    labels:
+      {{ additional_param.panther_project_label }}: "{{ additional_param.network_name }}"
   coordination:
     driver: local
+    labels:
+      {{ additional_param.panther_project_label }}: "{{ additional_param.network_name }}"
   ticket:
     driver: local
+    labels:
+      {{ additional_param.panther_project_label }}: "{{ additional_param.network_name }}"
   certs:
     driver: local
+    labels:
+      {{ additional_param.panther_project_label }}: "{{ additional_param.network_name }}"
   logs:
     driver: local
+    labels:
+      {{ additional_param.panther_project_label }}: "{{ additional_param.network_name }}"

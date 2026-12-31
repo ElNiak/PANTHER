@@ -3,7 +3,7 @@
 Provides three cooperating classes for comprehensive test result management:
 
 - **ResultAggregator**: Thread-safe collection and aggregation of test results
-  from multiple test runs, with category/tag-based grouping and statistics.
+  from multiple test runs, with per-test grouping and per-category counts.
 - **ResultsExporter**: Multi-format export (JSON, CSV, HTML, Markdown) of
   aggregated results for reporting and CI/CD integration.
 - **ResultsManager**: An ``IObserver`` that combines aggregation and export,
@@ -32,40 +32,59 @@ See Also:
 """
 
 import csv
-import datetime
 import json
 import logging
 import os
+import re
+import reprlib
 import threading
-from collections.abc import Callable
+from collections.abc import Mapping
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional, Set, TypeVar, Union
+from html import escape
+from typing import Any, Callable, Dict, List, Optional, TypeVar, Union
 
 from panther.core.events.base.event_base import BaseEvent as Event
 from panther.core.events.test.events import EnhancedResultEvent, TestResultEvent
 from panther.core.observer.base.observer_interface import IObserver
+from panther.core.utils.format_utils import markdown_cell
 
 # Type variable for generic result data
 T = TypeVar("T")
+
+# The fraction of a second in an ISO timestamp, before any UTC offset
+_SECOND_FRACTION = re.compile(r"(?<=\d\d:\d\d:\d\d)\.(\d+)(?=([+-]\d\d:\d\d)?$)")
+
+
+def _six_digit_fraction(match: "re.Match[str]") -> str:
+    """Return a fraction of a second of 3 or 6 digits as it is, others as 6.
+
+    Args:
+        match: A match of ``_SECOND_FRACTION``.
+
+    Returns:
+        str: The fraction with its dot, padded with zeros or cut to 6 digits
+        unless it has 3 or 6.
+    """
+    digits = match.group(1)
+    if len(digits) in (3, 6):
+        return match.group(0)
+    return "." + (digits + "000000")[:6]
 
 
 class ResultAggregator:
     """Aggregates test results from multiple test runs with thread safety.
 
     Collects, tracks, and aggregates test results across multiple test runs
-    or sessions. Supports grouping by test name, category, and tags, with
+    or sessions. Groups results by test name and counts them by category, with
     automatic success/failure counting and timing.
 
     Attributes:
         results: All collected result dictionaries.
         result_by_test: Results grouped by test name.
-        result_by_category: Results grouped by category.
         success_count: Number of successful results.
         failure_count: Number of failed results.
         start_time: Earliest result timestamp seen.
         end_time: Latest result timestamp seen.
-        tags: Maps test names to their tag sets.
-        tag_stats: Per-tag success/failure counts.
         category_stats: Per-category success/failure counts.
     """
 
@@ -73,23 +92,27 @@ class ResultAggregator:
         """Initialize a new ResultAggregator."""
         self.results: List[Dict[str, Any]] = []
         self.result_by_test: Dict[str, List[Dict[str, Any]]] = {}
-        self.result_by_category: Dict[str, List[Dict[str, Any]]] = {}
         self.success_count = 0
         self.failure_count = 0
         self.start_time: Optional[datetime] = None
         self.end_time: Optional[datetime] = None
-        self.tags: Dict[str, Set[str]] = {}  # Maps test names to their tags
-        self.tag_stats: Dict[str, Dict[str, int]] = (
-            {}
-        )  # Statistics by tag: {tag: {"success": 0, "failure": 0}}
         self.category_stats: Dict[str, Dict[str, int]] = {}  # Statistics by category
         self.lock = threading.RLock()
+        self.logger = logging.getLogger("ResultAggregator")
 
-    def _ensure_iso_format(self, timestamp_str: str) -> str:
+    def _ensure_iso_format(self, timestamp_str: Any) -> str:
         """Ensures a timestamp string is in ISO format.
 
+        A trailing "Z" or "z" is written as "+00:00", and a fraction of a
+        second of other than 3 or 6 digits is padded with zeros or cut (not
+        rounded) to 6, as Python 3.10's ``fromisoformat`` reads only those. A
+        datetime gives its own time. A value that no format reads, a number
+        among them, gives the current time; on Python 3.10 so does an offset
+        written without a colon ("+0200").
+
         Args:
-            timestamp_str: The timestamp string to check/convert
+            timestamp_str: The timestamp to check/convert: a string, a
+                datetime, or any other value (which gives the current time)
 
         Returns:
             str: ISO formatted timestamp string
@@ -97,6 +120,14 @@ class ResultAggregator:
         try:
             if not timestamp_str:
                 return datetime.now().isoformat()
+
+            if isinstance(timestamp_str, datetime):
+                return timestamp_str.isoformat()
+
+            if isinstance(timestamp_str, str):
+                if timestamp_str[-1] in ("Z", "z"):
+                    timestamp_str = timestamp_str[:-1] + "+00:00"
+                timestamp_str = _SECOND_FRACTION.sub(_six_digit_fraction, timestamp_str)
 
             # Try parsing as ISO format
             datetime.fromisoformat(timestamp_str)
@@ -107,11 +138,23 @@ class ResultAggregator:
                 try:
                     dt = datetime.strptime(timestamp_str, fmt)
                     return dt.isoformat()
-                except ValueError:
+                except (ValueError, TypeError):
                     continue
 
             # If all parsing fails, return current time
             return datetime.now().isoformat()
+
+    @staticmethod
+    def _copied_tags(tags: Any) -> Any:
+        """Return a copy of a tags list, so the record does not share the source's.
+
+        Args:
+            tags: The tags value the result carries
+
+        Returns:
+            Any: A new list for a list; any other value as it is
+        """
+        return list(tags) if isinstance(tags, list) else tags
 
     def _extract_result_data(
         self, result: Union[TestResultEvent, EnhancedResultEvent, Dict[str, Any]]
@@ -133,7 +176,7 @@ class ResultAggregator:
                 "data": result.data,
                 "metadata": result.metadata,
                 "category": result.category,
-                "tags": result.tags,
+                "tags": self._copied_tags(result.tags),
                 "result_data": result.get_result_data(),
             }
         elif isinstance(result, TestResultEvent):
@@ -145,7 +188,7 @@ class ResultAggregator:
                 "data": result.data,
                 "metadata": result.metadata,
                 "category": result.metadata.get("category", "default"),
-                "tags": result.metadata.get("tags", []),
+                "tags": self._copied_tags(result.metadata.get("tags", [])),
             }
         else:
             # Handle dictionary
@@ -160,6 +203,7 @@ class ResultAggregator:
                 result_data["category"] = "default"
             if "tags" not in result_data:
                 result_data["tags"] = []
+            result_data["tags"] = self._copied_tags(result_data["tags"])
             if "metadata" not in result_data:
                 result_data["metadata"] = {}
             if "data" not in result_data and "result_data" in result_data:
@@ -172,10 +216,47 @@ class ResultAggregator:
 
         return result_data
 
+    def _grouping_key(self, field: str, value: Any) -> Any:
+        """Return the value a result is grouped under for one of its fields.
+
+        The storage statistics are written as JSON keyed by test name and by
+        category, and a JSON key is a string, a number, a boolean or null.
+
+        Args:
+            field: The field's name as the warning gives it
+            value: The field's value in the result
+
+        Returns:
+            Any: The value as it is when JSON can write it as a key and it can
+            be hashed; otherwise its text, named in a WARNING
+        """
+        if value is None or isinstance(value, (str, int, float, bool)):
+            try:
+                hash(value)
+                return value
+            except TypeError:
+                # An instance of a subclass that defines equality alone
+                reason = "cannot be hashed"
+        else:
+            reason = "is not text, a number, true/false or null"
+        # An exact str: a subclass's __str__ may return the same unhashable value
+        text = str.__str__(str(value))
+        self.logger.warning(
+            "The %s %r of a result %s; the result is recorded under its text",
+            field,
+            value,
+            reason,
+        )
+        return text
+
     def add_result(
         self, result: Union[TestResultEvent, EnhancedResultEvent, Dict[str, Any]]
     ):
         """Add a test result to the aggregator.
+
+        A test name or a category that JSON cannot write as a key (a list or a
+        tuple, say), or that cannot be hashed, is recorded as its text, with a
+        WARNING naming it.
 
         Args:
             result: Test result event or result data dictionary
@@ -183,6 +264,17 @@ class ResultAggregator:
         with self.lock:
             # Extract standardized data
             result_data = self._extract_result_data(result)
+
+            # Read the grouping keys before any count changes, so a result is
+            # recorded whole
+            test_name = self._grouping_key(
+                "test name", result_data.get("test_name", "unknown")
+            )
+            category = self._grouping_key(
+                "category", result_data.get("category", "default")
+            )
+            result_data["test_name"] = test_name
+            result_data["category"] = category
 
             # Update success/failure counts
             if result_data.get("result", False):
@@ -194,18 +286,13 @@ class ResultAggregator:
             self.results.append(result_data)
 
             # Group by test name
-            test_name = result_data.get("test_name", "unknown")
             if test_name not in self.result_by_test:
                 self.result_by_test[test_name] = []
             self.result_by_test[test_name].append(result_data)
 
-            # Group by category
-            category = result_data.get("category", "default")
-            if category not in self.result_by_category:
-                self.result_by_category[category] = []
+            # Count by category
+            if category not in self.category_stats:
                 self.category_stats[category] = {"success": 0, "failure": 0}
-
-            self.result_by_category[category].append(result_data)
 
             # Update category stats
             if result_data.get("result", False):
@@ -213,59 +300,53 @@ class ResultAggregator:
             else:
                 self.category_stats[category]["failure"] += 1
 
-            # Update tags
-            test_tags = result_data.get("tags", [])
-            if test_name not in self.tags:
-                self.tags[test_name] = set()
-
-            # Add tags and update tag stats
-            for tag in test_tags:
-                self.tags[test_name].add(tag)
-
-                if tag not in self.tag_stats:
-                    self.tag_stats[tag] = {"success": 0, "failure": 0}
-
-                if result_data.get("result", False):
-                    self.tag_stats[tag]["success"] += 1
-                else:
-                    self.tag_stats[tag]["failure"] += 1
-
-            # Update timing
+            # Update timing. A timestamp with a UTC offset is read as naive
+            # local time, as the run's own timestamps are, so the two kinds
+            # compare and subtract
             try:
                 timestamp = datetime.fromisoformat(result_data["timestamp"])
+                if timestamp.tzinfo is not None:
+                    timestamp = timestamp.astimezone().replace(tzinfo=None)
                 if self.start_time is None or timestamp < self.start_time:
                     self.start_time = timestamp
                 if self.end_time is None or timestamp > self.end_time:
                     self.end_time = timestamp
-            except (ValueError, TypeError):
-                # If timestamp parsing fails, use current time
+            except (ValueError, TypeError, OverflowError):
+                # A timestamp whose offset puts it beyond the datetime limits
+                # once converted to local time is timed at the current time,
+                # like any other timestamp. The conversion goes through UTC, so
+                # a local time in range can still overflow. ValueError and
+                # TypeError are caught too, though _ensure_iso_format leaves
+                # only a string fromisoformat reads
                 now = datetime.now()
-                if self.start_time is None:
+                if self.start_time is None or now < self.start_time:
                     self.start_time = now
-                self.end_time = now
+                if self.end_time is None or now > self.end_time:
+                    self.end_time = now
 
     def get_summary(self) -> Dict[str, Any]:
         """Get a summary of all test results.
 
         Returns:
-            Dict[str, Any]: Result summary
+            Dict[str, Any]: Result summary, read under the aggregator's lock
         """
-        total = self.success_count + self.failure_count
+        with self.lock:
+            total = self.success_count + self.failure_count
 
-        return {
-            "total_tests": total,
-            "successful": self.success_count,
-            "failed": self.failure_count,
-            "success_rate": self.success_count / total if total > 0 else 0,
-            "start_time": self.start_time.isoformat() if self.start_time else None,
-            "end_time": self.end_time.isoformat() if self.end_time else None,
-            "duration": (
-                (self.end_time - self.start_time).total_seconds()
-                if self.start_time and self.end_time
-                else None
-            ),
-            "tests": list(self.result_by_test.keys()),
-        }
+            return {
+                "total_tests": total,
+                "successful": self.success_count,
+                "failed": self.failure_count,
+                "success_rate": self.success_count / total if total > 0 else 0,
+                "start_time": self.start_time.isoformat() if self.start_time else None,
+                "end_time": self.end_time.isoformat() if self.end_time else None,
+                "duration": (
+                    (self.end_time - self.start_time).total_seconds()
+                    if self.start_time and self.end_time
+                    else None
+                ),
+                "tests": list(self.result_by_test.keys()),
+            }
 
     def get_results_by_test(self, test_name: str) -> List[Dict[str, Any]]:
         """Get all results for a specific test.
@@ -274,26 +355,61 @@ class ResultAggregator:
             test_name: Name of the test
 
         Returns:
-            List[Dict[str, Any]]: All results for the specified test
+            List[Dict[str, Any]]: A new list of the test's results, taken under
+            the aggregator's lock
         """
-        return self.result_by_test.get(test_name, [])
+        with self.lock:
+            return list(self.result_by_test.get(test_name, []))
 
     def get_all_results(self) -> List[Dict[str, Any]]:
         """Get all collected test results.
 
         Returns:
-            List[Dict[str, Any]]: All test results
+            List[Dict[str, Any]]: A new list of every result, taken under the
+            aggregator's lock
         """
-        return self.results
+        with self.lock:
+            return list(self.results)
+
+    def get_category_stats(self) -> Dict[str, Dict[str, int]]:
+        """Get the per-category success/failure counts.
+
+        Returns:
+            Dict[str, Dict[str, int]]: A copy of the counts (each category's
+            counts copied too), taken under the aggregator's lock
+        """
+        with self.lock:
+            return {
+                category: dict(counts)
+                for category, counts in self.category_stats.items()
+            }
+
+    def snapshot(self) -> Dict[str, Any]:
+        """Get the summary and the results at one moment.
+
+        Both are read under one hold of the aggregator's lock, so a result
+        added meanwhile is in both or in neither.
+
+        Returns:
+            Dict[str, Any]: ``summary`` as ``get_summary`` gives it and
+            ``results`` as ``get_all_results`` gives it
+        """
+        with self.lock:
+            return {
+                "summary": self.get_summary(),
+                "results": self.get_all_results(),
+            }
 
     def clear(self):
-        """Clear all collected results."""
-        self.results = []
-        self.result_by_test = {}
-        self.success_count = 0
-        self.failure_count = 0
-        self.start_time = None
-        self.end_time = None
+        """Clear all collected results and their per-category counts."""
+        with self.lock:
+            self.results = []
+            self.result_by_test = {}
+            self.success_count = 0
+            self.failure_count = 0
+            self.start_time = None
+            self.end_time = None
+            self.category_stats = {}
 
 
 class ResultsExporter:
@@ -329,16 +445,19 @@ class ResultsExporter:
             bool: True if export successful, False otherwise
         """
         try:
+            snapshot = self.aggregator.snapshot()
             data = {
-                "summary": self.aggregator.get_summary(),
-                "results": self.aggregator.get_all_results(),
+                "summary": snapshot["summary"],
+                "results": snapshot["results"],
             }
 
+            # A value json cannot write by itself (a datetime, a Path) is
+            # written as its text, so a result never stops the file part-way
             with open(output_path, "w", encoding="utf-8") as f:
                 if pretty:
-                    json.dump(data, f, indent=2)
+                    json.dump(data, f, indent=2, default=str)
                 else:
-                    json.dump(data, f)
+                    json.dump(data, f, default=str)
 
             self.logger.info("Exported test results to JSON: %s", output_path)
             return True
@@ -348,6 +467,16 @@ class ResultsExporter:
 
     def export_to_csv(self, output_path: str) -> bool:
         """Export results to CSV format.
+
+        The ``test_name``, ``result`` and ``timestamp`` columns hold the
+        result's own values, as the JSON export's top-level fields do. Each key
+        of a result's data gets a column of the same name, except those three:
+        their column is ``data.<key>`` (with ``data.`` repeated while a data key
+        has that name).
+
+        A result whose data is not a mapping keeps its row and adds no column;
+        one WARNING names all the data left out so, each value in short, None
+        excepted.
 
         Args:
             output_path: Path to write the CSV file
@@ -362,15 +491,52 @@ class ResultsExporter:
                 return False
 
             # Collect all possible fields
-            fieldnames = {"test_name", "result", "timestamp"}
+            own_columns = ("test_name", "result", "timestamp")
+            data_keys = set()
+            data_by_result = []
+            left_out = []
             for result in results:
-                fieldnames.update(result.get("data", {}).keys())
+                data = result.get("data")
+                if not isinstance(data, Mapping):
+                    if data is not None:
+                        try:
+                            shown = reprlib.repr(data)
+                        except Exception:
+                            # reprlib raises for an integer with more digits than
+                            # Python writes out, and for an object whose class is
+                            # named like a built-in container. Neither may end the
+                            # export of the other results
+                            self.logger.debug(
+                                "Cannot build the text of left-out data", exc_info=True
+                            )
+                            shown = (
+                                f"<{type(data).__name__} whose text cannot be built>"
+                            )
+                        left_out.append(f"{result.get('test_name', '')}: {shown}")
+                    data = {}
+                data_keys.update(data.keys())
+                data_by_result.append(data)
+            if left_out:
+                self.logger.warning(
+                    "The CSV export leaves out result data that is not a mapping: %s",
+                    ", ".join(left_out),
+                )
+
+            # A data key named like one of the result's own columns gets a
+            # column that no other data key has
+            renamed = {}
+            for key in own_columns:
+                if key in data_keys:
+                    renamed[key] = f"data.{key}"
+                    while renamed[key] in data_keys:
+                        renamed[key] = f"data.{renamed[key]}"
+            fieldnames = {*own_columns, *data_keys, *renamed.values()}
 
             with open(output_path, "w", newline="", encoding="utf-8") as f:
                 writer = csv.DictWriter(f, fieldnames=sorted(fieldnames))
                 writer.writeheader()
 
-                for result in results:
+                for result, data in zip(results, data_by_result):
                     # Flatten the result structure for CSV
                     row = {
                         "test_name": result.get("test_name", ""),
@@ -379,8 +545,10 @@ class ResultsExporter:
                     }
 
                     # Add data fields
-                    for key, value in result.get("data", {}).items():
-                        row[key] = str(value) if value is not None else ""
+                    for key, value in data.items():
+                        row[renamed.get(key, key)] = (
+                            str(value) if value is not None else ""
+                        )
 
                     writer.writerow(row)
 
@@ -402,8 +570,9 @@ class ResultsExporter:
             bool: True if export successful, False otherwise
         """
         try:
-            summary = self.aggregator.get_summary()
-            results = self.aggregator.get_all_results()
+            snapshot = self.aggregator.snapshot()
+            summary = snapshot["summary"]
+            results = snapshot["results"]
 
             html = [
                 "<!DOCTYPE html>",
@@ -446,9 +615,11 @@ class ResultsExporter:
                 result_text = "Pass" if result.get("result", False) else "Fail"
 
                 html.append("    <tr>")
-                html.append(f"      <td>{result.get('test_name', '')}</td>")
+                test_name = escape(f"{result.get('test_name', '')}", quote=False)
+                timestamp = escape(f"{result.get('timestamp', '')}", quote=False)
+                html.append(f"      <td>{test_name}</td>")
                 html.append(f'      <td class="{result_class}">{result_text}</td>')
-                html.append(f"      <td>{result.get('timestamp', '')}</td>")
+                html.append(f"      <td>{timestamp}</td>")
                 html.append("    </tr>")
 
             html.extend(["  </table>", "</body>", "</html>"])
@@ -472,8 +643,9 @@ class ResultsExporter:
             bool: True if export successful, False otherwise
         """
         try:
-            summary = self.aggregator.get_summary()
-            results = self.aggregator.get_all_results()
+            snapshot = self.aggregator.snapshot()
+            summary = snapshot["summary"]
+            results = snapshot["results"]
 
             md = [
                 "# Test Results Summary\n",
@@ -485,15 +657,17 @@ class ResultsExporter:
                 f"- End Time: {summary['end_time']}",
                 f"- Duration: {summary['duration']} seconds\n",
                 "## Test Results\n",
-                "| Union[Test Name, Result, Timestamp]|",
+                "| Test Name | Result | Timestamp |",
                 "| --------- | ------ | --------- |",
             ]
 
             for result in results:
                 result_text = "✅ Pass" if result.get("result", False) else "❌ Fail"
-                md.append(
-                    f"| {result.get('test_name', '')} | {result_text} | {result.get('timestamp', '')} |"
-                )
+                # A bare | or a line break in a cell would end it, and a tag
+                # would not show
+                test_name = markdown_cell(result.get("test_name", ""))
+                timestamp = markdown_cell(result.get("timestamp", ""))
+                md.append(f"| {test_name} | {result_text} | {timestamp} |")
 
             with open(output_path, "w", encoding="utf-8") as f:
                 f.write("\n".join(md))
@@ -537,8 +711,8 @@ class ResultsManager(IObserver):
 
     Implements ``IObserver`` to automatically collect ``TestResultEvent`` and
     ``EnhancedResultEvent`` instances from the event stream. Provides result
-    categorization, tag-based filtering, callback registration, and multi-format
-    export. Uses priority 10 for early result processing.
+    categorization, callback registration, and multi-format export. Uses
+    priority 10 for early result processing.
 
     Interested event types:
         ``test.result``, ``test.case.result``, ``test.suite.result``,
@@ -607,7 +781,6 @@ class ResultsManager(IObserver):
             else:
                 self.logger.debug("Collected test result for test: %s", event.test_name)
 
-            # Trigger callbacks
             self._trigger_callbacks(event_type, event)
 
         elif (
@@ -651,7 +824,6 @@ class ResultsManager(IObserver):
                     "Converted and collected result for test: %s", test_name
                 )
 
-                # Trigger callbacks
                 self._trigger_callbacks(event_type, result_event)
 
             except (ValueError, KeyError, AttributeError) as e:
@@ -718,6 +890,15 @@ class ResultsManager(IObserver):
     def export_results(self, format_type: str, filename: str = None) -> str:
         """Export collected results to a file.
 
+        A name generated from the clock is
+        ``test_results_<timestamp>.<format_type>``, or, when that name is
+        taken, the first free one of ``test_results_<timestamp>_2.<format_type>``
+        and so on, so an export made after another does not write over it. Two
+        observers that export into one folder at the same moment can still pick
+        one name. A failed export may leave a partial file, which keeps its
+        name. A file that already has the filename a caller gives is written
+        over.
+
         Args:
             format_type: Format to export to ('json', 'csv', 'html', 'md')
             filename: Filename to use (or None for auto-generated name)
@@ -727,36 +908,18 @@ class ResultsManager(IObserver):
         """
         if filename is None:
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            filename = f"test_results_{timestamp}.{format_type}"
+            stem = f"test_results_{timestamp}"
+            filename = f"{stem}.{format_type}"
+            number = 2
+            while os.path.lexists(os.path.join(self.output_dir, filename)):
+                filename = f"{stem}_{number}.{format_type}"
+                number += 1
 
         output_path = os.path.join(self.output_dir, filename)
 
         if self.exporter.export(format_type, output_path):
             return output_path
         return ""
-
-    def export_all_formats(self, basename: str = None) -> Dict[str, str]:
-        """Export results to all supported formats.
-
-        Args:
-            basename: Base filename to use (or None for auto-generated name)
-
-        Returns:
-            Dict[str, str]: Map of format types to exported file paths
-        """
-        if basename is None:
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            basename = f"test_results_{timestamp}"
-
-        results = {}
-
-        for fmt in self.exporter.SUPPORTED_FORMATS:
-            filename = f"{basename}.{fmt}"
-            path = self.export_results(fmt, filename)
-            if path:
-                results[fmt] = path
-
-        return results
 
     def clear_results(self):
         """Clear all collected results."""
@@ -774,48 +937,16 @@ class ResultsManager(IObserver):
         """Get all collected test results.
 
         Returns:
-            List[Dict[str, Any]]: All test results
+            List[Dict[str, Any]]: A new list of every result, taken under the
+            aggregator's lock
         """
         return self.aggregator.get_all_results()
-
-    def get_results_by_category(self, category: str) -> List[Dict[str, Any]]:
-        """Get all results for a specific category.
-
-        Args:
-            category: Category to filter results by
-
-        Returns:
-            List[Dict[str, Any]]: Results filtered by category
-        """
-        return self.aggregator.result_by_category.get(category, [])
-
-    def get_results_by_tag(self, tag: str) -> List[Dict[str, Any]]:
-        """Get all results that contain a specific tag.
-
-        Args:
-            tag: Tag to filter results by
-
-        Returns:
-            List[Dict[str, Any]]: Results that contain the specified tag
-        """
-        results = []
-        for test_results in self.aggregator.results:
-            if tag in test_results.get("tags", []):
-                results.append(test_results)
-        return results
 
     def get_category_stats(self) -> Dict[str, Dict[str, int]]:
         """Get statistics by category.
 
         Returns:
-            Dict[str, Dict[str, int]]: Map of categories to their success/failure counts
+            Dict[str, Dict[str, int]]: A copy of the map of categories to their
+            success/failure counts, so a caller's change leaves the counts alone
         """
-        return self.aggregator.category_stats
-
-    def get_tag_stats(self) -> Dict[str, Dict[str, int]]:
-        """Get statistics by tag.
-
-        Returns:
-            Dict[str, Dict[str, int]]: Map of tags to their success/failure counts
-        """
-        return self.aggregator.tag_stats
+        return self.aggregator.get_category_stats()

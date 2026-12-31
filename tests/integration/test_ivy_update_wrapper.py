@@ -1,281 +1,173 @@
-#!/usr/bin/env python3
+"""The entrypoint of an Ivy tester updates Ivy before it compiles the test.
+
+A shipped example is loaded as ``panther run`` loads it. The Ivy tester's service
+manager makes the commands, the Docker Compose environment writes them into the
+container's entrypoint script, and this machine's bash runs the whole script. Its
+``/app`` and ``/opt`` are folders of the test, and stand-ins replace the programs of
+the image. No container starts.
+
+The stand-in for the Ivy compiler notes what the update has put in place when it
+starts: a step that is missing, or that comes after the compile, is not in the note.
 """
-Integration test for the PantherIvy service manager with the update_ivy_wrapper function.
-This test creates a minimal experiment configuration to validate that:
-1. The update_ivy_wrapper function is properly added to the entrypoint script
-2. The function definitions are properly formatted and positioned in the script
-3. The script can be generated without errors
-"""
-import logging
-import os
-import shutil
-import sys
-import tempfile
-import unittest
+
+import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
-# Add the parent directory to the Python path
-parent_dir = str(Path(__file__).resolve().parent.parent.parent)
-if parent_dir not in sys.path:
-    sys.path.insert(0, parent_dir)
+import pytest
 
-from panther.config.core.models import (
-    ImplementationType,
-    ProtocolConfig,
-    ProtocolRole,
-    ServiceConfig,
+from panther.config import ConfigurationManager
+from panther.core.observer.management.event_manager import EventManager
+from panther.plugins.environments.network_environment.docker_compose.config_schema import (  # noqa: E501
+    DockerComposeConfig,
 )
-from panther.plugins.services.testers.panther_ivy.config_schema import PantherIvyConfig
-
-# Import modules
-from panther.plugins.services.testers.panther_ivy.panther_ivy import (
-    PantherIvyServiceManager,
+from panther.plugins.environments.network_environment.docker_compose.docker_compose import (  # noqa: E501
+    DockerComposeEnvironment,
 )
+from panther.plugins.plugin_manager import PluginManager
+
+ROOT = Path(__file__).resolve().parents[2]
+EXAMPLE = (
+    ROOT / "experiment-config/examples/network_environment/docker/docker_no_build.yaml"
+)
+TESTER_DIR = ROOT / "panther/plugins/services/testers/panther_ivy"
+SERVICE = "ivy_client"
+TEST = "quic_server_test_stream"
+
+STAND_INS = {
+    "setsid": 'exec "$@"',
+    "timeout": 'shift; exec "$@"',
+    "ldd": "echo ldd",
+    "hostname": "echo 10.0.0.2",
+    "getent": "exit 2",
+    "nslookup": "exit 1",
+    "ping": "exit 1",
+    # The entrypoint starts pip with it, in the folder of Ivy's sources
+    "sudo": 'echo "$PWD: $*" > "$PYTHON_IVY_DIR/installed"',
+    "ivyc": f"""
+(cd "$PYTHON_IVY_DIR" && find . -type f | sort) > "$NOTE"
+printf '#!/bin/sh\\necho the tester ran\\n' > {TEST}
+chmod +x {TEST}
+touch {TEST}.cpp {TEST}.h
+""",
+}
 
 
-class TestIvyUpdateWrapperIntegration(unittest.TestCase):
-    """Integration test for the PantherIvy service with update_ivy_wrapper function."""
-
-    def setUp(self):
-        """Set up the test environment."""
-        # Configure logging
-        logging.basicConfig(level=logging.INFO)
-        self.logger = logging.getLogger(__name__)
-
-        # Create a temporary directory for test output
-        self.test_dir = tempfile.mkdtemp()
-        self.logger.info(f"Test directory: {self.test_dir}")
-
-        # Create test directories
-        self.log_dir = os.path.join(self.test_dir, "logs")
-        os.makedirs(self.log_dir, exist_ok=True)
-
-        # Create a mock protocol config for QUIC
-        self.protocol_config = ProtocolConfig(
-            name="quic",
-            version="rfc9000",
-            role=ProtocolRole.SERVER,
-            target=None,
-        )
-
-        # Create a mock service config
-        self.service_config = ServiceConfig(
-            name="ivy_server", timeout=100, protocol=self.protocol_config
-        )
-
-        # Configure implementation details for PantherIvy
-        from panther.plugins.services.testers.panther_ivy.config_schema import (
-            PantherIvyVersion,
-            Parameter,
-            ParametersConfig,
-        )
-
-        # Create a valid PantherIvyConfig
-        self.implementation_config = PantherIvyConfig(
-            name="panther_ivy",
-            type=ImplementationType.TESTERS,
-            test="quic_client_test_max",
-            use_system_models=False,
-        )
-
-        # Set up parameters
-        params = ParametersConfig()
-        params.tests_build_dir = Parameter(value="build/")
-        params.internal_iterations_per_test = Parameter(value="10")
-        params.log_level = Parameter(value="INFO")
-
-        # Create version info
-        version = PantherIvyVersion()
-        version.name = "latest"
-        version.client = {
-            "tests": {"quic_client_test_max": {"description": "QUIC client test"}}
-        }
-        version.server = {
-            "tests": {"quic_server_test_max": {"description": "QUIC server test"}}
-        }
-        version.parameters = {"tests_dir": {"value": "tests/"}}
-        version.env = {}
-
-        # Assign to the implementation config
-        self.implementation_config.parameters = params
-        self.implementation_config.version = version
-
-        # Set version information
-        self.implementation_config.version = {
-            "name": "latest",
-            "client": {
-                "tests": {"quic_client_test_max": {"description": "QUIC client test"}}
-            },
-            "server": {
-                "tests": {"quic_server_test_max": {"description": "QUIC server test"}}
-            },
-            "env": {},
-            "parameters": {"tests_dir": {"value": "tests/"}},
-        }
-
-        # Set the implementation in the service config
-        self.service_config.implementation = self.implementation_config
-
-        # Set service name for tests
-        self.service_name = "ivy_server"
-
-    def tearDown(self):
-        """Clean up after the test."""
-        shutil.rmtree(self.test_dir)
-
-    def test_entrypoint_script_generation(self):
-        """
-        Test that the entrypoint script is correctly generated with the update_ivy_wrapper function.
-
-        This test simulates the full process of command generation and entrypoint script rendering
-        to ensure that the update_ivy_wrapper function is properly included in the script.
-        """
-        # Create a PantherIvyServiceManager instance
-        self.logger.info("Creating PantherIvyServiceManager instance...")
-        service_manager = PantherIvyServiceManager(
-            self.service_config, "testers", self.protocol_config, self.service_name
-        )
-
-        # Set _plugin_dir attribute for testing
-        plugin_dir = os.path.abspath(
-            os.path.join(os.path.dirname(__file__), "../../panther/plugins")
-        )
-        service_manager._plugin_dir = plugin_dir
-
-        # Initialize commands
-        self.logger.info("Initializing commands...")
-        service_manager.initialize_commands()
-
-        # Call the update_ivy_tool method to set up the function
-        self.logger.info("Calling update_ivy_tool...")
-        commands = service_manager.update_ivy_tool()
-        self.logger.info(f"Got {len(commands)} commands from update_ivy_tool")
-
-        # Get structured commands
-        structured_commands = service_manager.get_structured_commands()
-        self.logger.info("Structured commands:")
-        for phase, cmds in structured_commands.items():
-            self.logger.info(f"  {phase}: {len(cmds)} commands")
-            functions = [
-                cmd for cmd in cmds if cmd.get("is_function_definition", False)
-            ]
-            calls = [
-                cmd for cmd in cmds if not cmd.get("is_function_definition", False)
-            ]
-            self.logger.info(f"    Functions: {len(functions)}, Calls: {len(calls)}")
-
-        # Generate the entrypoint script directly
-        template_path = os.path.abspath(
-            os.path.join(
-                os.path.dirname(__file__),
-                "../../panther/plugins/environments/network_environment/docker_compose/templates",
-            )
-        )
-
-        # If the template directory exists, use it
-        if os.path.exists(template_path) and os.path.exists(
-            os.path.join(template_path, "entrypoint_enhanced.sh.jinja")
-        ):
-            self.logger.info(f"Using template from: {template_path}")
-
-            # Import Jinja2 environment
-            from jinja2 import Environment, FileSystemLoader
-
-            env = Environment(loader=FileSystemLoader(template_path))
-
-            try:
-                template = env.get_template("entrypoint_enhanced.sh.jinja")
-                self.logger.info("Loaded template from templates directory")
-            except Exception as e:
-                self.logger.error(f"Failed to load template: {e}")
-                self.fail(f"Failed to load template: {e}")
-        else:
-            # Create a minimal template for testing
-            self.logger.info("Creating minimal test template")
-            from jinja2 import Template
-
-            template = Template(
-                """#!/bin/bash
-# Integration test template
-# Pre-compile phase
-{% for cmd in pre_compile_commands %}
-{% if cmd.get('is_function_definition', False) %}
-# Function definition: {{ cmd.get('description', '') }}
-{{ cmd.get('command', '') }}
-{% else %}
-# Command: {{ cmd.get('description', '') }}
-{{ cmd.get('command', '') }}
-{% endif %}
-{% endfor %}
-
-# Compile phase
-{% for cmd in compile_commands %}
-{% if cmd.get('is_function_definition', False) %}
-# Function definition: {{ cmd.get('description', '') }}
-{{ cmd.get('command', '') }}
-{% else %}
-# Command: {{ cmd.get('description', '') }}
-{{ cmd.get('command', '') }}
-{% endif %}
-{% endfor %}
-"""
-            )
-
-        # Render the template
-        self.logger.info("Rendering template...")
-        rendered = template.render(
-            service_name=service_manager.service_name,
-            pre_compile_commands=structured_commands.get("pre_compile", []),
-            compile_commands=structured_commands.get("compile", []),
-            post_compile_commands=structured_commands.get("post_compile", []),
-            pre_run_commands=structured_commands.get("pre_run", []),
-            run_commands=structured_commands.get("run", []),
-            post_run_commands=structured_commands.get("post_run", []),
-        )
-
-        # Write the rendered content to a file
-        entrypoint_path = os.path.join(
-            self.test_dir, f"entrypoint_{service_manager.service_name}.sh"
-        )
-        with open(entrypoint_path, "w") as f:
-            f.write(rendered)
-
-        # Check the generated script
-        self.logger.info(f"Generated entrypoint script at: {entrypoint_path}")
-        self.assertTrue(
-            os.path.exists(entrypoint_path), "Entrypoint script should exist"
-        )
-
-        # Read the script content
-        with open(entrypoint_path) as f:
-            content = f.read()
-
-        # Check for key function definitions
-        self.logger.info("Checking for key function definitions...")
-        self.assertIn(
-            "update_ivy_tool()", content, "Missing update_ivy_tool function definition"
-        )
-        self.assertIn(
-            "update_ivy_wrapper()",
-            content,
-            "Missing update_ivy_wrapper function definition",
-        )
-
-        # Check for function calls
-        self.logger.info("Checking for function calls...")
-        lines = content.splitlines()
-        call_lines = [
-            line
-            for line in lines
-            if not line.startswith("#") and "update_ivy_wrapper" in line
-        ]
-        self.assertTrue(any(call_lines), "No update_ivy_wrapper function call found")
-
-        # Success!
-        self.logger.info(
-            "All checks passed - entrypoint script correctly includes update_ivy_wrapper function"
-        )
+@pytest.fixture(autouse=True)
+def fresh_event_manager():
+    """Leave no environment subscribed to the process-wide event manager."""
+    EventManager.reset_instance()
+    yield
+    EventManager.reset_instance()
 
 
-if __name__ == "__main__":
-    unittest.main()
+def write_entrypoint(folder, installed_ivy):
+    """Write the entrypoint script of the example's Ivy tester.
+
+    Args:
+        folder: An empty folder for the environment's output.
+        installed_ivy: The folder that stands for the image's installed Ivy.
+
+    Returns:
+        The path of the script.
+    """
+    settings, experiment = ConfigurationManager().load_full_config(str(EXAMPLE))
+    config = experiment.tests[0].services[SERVICE]
+    events = EventManager()
+    plugins = PluginManager(event_manager=events, global_config=settings)
+    tester = plugins.create_service_manager(
+        protocol=config.protocol,
+        implementation=config.implementation,
+        implementation_dir=TESTER_DIR,
+        service_config_to_test=config,
+        event_manager=events,
+    )
+    tester.initialize_commands()
+    tester.environments["PYTHON_IVY_DIR"] = str(installed_ivy)
+    compose = DockerComposeEnvironment(
+        env_config_to_test=DockerComposeConfig(),
+        output_dir=str(folder),
+        env_type="network_environment",
+        env_sub_type="docker_compose",
+        event_manager=events,
+    )
+    compose.services_managers = [
+        tester,
+        SimpleNamespace(service_name="picoquic_server"),
+    ]
+    compose.initialize(None, folder, events, None)
+    script = folder / "entrypoint.sh"
+    compose.generate_entrypoint_with_structured_args(
+        tester,
+        {"output_dir": str(folder), "log_dir": str(folder / "logs")},
+        "run_timestamp",
+        script,
+        folder / "entrypoint_template.sh",
+    )
+    return script
+
+
+def test_the_compiler_starts_on_an_updated_ivy(tmp_path):
+    """Ivy, the picotls headers and the QUIC model are in place for the compile."""
+    ivy, opt, app, programs = (
+        tmp_path / name for name in ("installed", "opt", "app", "programs")
+    )
+    model = opt / "panther_ivy" / "protocol-testing" / "quic"
+    for path in (
+        opt / "picotls" / "libpicotls-core.a",
+        opt / "picotls" / "include" / "picotls.h",
+        opt / "picotls" / "include" / "picotls" / "minicrypto.h",
+        opt / "panther_ivy" / "ivy" / "include" / "1.7" / "collections.ivy",
+        opt / "panther_ivy" / "ivy" / "lib" / "libz3.so",
+        model / "quic_utils" / "quic_ser_deser.h",
+        model / "quic_stack" / "quic_frame.ivy",
+        model / "quic_tests" / "server_tests" / f"{TEST}.ivy",
+        ivy / "ivy" / "include" / "1.7" / "order.ivy",
+        app / "coordination" / ".cleanup_done",
+        app / "logs" / "kept",
+        tmp_path / ".bashrc",
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(path.name)
+    (tmp_path / ".bashrc").write_text("")
+    (app / "coordination" / "picoquic_server_ip.txt").write_text("10.0.0.9\n")
+    programs.mkdir()
+    for name, body in STAND_INS.items():
+        (programs / name).write_text(f"#!/bin/sh\n{body}\n")
+        (programs / name).chmod(0o755)
+    (tmp_path / "render").mkdir()
+    script = write_entrypoint(tmp_path / "render", ivy)
+    script.write_text(
+        script.read_text().replace("/app/", f"{app}/").replace("/opt/", f"{opt}/")
+    )
+
+    ran = subprocess.run(
+        ["/bin/bash", str(script)],
+        cwd=tmp_path,
+        env={
+            "PATH": f"{programs}:/usr/bin:/bin:/usr/sbin:/sbin",
+            "HOME": str(tmp_path),
+            "NOTE": str(tmp_path / "note"),
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=120,
+    )
+
+    assert (tmp_path / "note").exists(), ran.stdout[-2000:]
+    assert set((tmp_path / "note").read_text().split()) == {
+        "./installed",
+        "./ivy/include/picotls.h",
+        "./ivy/include/picotls/minicrypto.h",
+        "./ivy/lib/libpicotls-core.a",
+        "./ivy/include/1.7/order.ivy",
+        "./ivy/include/1.7/collections.ivy",
+        "./ivy/include/1.7/quic_frame.ivy",
+        "./ivy/include/1.7/quic_ser_deser.h",
+        f"./ivy/include/1.7/{TEST}.ivy",
+    }
+    assert (ivy / "installed").read_text().startswith(f"{opt}/panther_ivy: ")
+    assert "pip install ." in (ivy / "installed").read_text()
+    assert ran.returncode == 0, ran.stdout[-2000:]
+    assert "the tester ran\n" in (app / "logs" / "stdout.log").read_text()

@@ -1,29 +1,71 @@
 #!/usr/bin/env python3
-"""
-Interactive Environment Plugin Tutorial for PANTHER
+"""Interactive Environment Plugin Tutorial for PANTHER.
 
 This tutorial guides you through creating environment plugins for PANTHER,
-including both network and execution environment types.
+including both network and execution environment types. Its menus and
+``--create`` write the plugin that ``panther create plugin environment``
+writes: ``plugin_creator.create_plugin`` renders its importable, registered
+base file into the folder plugin discovery scans.
 
 Author: PANTHER Development Team
 License: MIT
 """
 
+import ast
 import os
+import shlex
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+
+from panther.plugins.core.plugin_discovery import is_skipped_plugin_folder
+from panther.tools.plugins import plugin_creator
+
+#: The files the integration step writes into its ``integration_example`` folder.
+INTEGRATION_EXAMPLE_FILES = (
+    "communication_example.py",
+    "multi_environment_example.yaml",
+)
 
 
 class EnvironmentPluginTutorial:
     """Interactive tutorial for creating PANTHER environment plugins."""
 
-    def __init__(self):
-        self.tutorial_dir = Path(__file__).parent
-        self.plugins_dir = self.tutorial_dir.parent.parent
+    def __init__(self, output_dir=None):
+        """Keep the folder that receives the tutorial's plugins and examples.
 
-    def run(self):
-        """Run the interactive tutorial."""
+        Args:
+            output_dir: The folder that receives a new plugin's folder and the
+                integration step's ``integration_example`` folder. When None,
+                a plugin is written where ``panther create plugin environment``
+                writes it, ``get_plugin_root()/environments/<kind>/<name>``,
+                and the examples go beside the kind folders, into
+                ``get_plugin_root()/environments/integration_example``.
+        """
+        # Absolute: a README names its folder, and is read from any other one
+        self.output_dir = Path(output_dir).absolute() if output_dir else None
+
+    def run(self, args=None):
+        """Run the interactive tutorial, or create a plugin directly.
+
+        Args:
+            args: Parsed arguments; ``create`` names a plugin to create
+                directly, as the ``kind``.
+
+        Returns:
+            int: 0 when the tutorial ends or the plugin is created, 1 when
+            the plugin is not created or a file cannot be written.
+        """
+        try:
+            if args and args.create:
+                return 0 if self.create_new_plugin(args.create, args.kind) else 1
+            self.run_menu()
+        except OSError as e:
+            print(f"\n❌ Tutorial error: {e}")
+            return 1
+        return 0
+
+    def run_menu(self):
+        """Show the menu and run what is chosen, until the user exits."""
         self.display_header()
 
         # Tutorial menu
@@ -90,32 +132,7 @@ class EnvironmentPluginTutorial:
             "Brief description of the environment",
         )
 
-        # Network configuration
-        print("\n🔧 Network Configuration:")
-        supports_containers = self.get_yes_no(
-            "Does this environment support containers?", True
-        )
-        supports_scaling = self.get_yes_no(
-            "Does this environment support scaling?", False
-        )
-        requires_root = self.get_yes_no(
-            "Does this environment require root privileges?", False
-        )
-
-        # Generate the plugin
-        plugin_dir = self.tutorial_dir / f"{plugin_name}_generated"
-        self.create_network_environment_plugin(
-            plugin_dir,
-            plugin_name,
-            plugin_description,
-            supports_containers,
-            supports_scaling,
-            requires_root,
-        )
-
-        print(f"\n✅ Network environment plugin '{plugin_name}' generated!")
-        print(f"📁 Location: {plugin_dir}")
-        self.show_next_steps(plugin_dir)
+        self._generate_plugin(plugin_name, plugin_description, "network_environment")
 
     def execution_environment_tutorial(self):
         """Tutorial for execution environment plugins."""
@@ -136,814 +153,74 @@ class EnvironmentPluginTutorial:
             "Brief description of the execution environment",
         )
 
-        # Tool configuration
-        print("\n🔧 Tool Configuration:")
-        tool_command = self.get_input(
-            "Enter the main tool command",
-            "my_tool",
-            "Command to run (e.g., 'valgrind', 'perf', 'strace')",
+        self._generate_plugin(plugin_name, plugin_description, "execution_environment")
+
+    def _generate_plugin(self, name: str, description: str, kind: str) -> bool:
+        """Write a plugin of a kind with the plugin creator, then its README.
+
+        Args:
+            name: The plugin's name.
+            description: The plugin's description, for its README.
+            kind: network_environment or execution_environment.
+
+        Returns:
+            bool: True if the plugin was written, False if the plugin creator
+            refused or failed.
+        """
+        if not plugin_creator.create_plugin(
+            "environment", name, kind=kind, output_dir=self.output_dir
+        ):
+            return False
+        plugin_dir = plugin_creator.get_plugin_destination(
+            "environment", name, kind=kind, output_dir=self.output_dir
+        )
+        self._create_environment_readme(
+            plugin_dir, name, description, kind.split("_")[0]
         )
 
-        generates_reports = self.get_yes_no(
-            "Does this tool generate report files?", True
-        )
-        requires_symbols = self.get_yes_no(
-            "Does this tool require debug symbols?", False
-        )
-        is_profiler = self.get_yes_no("Is this a performance profiling tool?", False)
-
-        # Generate the plugin
-        plugin_dir = self.tutorial_dir / f"{plugin_name}_generated"
-        self.create_execution_environment_plugin(
-            plugin_dir,
-            plugin_name,
-            plugin_description,
-            tool_command,
-            generates_reports,
-            requires_symbols,
-            is_profiler,
-        )
-
-        print(f"\n✅ Execution environment plugin '{plugin_name}' generated!")
+        print(f"\n✅ {kind.replace('_', ' ').capitalize()} plugin '{name}' generated!")
         print(f"📁 Location: {plugin_dir}")
         self.show_next_steps(plugin_dir)
+        return True
 
-    def create_network_environment_plugin(
-        self,
-        plugin_dir: Path,
-        name: str,
-        description: str,
-        supports_containers: bool,
-        supports_scaling: bool,
-        requires_root: bool,
-    ):
-        """Generate a complete network environment plugin."""
-        plugin_dir.mkdir(exist_ok=True)
+    @staticmethod
+    def _read_plugin_class(plugin_dir: Path, name: str):
+        """Read the class the plugin creator wrote into ``<name>.py``.
 
-        # Main implementation
-        implementation_content = f'''"""
-{description}
+        Without Jinja2 the creator copies its template as it is and writes no
+        ``<name>.py``; then, as when the file defines no class, the class
+        name is the one the creator gives (``get_plugin_class_name``).
 
-This network environment plugin provides custom networking capabilities
-for PANTHER testing scenarios.
-"""
+        Args:
+            plugin_dir: The plugin's folder.
+            name: The plugin's name.
 
-import logging
-from pathlib import Path
-import subprocess
-import json
-
-from panther.plugins.environments.network_environment.network_environment_interface import INetworkEnvironment
-from panther.plugins.environments.network_environment.base_network_environment import BaseNetworkEnvironment
-from panther.config.core.models.environment import EnvironmentConfig
-
-class {name.title().replace("_", "")}NetworkEnvironment(INetworkEnvironment):
-    """
-
-    {description}
-
-    Features:
-    - Container support: {supports_containers}
-    - Scaling support: {supports_scaling}
-    - Root required: {requires_root}
-    """
-
-    def __init__(self, config: EnvironmentConfig, output_dir: Path, **kwargs):
-        super().__init__(config, output_dir, **kwargs)
-        self.logger = logging.getLogger(self.__class__.__name__)
-        self.network_name = f"panther_{name}_{{config.name}}"
-        self.containers: List[str] = []
-
-    def setup(self) -> None:
-        """Set up the network environment."""
-        self.logger.info(f"Setting up {name} network environment")
-
-        try:
-            # Create network infrastructure
-            self._create_network()
-
-            # Configure network policies
-            self._configure_network_policies()
-
-            # Setup monitoring if needed
-            self._setup_monitoring()
-
-            self.logger.info("Network environment setup completed successfully")
-
-        except Exception as e:
-            self.logger.error(f"Failed to setup network environment: {{e}}")
-            raise
-
-    def teardown(self) -> None:
-        """Clean up the network environment."""
-        self.logger.info(f"Tearing down {name} network environment")
-
-        try:
-            # Stop all containers
-            for container in self.containers:
-                self._stop_container(container)
-
-            # Remove network
-            self._remove_network()
-
-            # Cleanup monitoring
-            self._cleanup_monitoring()
-
-            self.logger.info("Network environment teardown completed")
-
-        except Exception as e:
-            self.logger.error(f"Failed to teardown network environment: {{e}}")
-
-    def deploy_service(self, service_name: str, service_config: Dict[str, Any]) -> Dict[str, Any]:
-        """Deploy a service in the network environment."""
-        self.logger.info(f"Deploying service {{service_name}}")
-
-        container_config = {{
-            "name": f"{{self.network_name}}_{{service_name}}",
-            "image": service_config.get("image", "ubuntu:latest"),
-            "network": self.network_name,
-            "environment": service_config.get("environment", {{}}),
-            "ports": service_config.get("ports", []),
-            "volumes": service_config.get("volumes", [])
-        }}
-
-        # Deploy container
-        container_id = self._deploy_container(container_config)
-        self.containers.append(container_id)
-
-        # Get network information
-        network_info = self._get_container_network_info(container_id)
-
-        return {{
-            "container_id": container_id,
-            "ip_address": network_info.get("ip_address"),
-            "hostname": network_info.get("hostname"),
-            "network_name": self.network_name,
-            "ports": network_info.get("ports", [])
-        }}
-
-    def get_network_info(self) -> Dict[str, Any]:
-        """Get network environment information."""
-        return {{
-            "network_name": self.network_name,
-            "network_type": "{name}",
-            "containers": len(self.containers),
-            "supports_containers": {supports_containers},
-            "supports_scaling": {supports_scaling},
-            "requires_root": {requires_root},
-            "status": "active" if self.containers else "inactive"
-        }}
-
-    def _create_network(self) -> None:
-        """Create the network infrastructure."""
-        # Implementation depends on specific network type
-        self.logger.debug(f"Creating network: {{self.network_name}}")
-
-        # Example: Create custom network
-        # cmd = ["docker", "network", "create", "--driver", "bridge", self.network_name]
-        # subprocess.run(cmd, check=True, capture_output=True)
-
-    def _configure_network_policies(self) -> None:
-        """Configure network policies and rules."""
-        self.logger.debug("Configuring network policies")
-
-        # Add network configuration here
-        # - Firewall rules
-        # - Traffic shaping
-        # - Isolation policies
-
-    def _setup_monitoring(self) -> None:
-        """Setup network monitoring."""
-        if self.config.monitoring_enabled:
-            self.logger.debug("Setting up network monitoring")
-            # Setup packet capture, metrics collection, etc.
-
-    def _stop_container(self, container_id: str) -> None:
-        """Stop a container."""
-        # Implementation for stopping containers
-        pass
-
-    def _remove_network(self) -> None:
-        """Remove the network."""
-        # Implementation for network cleanup
-        pass
-
-    def _cleanup_monitoring(self) -> None:
-        """Cleanup monitoring resources."""
-        # Implementation for monitoring cleanup
-        pass
-
-    def _deploy_container(self, config: Dict[str, Any]) -> str:
-        """Deploy a container with the given configuration."""
-        # Implementation for container deployment
-        return f"container_{{config['name']}}"
-
-    def _get_container_network_info(self, container_id: str) -> Dict[str, Any]:
-        """Get network information for a container."""
-        # Implementation for getting container network info
-        return {{
-            "ip_address": "192.168.1.100",
-            "hostname": f"{name}-host",
-            "ports": []
-        }}
-'''
-
-        (plugin_dir / "__init__.py").write_text(
-            f"from .{name} import {name.title().replace('_', '')}NetworkEnvironment"
+        Returns:
+            tuple: The class's name, and each of its methods but the
+            constructor with the first line of its docstring; None for the
+            methods when there is no class to read.
+        """
+        base_file = plugin_dir / f"{name}.py"
+        classes = (
+            [
+                node
+                for node in ast.parse(base_file.read_text()).body
+                if isinstance(node, ast.ClassDef)
+            ]
+            if base_file.is_file()
+            else []
         )
-        (plugin_dir / f"{name}.py").write_text(implementation_content)
-
-        # Configuration schema
-        config_schema = f'''"""
-Configuration schema for {name} network environment plugin.
-"""
-
-from dataclasses import dataclass, field
-
-from panther.config.core.models.environment import EnvironmentConfig
-
-@dataclass
-class {name.title().replace("_", "")}Config(EnvironmentConfig):
-    """
-
-from typing import OptionalConfiguration for {name} network environment."""
-
-    # Network settings
-    network_driver: str = "bridge"
-    subnet: Optional[str] = None
-    gateway: Optional[str] = None
-
-    # Container settings
-    default_image: str = "ubuntu:latest"
-    container_limits: Dict[str, Any] = field(default_factory=lambda: {{
-        "memory": "512m",
-        "cpu": "1.0"
-    }})
-
-    # Environment-specific settings
-    {"requires_root: bool = True" if requires_root else "requires_root: bool = False"}
-    {"supports_scaling: bool = True" if supports_scaling else "supports_scaling: bool = False"}
-
-    # Monitoring settings
-    monitoring_enabled: bool = False
-    capture_packets: bool = False
-    metrics_interval: int = 30
-
-    # Custom settings for {name}
-    custom_options: Dict[str, Any] = field(default_factory=dict)
-
-    def validate(self) -> None:
-        """Validate the configuration."""
-        super().validate()
-
-        if self.subnet and not self._is_valid_subnet(self.subnet):
-            raise ValueError(f"Invalid subnet format: {{self.subnet}}")
-
-        if self.container_limits.get("memory"):
-            memory = self.container_limits["memory"]
-            if not isinstance(memory, str) or not memory.endswith(('m', 'g', 'M', 'G')):
-                raise ValueError(f"Invalid memory format: {{memory}}")
-
-    def _is_valid_subnet(self, subnet: str) -> bool:
-        """Validate subnet format."""
-        # Basic subnet validation
-        try:
-            import ipaddress
-            ipaddress.IPv4Network(subnet, strict=False)
-            return True
-        except (ValueError, ipaddress.AddressValueError):
-            return False
-'''
-
-        (plugin_dir / "config_schema.py").write_text(config_schema)
-
-        # Default configuration
-        default_config = f"""# Default configuration for {name} network environment
-name: "{name}"
-type: "network_environment"
-plugin_class: "{name.title().replace("_", "")}NetworkEnvironment"
-
-# Network configuration
-network_driver: "bridge"
-subnet: null
-gateway: null
-
-# Container defaults
-default_image: "ubuntu:latest"
-container_limits:
-  memory: "512m"
-  cpu: "1.0"
-
-# Plugin-specific settings
-requires_root: {str(requires_root).lower()}
-supports_scaling: {str(supports_scaling).lower()}
-
-# Monitoring
-monitoring_enabled: false
-capture_packets: false
-metrics_interval: 30
-
-# Custom options
-custom_options: {{}}
-"""
-
-        (plugin_dir / "config.yaml").write_text(default_config)
-
-        # Dockerfile
-        dockerfile_content = f"""FROM ubuntu:22.04
-
-# Install dependencies for {name}
-RUN apt-get update && apt-get install -y \\
-    python3 \\
-    python3-pip \\
-    iproute2 \\
-    iptables \\
-    {"docker.io" if supports_containers else ""} \\
-    && rm -rf /var/lib/apt/lists/*
-
-# Install Python dependencies
-COPY requirements.txt /tmp/
-RUN pip3 install -r /tmp/requirements.txt
-
-# Copy plugin files
-COPY . /plugin/
-WORKDIR /plugin
-
-# Set execution permissions
-{"RUN chmod +x /plugin/setup.sh" if requires_root else ""}
-
-ENTRYPOINT ["python3", "-m", "{name}"]
-"""
-
-        (plugin_dir / "Dockerfile").write_text(dockerfile_content)
-
-        # Requirements
-        requirements = """panther-framework>=0.1.0
-pyyaml>=6.0
-"""
-
-        (plugin_dir / "requirements.txt").write_text(requirements)
-
-        # README
-        self._create_environment_readme(
-            plugin_dir,
-            name,
-            description,
-            "network",
-            {
-                "supports_containers": supports_containers,
-                "supports_scaling": supports_scaling,
-                "requires_root": requires_root,
-            },
-        )
-
-    def create_execution_environment_plugin(
-        self,
-        plugin_dir: Path,
-        name: str,
-        description: str,
-        tool_command: str,
-        generates_reports: bool,
-        requires_symbols: bool,
-        is_profiler: bool,
-    ):
-        """Generate a complete execution environment plugin."""
-        plugin_dir.mkdir(exist_ok=True)
-
-        # Build conditional code sections
-        symbol_setup = ""
-        if requires_symbols:
-            symbol_setup = """
-            # Setup symbol resolution
-            if self.config.debug_symbols:
-                self._setup_symbol_resolution()"""
-
-        reports_generation = ""
-        if generates_reports:
-            reports_generation = """
-            # Generate reports
-            self._generate_reports(result)"""
-
-        reports_finalization = ""
-        if generates_reports:
-            reports_finalization = """
-            # Finalize reports
-            self._finalize_reports()"""
-
-        profiling_metrics = ""
-        reports_summaries = ""
-        if is_profiler:
-            profiling_metrics = """
-        # Add profiling metrics
-        if hasattr(self, '_profiling_metrics'):
-            results['profiling_metrics'] = self._profiling_metrics"""
-
-        if generates_reports:
-            reports_summaries = """
-        # Add report summaries
-        if hasattr(self, '_report_summaries'):
-            results['report_summaries'] = self._report_summaries"""
-
-        # Additional methods for specific features
-        additional_methods = ""
-
-        if generates_reports:
-            additional_methods += '''
-    def _generate_reports(self, result: subprocess.CompletedProcess) -> None:
-        """Generate analysis reports."""
-        self.logger.debug('Generating analysis reports')
-
-        # Parse tool output and generate structured reports
-        report_data = {
-            'timestamp': time.time(),
-            'exit_code': result.returncode,
-            'stdout': result.stdout,
-            'stderr': result.stderr,
-            'tool': self.tool_command
-        }
-
-        # Save JSON report
-        report_file = self.reports_dir / 'analysis_report.json'
-        with open(report_file, 'w') as f:
-            json.dump(report_data, f, indent=2)
-
-    def _finalize_reports(self) -> None:
-        """Finalize all generated reports."""
-        self.logger.info('Finalizing reports')
-        # Aggregate reports, create summaries, etc.
-        pass'''
-
-        if requires_symbols:
-            additional_methods += '''
-    def _setup_symbol_resolution(self) -> None:
-        """Setup debug symbol resolution."""
-        self.logger.debug('Setting up debug symbol resolution')
-        # Configure symbol paths, debug info, etc.
-        if hasattr(self.config, 'debug_symbols_path') and self.config.debug_symbols_path:
-            import os
-            env = os.environ.copy()
-            env['DEBUG_SYMBOLS_PATH'] = self.config.debug_symbols_path
-        pass'''
-
-        if is_profiler:
-            additional_methods += '''
-    def _configure_profiling(self) -> None:
-        """Configure profiling options."""
-        self.logger.debug('Configuring profiling settings')
-        # Setup profiling-specific configuration
-        self._profiling_metrics = {}
-        pass'''
-
-        # Main implementation
-        implementation_content = f'''"""
-{description}
-
-This execution environment plugin provides {tool_command}-based analysis
-for PANTHER testing scenarios.
-"""
-
-import logging
-import subprocess
-import shutil
-import os
-from pathlib import Path
-import json
-import time
-
-from panther.plugins.environments.execution_environment.execution_environment_interface import IExecutionEnvironment
-from panther.config.core.models.environment import EnvironmentConfig
-
-class {name.title().replace("_", "")}ExecutionEnvironment(IExecutionEnvironment):
-    """
-
-    {description}
-
-    Tool: {tool_command}
-    Features:
-    - Report generation: {generates_reports}
-    - Debug symbols: {requires_symbols}
-    - Profiling: {is_profiler}
-    """
-
-    def __init__(self, config: EnvironmentConfig, output_dir: Path, **kwargs):
-        super().__init__(config, output_dir, **kwargs)
-        self.logger = logging.getLogger(self.__class__.__name__)
-        self.tool_command = "{tool_command}"
-        self.reports_dir = output_dir / "reports" / "{name}"
-        self.reports_dir.mkdir(parents=True, exist_ok=True)
-
-    def setup(self) -> None:
-        """Set up the execution environment."""
-        self.logger.info(f"Setting up {name} execution environment")
-
-        try:
-            # Check tool availability
-            if not self._check_tool_availability():
-                raise RuntimeError(f"Tool {{self.tool_command}} not available")
-
-            # Setup output directories
-            self._setup_output_directories()
-
-            # Configure tool settings
-            self._configure_tool(){symbol_setup}
-
-            self.logger.info("Execution environment setup completed")
-
-        except Exception as e:
-            self.logger.error(f"Failed to setup execution environment: {{e}}")
-            raise
-
-    def execute_with_environment(self, command: List[str], **kwargs) -> subprocess.CompletedProcess:
-        """Execute a command with the execution environment."""
-        self.logger.info(f"Executing command with {name}: {{' '.join(command)}}")
-
-        # Build the execution command
-        execution_cmd = self._build_execution_command(command)
-
-        # Set environment variables
-        env = self._get_environment_variables()
-
-        try:
-            # Execute the command
-            start_time = time.time()
-            result = subprocess.run(
-                execution_cmd,
-                env=env,
-                capture_output=True,
-                text=True,
-                **kwargs
-            )
-            execution_time = time.time() - start_time
-
-            # Process results
-            self._process_execution_results(result, execution_time){reports_generation}
-
-            self.logger.info(f"Command execution completed in {{execution_time:.2f}}s")
-            return result
-
-        except Exception as e:
-            self.logger.error(f"Command execution failed: {{e}}")
-            raise
-
-    def teardown(self) -> None:
-        """Clean up the execution environment."""
-        self.logger.info(f"Tearing down {name} execution environment")
-
-        try:{reports_finalization}
-
-            # Cleanup temporary files
-            self._cleanup_temp_files()
-
-            # Archive results
-            self._archive_results()
-
-            self.logger.info("Execution environment teardown completed")
-
-        except Exception as e:
-            self.logger.error(f"Failed to teardown execution environment: {{e}}")
-
-    def get_results(self) -> Dict[str, Any]:
-        """Get execution results and metrics."""
-        results = {{
-            "tool": self.tool_command,
-            "environment": "{name}",
-            "reports_directory": str(self.reports_dir),
-            "generates_reports": {generates_reports},
-            "requires_symbols": {requires_symbols},
-            "is_profiler": {is_profiler},
-        }}{profiling_metrics}{reports_summaries}
-
-        return results
-
-    def _check_tool_availability(self) -> bool:
-        """Check if the tool is available on the system."""
-        return shutil.which(self.tool_command) is not None
-
-    def _setup_output_directories(self) -> None:
-        """Setup output directories for reports and logs."""
-        directories = ["logs", "tmp"]
-        {"if True:" if generates_reports else ""}
-        {"    directories.extend(['reports', 'profiles'])" if generates_reports else ""}
-
-        for directory in directories:
-            (self.reports_dir / directory).mkdir(exist_ok=True)
-
-    def _configure_tool(self) -> None:
-        """Configure tool-specific settings."""
-        self.logger.debug(f"Configuring {{self.tool_command}} settings")
-
-        # Tool-specific configuration
-        {"# Configure profiling options" if is_profiler else ""}
-        {"if hasattr(self.config, 'profiling_options'):" if is_profiler else ""}
-        {"    self._configure_profiling()" if is_profiler else ""}
-
-    def _build_execution_command(self, command: List[str]) -> List[str]:
-        """Build the complete execution command with tool wrapper."""
-        base_cmd = [self.tool_command]
-
-        # Add tool-specific options
-        {"# Add profiling options" if is_profiler else ""}
-        {"if True:" if is_profiler else ""}
-        {"    base_cmd.extend(['--profile', '--output', str(self.reports_dir / 'profile.out')])" if is_profiler else ""}
-
-        {"# Add report output options" if generates_reports else ""}
-        {"if True:" if generates_reports else ""}
-        {"    base_cmd.extend(['--report', str(self.reports_dir / 'report.txt')])" if generates_reports else ""}
-
-        # Add the actual command
-        base_cmd.extend(command)
-
-        return base_cmd
-
-    def _get_environment_variables(self) -> Dict[str, str]:
-        """Get environment variables for execution."""
-        env = os.environ.copy()
-
-        # Add tool-specific environment variables
-        env.update({{
-            f"{name.upper()}_OUTPUT_DIR": str(self.reports_dir),
-            f"{name.upper()}_LOG_LEVEL": self.config.log_level or "INFO"
-        }})
-
-        {"# Add debug symbol paths" if requires_symbols else ""}
-        {"if self.config.debug_symbols:" if requires_symbols else ""}
-        {"    env['DEBUG_SYMBOLS_PATH'] = getattr(self.config, 'debug_symbols_path', '')" if requires_symbols else ""}
-
-        return env
-
-    def _process_execution_results(self, result: subprocess.CompletedProcess,
-                                 execution_time: float) -> None:
-        """Process the execution results."""
-        # Log execution metrics
-        self.logger.debug(f"Execution time: {{execution_time:.2f}}s")
-        self.logger.debug(f"Return code: {{result.returncode}}")
-
-        {"# Store profiling metrics" if is_profiler else ""}
-        {"if True:" if is_profiler else ""}
-        {"    self._profiling_metrics = {" if is_profiler else ""}
-        {"        'execution_time': execution_time," if is_profiler else ""}
-        {"        'return_code': result.returncode," if is_profiler else ""}
-        {"        'stdout_lines': len(result.stdout.splitlines())" if is_profiler else ""}
-        {"    }" if is_profiler else ""}
-
-        # Save logs
-        (self.reports_dir / "logs" / "stdout.log").write_text(result.stdout)
-        (self.reports_dir / "logs" / "stderr.log").write_text(result.stderr)
-
-    def _cleanup_temp_files(self) -> None:
-        """Cleanup temporary files."""
-        temp_dir = self.reports_dir / "tmp"
-        if temp_dir.exists():
-            shutil.rmtree(temp_dir)
-
-    def _archive_results(self) -> None:
-        """Archive execution results."""
-        # Implementation for result archiving
-        pass{additional_methods}
-'''
-
-        (plugin_dir / "__init__.py").write_text(
-            f"from .{name} import {name.title().replace('_', '')}ExecutionEnvironment"
-        )
-        (plugin_dir / f"{name}.py").write_text(implementation_content)
-
-        # Configuration schema
-        config_schema = f'''"""
-Configuration schema for {name} execution environment plugin.
-"""
-
-from dataclasses import dataclass, field
-
-from panther.config.core.models.environment import EnvironmentConfig
-
-@dataclass
-class {name.title().replace("_", "")}Config(EnvironmentConfig):
-    """
-
-from typing import OptionalConfiguration for {name} execution environment."""
-
-    # Tool configuration
-    tool_command: str = "{tool_command}"
-    tool_options: List[str] = field(default_factory=list)
-
-    # Output configuration
-    output_format: str = "text"
-    {"generate_reports: bool = True" if generates_reports else "generate_reports: bool = False"}
-
-    # Debugging configuration
-    {"debug_symbols: bool = True" if requires_symbols else "debug_symbols: bool = False"}
-    {"debug_symbols_path: Optional[str] = None" if requires_symbols else ""}
-
-    # Profiling configuration (if applicable)
-    {"profiling_mode: str = 'standard'" if is_profiler else ""}
-    {"profiling_frequency: int = 100" if is_profiler else ""}
-    {"profile_memory: bool = True" if is_profiler else ""}
-    {"profile_cpu: bool = True" if is_profiler else ""}
-
-    # Analysis options
-    detailed_analysis: bool = False
-    include_system_calls: bool = True
-    filter_noise: bool = True
-
-    # Custom options
-    custom_options: Dict[str, Any] = field(default_factory=dict)
-
-    def validate(self) -> None:
-        """Validate the configuration."""
-        super().validate()
-
-        if not self.tool_command:
-            raise ValueError("tool_command is required")
-
-        {"if self.debug_symbols and not self.debug_symbols_path:" if requires_symbols else ""}
-        {"    raise ValueError('debug_symbols_path required when debug_symbols is enabled')" if requires_symbols else ""}
-
-        {"if self.profiling_frequency <= 0:" if is_profiler else ""}
-        {"    raise ValueError('profiling_frequency must be positive')" if is_profiler else ""}
-'''
-
-        (plugin_dir / "config_schema.py").write_text(config_schema)
-
-        # Default configuration
-        default_config = f"""# Default configuration for {name} execution environment
-name: "{name}"
-type: "execution_environment"
-plugin_class: "{name.title().replace("_", "")}ExecutionEnvironment"
-
-# Tool settings
-tool_command: "{tool_command}"
-tool_options: []
-
-# Output settings
-output_format: "text"
-generate_reports: {str(generates_reports).lower()}
-
-# Debug settings
-{"debug_symbols: true" if requires_symbols else "debug_symbols: false"}
-{"debug_symbols_path: null" if requires_symbols else ""}
-
-# Analysis settings
-detailed_analysis: false
-include_system_calls: true
-filter_noise: true
-
-{"# Profiling settings (if applicable)" if is_profiler else ""}
-{"profiling_mode: 'standard'" if is_profiler else ""}
-{"profiling_frequency: 100" if is_profiler else ""}
-{"profile_memory: true" if is_profiler else ""}
-{"profile_cpu: true" if is_profiler else ""}
-
-# Custom options
-custom_options: {{}}
-"""
-
-        (plugin_dir / "config.yaml").write_text(default_config)
-
-        # Dockerfile
-        dockerfile_content = f"""FROM ubuntu:22.04
-
-# Install {tool_command} and dependencies
-RUN apt-get update && apt-get install -y \\
-    python3 \\
-    python3-pip \\
-    {tool_command} \\
-    {"binutils" if requires_symbols else ""} \\
-    {"gdb" if requires_symbols else ""} \\
-    && rm -rf /var/lib/apt/lists/*
-
-# Install Python dependencies
-COPY requirements.txt /tmp/
-RUN pip3 install -r /tmp/requirements.txt
-
-# Copy plugin files
-COPY . /plugin/
-WORKDIR /plugin
-
-ENTRYPOINT ["python3", "-m", "{name}"]
-"""
-
-        (plugin_dir / "Dockerfile").write_text(dockerfile_content)
-
-        # Requirements
-        requirements = """panther-framework>=0.1.0
-pyyaml>=6.0
-"""
-
-        (plugin_dir / "requirements.txt").write_text(requirements)
-
-        # README
-        self._create_environment_readme(
-            plugin_dir,
-            name,
-            description,
-            "execution",
-            {
-                "tool_command": tool_command,
-                "generates_reports": generates_reports,
-                "requires_symbols": requires_symbols,
-                "is_profiler": is_profiler,
-            },
-        )
+        if not classes:
+            # Both kinds of environment are named by one rule
+            kind = plugin_creator.PLUGIN_KINDS["environment"][0]
+            return plugin_creator.get_plugin_class_name(name, kind), None
+        class_node = classes[0]
+        methods = [
+            (node.name, (ast.get_docstring(node) or "").partition("\n")[0])
+            for node in class_node.body
+            if isinstance(node, ast.FunctionDef) and node.name != "__init__"
+        ]
+        return class_node.name, methods
 
     def _create_environment_readme(
         self,
@@ -951,322 +228,174 @@ pyyaml>=6.0
         name: str,
         description: str,
         env_type: str,
-        features: Dict[str, Any],
     ):
-        """Create a comprehensive README for the environment plugin."""
+        """Create a comprehensive README for the environment plugin.
 
+        The README describes the files the plugin creator wrote and the
+        class in the rendered ``<name>.py``, with its methods; without such a
+        class it says that the class has to be written. It says that
+        PANTHER registers the class with nothing to install only when there
+        is one and the plugin's folder is one plugin discovery scans.
+
+        Args:
+            plugin_dir: The plugin's folder, which receives ``README.md``.
+            name: The plugin's name.
+            description: The plugin's description.
+            env_type: network or execution.
+        """
+        kind = f"{env_type}_environment"
+        class_name, methods = self._read_plugin_class(plugin_dir, name)
+        quoted_dir = shlex.quote(str(plugin_dir))
+        scanned = plugin_creator.is_scanned_folder(plugin_dir.parent)
+        if scanned and methods is None:
+            registration = (
+                f"Plugin discovery scans `{plugin_dir.parent}`: once\n"
+                f"`{name}.py` holds the class, PANTHER registers it from there."
+            )
+        elif scanned:
+            registration = (
+                f"Plugin discovery scans `{plugin_dir.parent}`: PANTHER imports\n"
+                f"`{name}.py` from there and registers the class, so there is\n"
+                "nothing to install or build."
+            )
+        else:
+            registration = plugin_creator.unscanned_folder_message(
+                plugin_dir, "environment", kind
+            )
+        if methods is None:
+            overview = (
+                f"This **{env_type} environment plugin** for the PANTHER testing "
+                f"framework has\nno `{class_name}` class yet: write it in\n"
+                f"`{name}.py`, registered as `{kind}:{name}`."
+            )
+            class_file = ""
+            origin = ""
+            features = f"None until `{class_name}` is written.\n"
+            usage = (
+                f"Once `{class_name}` is written, a test that names the plugin, as\n"
+                "the next example does, builds it."
+            )
+            extending = (
+                f"write the\n`{class_name}` class in `{name}.py`, with the methods\n"
+                "PANTHER's environment interface asks for.\n"
+            )
+        else:
+            overview = (
+                f"The `{class_name}` class in `{name}.py` is this **{env_type} "
+                "environment\nplugin** for the PANTHER testing framework, registered "
+                f"as `{kind}:{name}`.\nIts methods are listed under Features. Each one "
+                "you have to write raises an\nerror that names it until you do."
+            )
+            class_file = (
+                f"- `{name}.py`: the `{class_name}` class, registered as "
+                f"`{kind}:{name}`\n"
+            )
+            origin = ", as the plugin creator wrote them"
+            features = f"`{class_name}` has these methods:\n\n" + "".join(
+                f"- `{method}`: {summary}\n" for method, summary in methods
+            )
+            called = (
+                " and calls its `initialize`, `setup_environment`, `run` and\n"
+                "`teardown_environment` methods, in that order."
+                if env_type == "network"
+                else ", and the test's network environment calls its\n"
+                "`setup_environment` method when it applies execution environments, "
+                "as\n`docker_compose` does. The test calls its "
+                "`teardown_environment` method at its\nend: PANTHER's default does "
+                "nothing, so override it to release what\n`setup_environment` set up."
+            )
+            usage = (
+                "A test that names the plugin, as the next example does, builds\n"
+                f"`{class_name}`{called}"
+            )
+            extending = (
+                f"edit `{name}.py`: write\nthe methods of `{class_name}` that raise "
+                "an error, listed under\nFeatures, and add the methods the "
+                "environment needs.\n"
+            )
         readme_content = f"""# {name.title().replace("_", " ")} Environment Plugin
 
 {description}
 
 ## Overview
 
-This is a **{env_type} environment plugin** for the PANTHER testing framework. It provides specialized execution capabilities for testing and analysis scenarios.
+{overview}
 
 ## Features
 
-"""
-
-        if env_type == "network":
-            readme_content += f"""- **Container Support**: {features["supports_containers"]}
-- **Scaling Support**: {features["supports_scaling"]}
-- **Root Privileges**: {features["requires_root"]}
-- **Network Isolation**: Custom network environments
-- **Service Deployment**: Automated container deployment
-- **Monitoring**: Network traffic analysis and monitoring
-"""
-        else:  # execution
-            readme_content += f"""- **Tool**: {features["tool_command"]}
-- **Report Generation**: {features["generates_reports"]}
-- **Debug Symbols**: {features["requires_symbols"]}
-- **Profiling**: {features["is_profiler"]}
-- **Analysis**: Detailed execution analysis
-- **Integration**: Seamless PANTHER integration
-"""
-
-        readme_content += """
+{features}
 ## Installation
 
 ### Prerequisites
 
-"""
+- Python 3.10+ with PANTHER
 
-        if env_type == "network":
-            readme_content += """- Docker Engine
-- Python 3.8+
-- Network administration privileges (if required)
-"""
-        else:
-            readme_content += f"""- {features["tool_command"]} tool
-- Python 3.8+
-{"- Debug symbols and GDB (for symbol resolution)" if features.get("requires_symbols") else ""}
-"""
-
-        readme_content += f"""
 ### Setup
 
-1. **Install the plugin**:
-   ```bash
-   # Copy to PANTHER plugins directory
-   cp -r {name} $PANTHER_HOME/plugins/environments/{env_type}_environment/
-   ```
+The plugin creator wrote the plugin into `{plugin_dir}`:
 
-2. **Install dependencies**:
-   ```bash
-   cd $PANTHER_HOME/plugins/environments/{env_type}_environment/{name}
-   pip install -r requirements.txt
-   ```
+- `__init__.py`: the plugin's package
+{class_file}
+The environment plugin tutorial added `README.md`, this file.
 
-3. **Build Docker image** (if needed):
-   ```bash
-   docker build -t panther-{name} .
-   ```
+{registration}
 
 ## Configuration
 
 ### Basic Configuration
 
 ```yaml
-# config.yaml
+# The plugin's name, kind and class{origin}
 name: "{name}"
-type: "{env_type}_environment"
-plugin_class: "{name.title().replace("_", "")}{"Network" if env_type == "network" else "Execution"}Environment"
-
-"""
-
-        if env_type == "network":
-            readme_content += """# Network settings
-network_driver: "bridge"
-subnet: "192.168.100.0/24"
-gateway: "192.168.100.1"
-
-# Container settings
-default_image: "ubuntu:latest"
-container_limits:
-  memory: "512m"
-  cpu: "1.0"
-
-# Monitoring
-monitoring_enabled: true
-capture_packets: false
-"""
-        else:
-            readme_content += f"""# Tool settings
-tool_command: "{features["tool_command"]}"
-tool_options: []
-
-# Output settings
-output_format: "text"
-generate_reports: {str(features["generates_reports"]).lower()}
-
-# Analysis settings
-detailed_analysis: true
-include_system_calls: true
-filter_noise: false
-"""
-
-        readme_content += """```
-
-### Advanced Configuration
-
-"""
-
-        if env_type == "network":
-            readme_content += """```yaml
-# Advanced network configuration
-custom_options:
-  isolation_level: "strict"
-  traffic_shaping:
-    enabled: true
-    bandwidth: "100Mbps"
-    latency: "10ms"
-
-  firewall_rules:
-    - "ACCEPT tcp port 80"
-    - "ACCEPT tcp port 443"
-    - "DROP all"
-
-  scaling:
-    auto_scale: true
-    min_instances: 1
-    max_instances: 10
-    scale_metric: "cpu_usage"
+type: "{kind}"
+plugin_class: "{class_name}"
 ```
-"""
-        else:
-            readme_content += f"""```yaml
-# Advanced execution configuration
-custom_options:
-  {"profiling:" if features.get("is_profiler") else ""}
-  {"  detailed_profiling: true" if features.get("is_profiler") else ""}
-  {"  profile_duration: 30" if features.get("is_profiler") else ""}
-  {"  sampling_rate: 1000" if features.get("is_profiler") else ""}
 
-  {"debugging:" if features.get("requires_symbols") else ""}
-  {"  symbol_resolution: true" if features.get("requires_symbols") else ""}
-  {"  debug_info_path: '/usr/lib/debug'" if features.get("requires_symbols") else ""}
-
-  {"reporting:" if features.get("generates_reports") else ""}
-  {"  detailed_reports: true" if features.get("generates_reports") else ""}
-  {"  report_formats: ['html', 'json', 'xml']" if features.get("generates_reports") else ""}
-  {"  include_graphs: true" if features.get("generates_reports") else ""}
-```
-"""
-
-        readme_content += f"""
 ## Usage Examples
 
 ### Basic Usage
 
-```python
-from panther.plugins.environments.{env_type}_environment.{name} import {name.title().replace("_", "")}{"Network" if env_type == "network" else "Execution"}Environment
-from panther.config.core.models.environment import EnvironmentConfig
-
-# Create configuration
-config = EnvironmentConfig(
-    name="{name}",
-    type="{env_type}_environment"
-)
-
-# Initialize environment
-env = {name.title().replace("_", "")}{"Network" if env_type == "network" else "Execution"}Environment(config, output_dir)
-
-# Setup environment
-env.setup()
-
-try:
-    """
-
-        if env_type == "network":
-            readme_content += """# Deploy services
-    service_info = env.deploy_service("test_service", {
-        "image": "nginx:latest",
-        "ports": ["80:80"],
-        "environment": {"ENV": "test"}
-    })
-
-    # Get network information
-    network_info = env.get_network_info()
-    print(f"Service deployed at: {service_info['ip_address']}")
-"""
-        else:
-            readme_content += """# Execute with environment
-    result = env.execute_with_environment([
-        "your_test_command",
-        "--option", "value"
-    ])
-
-    # Get results
-    results = env.get_results()
-    print(f"Execution completed: {results}")
-"""
-
-        readme_content += (
-            '''
-finally:
-    # Cleanup
-    env.teardown()
-```
+{usage}
 
 ### Integration with PANTHER
 
 ```yaml
 # experiment.yaml
-test_cases:
-  - name: "test_with_custom_environment"
-    environment:
-      type: "'''
-            + env_type
-            + '''_environment"
-      plugin: "'''
-            + name
-            + """"
-      config:
-        # Environment-specific configuration
-"""
-        )
-
-        if env_type == "network":
-            readme_content += """        network_driver: "bridge"
-        monitoring_enabled: true
-"""
-        else:
-            readme_content += f"""        tool_command: "{features["tool_command"]}"
-        generate_reports: true
-"""
-
-        readme_content += """
-    services:
-      - name: "test_service"
-        # Service configuration
-```
-
-## Output and Reports
-
+tests:
+  - name: "test_with_{name}"
 """
 
         if env_type == "network":
-            readme_content += """### Network Information
-
-The plugin provides detailed network information:
-
-```json
-{
-  "network_name": "panther_my_network_env_test",
-  "network_type": "my_network_env",
-  "containers": 3,
-  "supports_containers": true,
-  "supports_scaling": true,
-  "requires_root": false,
-  "status": "active"
-}
-```
-
-### Service Deployment Results
-
-```json
-{
-  "container_id": "container_abc123",
-  "ip_address": "192.168.100.10",
-  "hostname": "test-service-host",
-  "network_name": "panther_network",
-  "ports": ["80:8080", "443:8443"]
-}
-```
+            readme_content += f"""    # The test's network environment: this plugin
+    network_environment:
+      type: {name}
 """
         else:
-            readme_content += f"""### Execution Results
+            readme_content += f"""    network_environment:
+      type: docker_compose
+    # Execution environments: a list of entries, each naming its plugin by type
+    execution_environment:
+      - type: {name}
+"""
 
-The plugin provides comprehensive execution results:
-
-```json
-{{
-  "tool": "{features["tool_command"]}",
-  "environment": "{name}",
-  "reports_directory": "/path/to/reports",
-  "generates_reports": {str(features["generates_reports"]).lower()},
-  "requires_symbols": {str(features.get("requires_symbols", False)).lower()},
-  "is_profiler": {str(features.get("is_profiler", False)).lower()}
-}}
+        readme_content += """    services:
+      quic_server:
+        implementation: { name: picoquic, type: iut }
+        protocol: { name: quic, version: rfc9000, role: server }
+      quic_client:
+        implementation: { name: picoquic, type: iut }
+        protocol: { name: quic, version: rfc9000, role: client, target: quic_server }
 ```
-
-{"### Analysis Reports" if features.get("generates_reports") else ""}
-
-{"Generated reports include:" if features.get("generates_reports") else ""}
-{"- **Summary Report**: Overview of analysis results" if features.get("generates_reports") else ""}
-{"- **Detailed Analysis**: In-depth analysis data" if features.get("generates_reports") else ""}
-{"- **Logs**: Complete execution logs" if features.get("generates_reports") else ""}
-{"- **Metrics**: Performance and execution metrics" if features.get("generates_reports") else ""}
-
-{"### Profiling Data" if features.get("is_profiler") else ""}
-
-{"For profiling tools, additional data is available:" if features.get("is_profiler") else ""}
-{"- **CPU Profiles**: Detailed CPU usage analysis" if features.get("is_profiler") else ""}
-{"- **Memory Profiles**: Memory allocation and usage" if features.get("is_profiler") else ""}
-{"- **Performance Metrics**: Timing and performance data" if features.get("is_profiler") else ""}
 """
 
         readme_content += f"""
+## Output and Reports
+
+The plugin registers no output yet. A test collects an environment's outputs
+from its `collect_outputs` method, which returns the path of each output by its
+type, and its `get_output_metadata` method: write both in `{name}.py` to have
+yours collected.
+
 ## Troubleshooting
 
 ### Common Issues
@@ -1274,70 +403,20 @@ The plugin provides comprehensive execution results:
 1. **Plugin Not Found**:
    ```bash
    # Verify plugin location
-   ls $PANTHER_HOME/plugins/environments/{env_type}_environment/{name}/
+   ls {quoted_dir}
 
    # Check plugin registration
-   panther list-plugins --type {env_type}_environment
-   ```
-
-"""
-
-        if env_type == "network":
-            readme_content += """2. **Network Creation Failed**:
-   ```bash
-   # Check Docker daemon
-   docker version
-
-   # Verify network permissions
-   docker network ls
-
-   # Check for port conflicts
-   netstat -tulpn | grep <port>
-   ```
-
-3. **Container Deployment Issues**:
-   ```bash
-   # Check image availability
-   Union[docker images, grep]<image_name>
-
-   # Verify container logs
-   docker logs <container_id>
-
-   # Check network connectivity
-   docker network inspect <network_name>
+   panther plugins list --type {kind}
    ```
 """
-        else:
-            readme_content += f"""2. **Tool Not Available**:
+
+        if env_type == "execution":
+            readme_content += f"""
+2. **Execution Failures**:
    ```bash
-   # Check tool installation
-   which {features["tool_command"]}
-   {features["tool_command"]} --version
-
-   # Install if missing
-   sudo apt-get install {features["tool_command"]}
+   # Find the plugin's lines in the experiments' logs
+   grep {name} "${{PANTHER_OUTPUT_DIR:-outputs}}"/*/experiment.log
    ```
-
-3. **Execution Failures**:
-   ```bash
-   # Check permissions
-   ls -la /path/to/executable
-
-   # Verify dependencies
-   ldd /path/to/executable
-
-   # Check logs
-   cat $PANTHER_OUTPUT/reports/{name}/logs/stderr.log
-   ```
-
-{"4. **Symbol Resolution Issues**:" if features.get("requires_symbols") else ""}
-{"   ```bash" if features.get("requires_symbols") else ""}
-{"   # Install debug symbols" if features.get("requires_symbols") else ""}
-{"   sudo apt-get install libc6-dbg" if features.get("requires_symbols") else ""}
-{"   " if features.get("requires_symbols") else ""}
-{"   # Verify symbol path" if features.get("requires_symbols") else ""}
-{"   ls /usr/lib/debug/" if features.get("requires_symbols") else ""}
-{"   ```" if features.get("requires_symbols") else ""}
 """
 
         readme_content += """
@@ -1345,15 +424,9 @@ The plugin provides comprehensive execution results:
 
 Enable debug logging for detailed troubleshooting:
 
-```yaml
-# config.yaml
-log_level: "DEBUG"
-debug_mode: true
-```
-
 ```bash
 # Run with debug output
-PANTHER_LOG_LEVEL=DEBUG panther run experiment.yaml
+PANTHER_LOG_LEVEL=DEBUG panther run --config experiment.yaml
 ```
 
 ## Development
@@ -1362,71 +435,15 @@ PANTHER_LOG_LEVEL=DEBUG panther run experiment.yaml
 
 """
 
-        if env_type == "network":
-            readme_content += f"""To extend the {name} network environment:
-
-1. **Add new network features**:
-   ```python
-   def setup_custom_routing(self):
-       # Implementation for custom routing
-       pass
-   ```
-
-2. **Implement load balancing**:
-   ```python
-   def setup_load_balancer(self, services):
-       # Implementation for load balancing
-       pass
-   ```
-
-3. **Add monitoring capabilities**:
-   ```python
-   def setup_network_monitoring(self):
-       # Implementation for network monitoring
-       pass
-   ```
-"""
-        else:
-            readme_content += f"""To extend the {name} execution environment:
-
-1. **Add custom analysis**:
-   ```python
-   def custom_analysis(self, execution_data):
-       # Implementation for custom analysis
-       pass
-   ```
-
-2. **Implement new report formats**:
-   ```python
-   def generate_custom_report(self, data, format_type):
-       # Implementation for custom reports
-       pass
-   ```
-
-3. **Add integration with other tools**:
-   ```python
-   def integrate_with_tool(self, tool_name, options):
-       # Implementation for tool integration
-       pass
-   ```
-"""
+        readme_content += f"To extend the {name} {env_type} environment, {extending}"
 
         readme_content += f"""
 ### Testing
 
-Run the plugin tests:
+Check the plugin:
 
 ```bash
-cd $PANTHER_HOME/plugins/environments/{env_type}_environment/{name}
-
-# Unit tests
-python -m pytest tests/
-
-# Integration tests
-python -m pytest tests/integration/
-
-# Validation tests
-panther validate-plugin --plugin {name}
+panther plugins validate {quoted_dir}
 ```
 
 ## Contributing
@@ -1439,15 +456,14 @@ panther validate-plugin --plugin {name}
 
 ## License
 
-This plugin is licensed under the MIT License. See LICENSE for details.
+This plugin is licensed under the MIT License.
 
 ## Support
 
 For support and questions:
 
-- **Documentation**: [PANTHER Documentation](../../../README.md)
-- **Issues**: [GitHub Issues](https://github.com/panther-project/panther/issues)
-- **Community**: [PANTHER Community](https://github.com/panther-project/panther/discussions)
+- **Documentation**: [PANTHER Documentation](https://elniak.github.io/PANTHER/)
+- **Issues**: [GitHub Issues](https://github.com/ElNiak/PANTHER/issues)
 
 ---
 
@@ -1485,228 +501,244 @@ For support and questions:
         print("   • Include comprehensive tests")
         print("   • Optimize for performance and resource usage")
 
-        # Create integration example
-        integration_dir = self.tutorial_dir / "integration_example"
-        integration_dir.mkdir(exist_ok=True)
+        # Create integration example where the menus write plugins
+        examples_root = (
+            Path(self.output_dir)
+            if self.output_dir
+            else plugin_creator.get_plugin_root() / "environments"
+        )
+        integration_dir = examples_root / "integration_example"
+        # A file, or a link to nothing, where the folder goes is no folder to
+        # write into; lexists sees a dangling link, which exists() does not.
+        if os.path.lexists(integration_dir) and not integration_dir.is_dir():
+            print(f"\n❌ {integration_dir} is not a folder: nothing is written there")
+            return
+        # Write only into a folder that holds nothing but earlier examples: a
+        # plugin named integration_example lives in a folder of that name.
+        earlier = (
+            sorted(entry.name for entry in integration_dir.iterdir())
+            if integration_dir.is_dir()
+            else []
+        )
+        if any(entry not in INTEGRATION_EXAMPLE_FILES for entry in earlier):
+            print(
+                f"\n❌ {integration_dir} holds files other than the integration "
+                "examples: nothing is written there"
+            )
+            return
+        if earlier:
+            print(
+                "\n⚠️  Replacing the earlier integration examples in "
+                f"{integration_dir}: {', '.join(earlier)}"
+            )
+        integration_dir.mkdir(parents=True, exist_ok=True)
 
-        # Multi-environment example
-        multi_env_example = '''"""
-Multi-Environment Integration Example
-
-This example demonstrates how to use multiple environment plugins
-together in a single PANTHER experiment.
+        example_path = (integration_dir / "multi_environment_example.yaml").resolve()
+        multi_env_example = (
+            "# Multi-Environment Integration Example\n"
+            "#\n"
+            "# This experiment config uses multiple environment plugins together in a\n"
+            "# single PANTHER test. Run it from the root of the PANTHER checkout\n"
+            "# with:\n"
+            "#\n"
+            f"#   panther run --config {shlex.quote(str(example_path))}\n"
+        )
+        multi_env_example += """\
+tests:
+  - name: "integrated_test"
+    description: "Testing with a network and an execution environment"
+    # The test's network environment
+    network_environment:
+      type: docker_compose
+    # Execution environments: a list of entries, each naming its plugin by type
+    execution_environment:
+      - type: gperf_cpu
+        sampling_frequency: 1000
+    services:
+      quic_server:
+        implementation: { name: picoquic, type: iut }
+        protocol: { name: quic, version: rfc9000, role: server }
+      quic_client:
+        implementation: { name: picoquic, type: iut }
+        protocol: { name: quic, version: rfc9000, role: client, target: quic_server }
 """
 
-# experiment_config.yaml
-experiment:
-  name: "multi_environment_test"
-  description: "Testing with multiple environments"
-
-  environments:
-    # Network environment for service deployment
-    - name: "test_network"
-      type: "network_environment"
-      plugin: "docker_compose"
-      config:
-        network_name: "test_net"
-        subnet: "192.168.50.0/24"
-
-    # Execution environment for analysis
-    - name: "profiling_env"
-      type: "execution_environment"
-      plugin: "gperf_cpu"
-      config:
-        profiling_frequency: 1000
-        detailed_analysis: true
-
-  test_cases:
-    - name: "integrated_test"
-      # Use network environment for deployment
-      network_environment: "test_network"
-      # Use execution environment for analysis
-      execution_environment: "profiling_env"
-
-      services:
-        - name: "quic_server"
-          image: "quic-server:latest"
-          environment_config:
-            network: "test_network"
-
-        - name: "quic_client"
-          image: "quic-client:latest"
-          environment_config:
-            network: "test_network"
-            execution_env: "profiling_env"
-
-# Python integration code
-from panther.core.experiment_manager import ExperimentManager
-from panther.config.config_manager import ConfigLoader
-
-def run_multi_environment_test():
-    """Run a test with multiple environments."""
-
-    # Load configuration
-    config_loader = ConfigLoader(experiment_file="experiment_config.yaml")
-    config = config_loader.load_and_validate_experiment_config()
-
-    # Create experiment manager
-    experiment = ExperimentManager(config)
-
-    try:
-        # Setup all environments
-        experiment.setup_environments()
-
-        # Run test cases
-        results = experiment.run_test_cases()
-
-        # Collect results from all environments
-        network_results = experiment.get_environment_results("test_network")
-        profiling_results = experiment.get_environment_results("profiling_env")
-
-        # Combine and analyze results
-        combined_results = {
-            "network_metrics": network_results,
-            "performance_metrics": profiling_results,
-            "test_results": results
-        }
-
-        return combined_results
-
-    finally:
-        # Cleanup all environments
-        experiment.teardown_environments()
-
-if __name__ == "__main__":
-    results = run_multi_environment_test()
-    print(f"Integration test completed: {results}")
-'''
-
-        (integration_dir / "multi_environment_example.py").write_text(multi_env_example)
+        example_path.write_text(multi_env_example)
 
         # Plugin communication example
-        communication_example = '''"""
-Plugin Communication Pattern Example
+        communication_example = '''"""Plugin communication example.
 
-Demonstrates how environment plugins can communicate and share data.
+Two environment plugins share data through PANTHER's event manager. Each one
+registers an observer for the events it wants, and sends its own events with
+notify. Run this file to see it.
 """
+
+from typing import Any, Dict
+
+from panther.config.core.models import EnvironmentConfig
+from panther.core.events.base.event_base import BaseEvent, EventType
+from panther.core.events.service.events import ServiceDeploymentCompletedEvent
+from panther.core.observer.base.observer_interface import IObserver
 from panther.core.observer.management.event_manager import EventManager
-from panther.plugins.environments.environment_interface import IEnvironmentPlugin
+from panther.plugins.environments import environment_interface
 
-class CommunicatingEnvironment(IEnvironmentPlugin):
-    """
 
-from typing import AnyExample environment plugin that communicates with other plugins."""
+class EnvironmentObserver(IObserver):
+    """Hand each event of the event manager to an environment plugin."""
 
-    def __init__(self, config, output_dir, event_manager: EventManager = None):
-        super().__init__(config, output_dir)
-        self.event_manager = event_manager or EventManager.get_instance()
-        self.shared_data = {}
+    def __init__(self, environment: environment_interface.IEnvironmentPlugin):
+        """Keep the plugin that handles the events."""
+        super().__init__()
+        self.environment = environment
 
-        # Subscribe to events from other plugins
-        self.event_manager.subscribe("network.service_deployed", self._on_service_deployed)
-        self.event_manager.subscribe("execution.analysis_complete", self._on_analysis_complete)
+    def on_event(self, event: BaseEvent) -> None:
+        """Give an event to the plugin."""
+        self.environment.handle_event(event)
 
-    def setup(self):
-        """Setup with event broadcasting."""
-        super().setup()
 
-        # Broadcast setup complete
-        self.event_manager.publish("environment.setup_complete", {
-            "plugin": self.__class__.__name__,
-            "capabilities": self.get_capabilities()
-        })
+class CommunicatingEnvironment(environment_interface.IEnvironmentPlugin):
+    """Example environment plugin that communicates with other plugins."""
 
-    def share_data(self, key: str, data: Any):
-        """Share data with other plugins."""
-        self.shared_data[key] = data
+    def __init__(
+        self,
+        env_config_to_test: EnvironmentConfig,
+        output_dir: str,
+        env_type: str,
+        env_sub_type: str,
+        event_manager: EventManager,
+    ):
+        """Register for the events of the services and of other plugins."""
+        super().__init__(
+            env_config_to_test,
+            output_dir,
+            env_type,
+            env_sub_type,
+            event_manager,
+        )
+        self.shared_data: Dict[str, Any] = {}
+        self.observer = EnvironmentObserver(self)
+        event_manager.register_observer(
+            self.observer,
+            ["service.deployment_completed", "environment.data_shared"],
+        )
 
-        # Broadcast data update
-        self.event_manager.publish("environment.data_shared", {
-            "plugin": self.__class__.__name__,
-            "key": key,
-            "data": data
-        })
+    def share_data(self, key: str, value: Any) -> None:
+        """Send data to every plugin that listens, this one included."""
+        self.event_manager.notify(
+            BaseEvent(
+                "data_shared",
+                EventType.ENVIRONMENT,
+                self.env_sub_type,
+                {"key": key, "value": value},
+            )
+        )
 
-    def get_shared_data(self, key: str) -> Any:
-        """Get data shared by other plugins."""
-        return self.shared_data.get(key)
+    def handle_event(self, event: BaseEvent) -> None:
+        """Keep shared data, and share what a deployed service is."""
+        if event.get_type() == "environment.data_shared":
+            self.shared_data[event.data["key"]] = event.data["value"]
+        elif self.is_network_environment():
+            # Only the network environment shares it, so it is sent once
+            name = event.data["service_name"]
+            self.share_data(f"service_{name}", event.data)
 
-    def _on_service_deployed(self, event_data: Dict[str, Any]):
-        """Handle service deployment events."""
-        service_info = event_data.get("service_info", {})
+    def is_network_environment(self) -> bool:
+        """Tell a network environment from an execution environment."""
+        return self.env_type == "network_environment"
 
-        # Store service information for later use
-        self.share_data(f"service_{service_info.get('name')}", service_info)
+    def initialize(
+        self,
+        test_config,
+        output_dir,
+        event_manager,
+        global_config,
+    ) -> bool:
+        """Prepare the environment; this example has nothing to prepare."""
+        return True
 
-        # React to deployment
-        self._configure_for_service(service_info)
+    def update_environment(
+        self,
+        execution_environment,
+        global_config,
+        plugin_manager,
+        services_managers,
+        test_config,
+    ) -> None:
+        """Share this plugin's kind: setup_environment calls this method."""
+        self.share_data(f"kind_of_{self.env_sub_type}", self.env_type)
 
-    def _on_analysis_complete(self, event_data: Dict[str, Any]):
-        """Handle analysis completion events."""
-        analysis_results = event_data.get("results", {})
+    def _do_deploy_services(self) -> None:
+        """Deploy the services; this example has none."""
 
-        # Store analysis results
-        self.share_data("latest_analysis", analysis_results)
+    def teardown_environment(self) -> None:
+        """Release what the environment holds."""
+        self._do_teardown_environment()
 
-        # Trigger follow-up actions
-        self._process_analysis_results(analysis_results)
+    def _do_teardown_environment(self) -> None:
+        """Stop listening: the event manager outlives the environment."""
+        self.event_manager.unregister_observer(self.observer)
 
-    def _configure_for_service(self, service_info: Dict[str, Any]):
-        """Configure environment based on deployed services."""
-        # Implementation for service-specific configuration
-        pass
 
-    def _process_analysis_results(self, results: Dict[str, Any]):
-        """Process analysis results from other plugins."""
-        # Implementation for result processing
-        pass
-
-    def get_capabilities(self) -> Dict[str, Any]:
-        """Get plugin capabilities for sharing."""
-        return {
-            "supports_communication": True,
-            "data_sharing": True,
-            "event_handling": True
-        }
-
-# Usage example
-def demonstrate_plugin_communication():
-    """Demonstrate inter-plugin communication."""
-
+def demonstrate_plugin_communication() -> Dict[str, Dict[str, Any]]:
+    """Let two environments share data, and return what each one holds."""
     event_manager = EventManager.get_instance()
+    # An exact copy of an event already sent is dropped. PANTHER forgets the
+    # events sent so far when an experiment starts, and so does this demo.
+    event_manager.clear_signature_cache()
+    network_env, exec_env = (
+        CommunicatingEnvironment(
+            env_config_to_test=EnvironmentConfig(type=name),
+            output_dir="outputs",
+            env_type=env_type,
+            env_sub_type=name,
+            event_manager=event_manager,
+        )
+        for env_type, name in (
+            ("network_environment", "example_network"),
+            ("execution_environment", "example_profiler"),
+        )
+    )
 
-    # Create multiple environments with shared event manager
-    network_env = CommunicatingEnvironment(network_config, output_dir, event_manager)
-    exec_env = CommunicatingEnvironment(exec_config, output_dir, event_manager)
+    try:
+        # PANTHER's own setup_environment calls update_environment
+        for environment in (network_env, exec_env):
+            environment.setup_environment(
+                services_managers=[],
+                test_config=None,
+                global_config=None,
+                timestamp="example",
+                plugin_manager=None,
+                execution_environment=[],
+            )
 
-    # Setup environments (they will communicate during setup)
-    network_env.setup()
-    exec_env.setup()
+        # A test sends this event for each service that it deploys
+        event_manager.notify(
+            ServiceDeploymentCompletedEvent(
+                service_id="test_service",
+                service_name="test_service",
+                environment="example_network",
+                ports=["80:8080", "443:8443"],
+            )
+        )
 
-    # Simulate service deployment
-    event_manager.publish("network.service_deployed", {
-        "service_info": {
-            "name": "test_service",
-            "ip": "192.168.1.100",
-            "ports": [80, 443]
-        }
-    })
+        # The execution environment shares what it measured
+        measured = {"cpu_usage": 85.3, "memory_usage": 512}
+        exec_env.share_data("latest_analysis", measured)
+    finally:
+        network_env.teardown_environment()
+        exec_env.teardown_environment()
 
-    # Simulate analysis completion
-    event_manager.publish("execution.analysis_complete", {
-        "results": {
-            "cpu_usage": 85.3,
-            "memory_usage": 512,
-            "network_connections": 42
-        }
-    })
+    return {
+        environment.env_sub_type: environment.shared_data
+        for environment in (network_env, exec_env)
+    }
 
-    # Access shared data
-    service_data = exec_env.get_shared_data("service_test_service")
-    analysis_data = network_env.get_shared_data("latest_analysis")
 
-    print(f"Shared service data: {service_data}")
-    print(f"Shared analysis data: {analysis_data}")
+if __name__ == "__main__":
+    for plugin, shared in demonstrate_plugin_communication().items():
+        print(f"{plugin} holds:")
+        for key, value in shared.items():
+            print(f"  {key}: {value}")
 '''
 
         (integration_dir / "communication_example.py").write_text(communication_example)
@@ -1755,40 +787,123 @@ def demonstrate_plugin_communication():
 
         print("\n💡 To explore these examples:")
         print("   1. Navigate to the plugin directory")
-        print("   2. Read the README.md file")
+        print(
+            "   2. Read the plugin module's docstring"
+            " (plugins keep their docs in code)"
+        )
         print("   3. Examine the implementation files")
         print("   4. Study the configuration schemas")
         print("   5. Review the Docker integration")
 
-        # Show directory structure
-        print("\n📂 Plugin Directory Structure:")
+        # Show the plugin folders that ship, read from the plugin package
+        print("\n📂 Plugins that ship with PANTHER (read from panther/plugins):")
         print("   plugins/")
-        print("   ├── environments/")
-        print("   │   ├── network_environment/")
-        print("   │   │   ├── docker_compose/")
-        print("   │   │   ├── localhost_single_container/")
-        print("   │   │   └── shadow_ns/")
-        print("   │   └── execution_environment/")
-        print("   │       ├── memcheck/")
-        print("   │       ├── strace/")
-        print("   │       ├── gperf_cpu/")
-        print("   │       └── helgrind/")
-        print("   ├── protocols/")
-        print("   │   ├── client_server/")
-        print("   │   │   ├── quic/")
-        print("   │   │   ├── http/")
-        print("   │   │   └── minip/")
-        print("   │   └── peer_to_peer/")
-        print("   │       └── bittorrent/")
-        print("   └── services/")
-        print("       ├── iut/")
-        print("       │   └── quic/")
-        print("       │       ├── aioquic/")
-        print("       │       ├── lsquic/")
-        print("       │       ├── quinn/")
-        print("       │       └── quic_go/")
-        print("       └── testers/")
-        print("           └── panther_ivy/")
+        for line in self.shipped_plugin_tree():
+            print(f"   {line}")
+
+    def shipped_plugin_tree(self) -> list[str]:
+        """List the plugins that ship with PANTHER as a folder tree.
+
+        The tree is read from ``plugin_creator.CHECKOUT_PLUGIN_ROOT``, the
+        ``panther/plugins`` package folder in a checkout and in an installed
+        package alike, by the rule plugin discovery applies: under each kind
+        folder of ``plugin_creator.PLUGIN_KINDS`` (for an IUT, under each of
+        its protocol folders), a plugin is a folder ``<name>`` that holds
+        ``<name>.py`` and whose name discovery does not skip. A protocol folder
+        of IUTs that holds no plugin is left out, as is a missing kind folder;
+        a kind folder that holds no plugin shows ``(no plugin ships yet)``.
+        Every plugin type keeps its line, even when its folder is missing.
+
+        Returns:
+            list[str]: One line per folder below the ``plugins/`` folder, each
+            ending in ``/``, indented two spaces per level: the plugin types,
+            their kind folders, an IUT's protocol folders and the plugins. A
+            kind folder that holds no plugin is followed by the line
+            ``(no plugin ships yet)`` instead.
+
+        Raises:
+            OSError: A plugin-type, kind, protocol or plugin folder cannot be
+                searched, or a kind or protocol folder cannot be listed, for
+                example for lack of permission.
+        """
+        root = plugin_creator.CHECKOUT_PLUGIN_ROOT
+        lines = []
+        for plugin_type in sorted(plugin_creator.PLUGIN_KINDS):
+            lines.append(f"  {plugin_type}s/")
+            for kind in plugin_creator.PLUGIN_KINDS[plugin_type]:
+                kind_folder = plugin_creator.KIND_FOLDERS.get(kind, kind)
+                kind_dir = root / f"{plugin_type}s" / kind_folder
+                if not kind_dir.is_dir():
+                    continue
+                lines.append(f"    {kind_folder}/")
+                if kind == "iut":
+                    kind_lines = [
+                        line
+                        for protocol_dir in self._unskipped_folders(kind_dir)
+                        for line in self._plugin_lines(protocol_dir, "      ")
+                    ]
+                else:
+                    kind_lines = [
+                        f"      {plugin_dir.name}/"
+                        for plugin_dir in self._plugin_folders(kind_dir)
+                    ]
+                lines.extend(kind_lines or ["      (no plugin ships yet)"])
+        return lines
+
+    @classmethod
+    def _plugin_lines(cls, protocol_dir: Path, indent: str) -> list[str]:
+        """List an IUT protocol folder and its plugins, or nothing.
+
+        Args:
+            protocol_dir: A protocol folder under ``services/iut``.
+            indent: The protocol folder's indentation.
+
+        Returns:
+            list[str]: The protocol folder's line, then a line for each of its
+            plugins, two spaces deeper; empty when it holds no plugin.
+        """
+        plugins = cls._plugin_folders(protocol_dir)
+        if not plugins:
+            return []
+        return [f"{indent}{protocol_dir.name}/"] + [
+            f"{indent}  {plugin_dir.name}/" for plugin_dir in plugins
+        ]
+
+    @classmethod
+    def _plugin_folders(cls, folder: Path) -> list[Path]:
+        """List the plugin folders in a folder that plugin discovery scans.
+
+        Args:
+            folder: A kind folder, or an IUT's protocol folder.
+
+        Returns:
+            list[Path]: Each child folder ``<name>`` that holds ``<name>.py``
+            and whose name discovery does not skip, sorted by name.
+        """
+        return [
+            child
+            for child in cls._unskipped_folders(folder)
+            if (child / f"{child.name}.py").is_file()
+        ]
+
+    @staticmethod
+    def _unskipped_folders(folder: Path) -> list[Path]:
+        """List the child folders of a folder that plugin discovery does not skip.
+
+        Args:
+            folder: The folder to list.
+
+        Returns:
+            list[Path]: The child folders, sorted by name.
+        """
+        return sorted(
+            (
+                child
+                for child in folder.iterdir()
+                if child.is_dir() and not is_skipped_plugin_folder(child.name)
+            ),
+            key=lambda child: child.name,
+        )
 
     def get_input(self, prompt: str, default: str, help_text: str = "") -> str:
         """Get user input with default value and help."""
@@ -1798,31 +913,27 @@ def demonstrate_plugin_communication():
         response = input(f"{prompt} [{default}]: ").strip()
         return response if response else default
 
-    def get_yes_no(self, prompt: str, default: bool = True) -> bool:
-        """Get yes/no input from user."""
-        default_str = "Y/n" if default else "y/N"
-        response = input(f"{prompt} [{default_str}]: ").strip().lower()
-
-        if not response:
-            return default
-
-        return response in ["y", "yes", "true", "1"]
-
     def show_next_steps(self, plugin_dir: Path):
-        """Show next steps after plugin generation."""
+        """Show next steps after plugin generation.
+
+        The documentation steps name ``README.md`` and the configuration
+        options it documents only when the plugin's folder holds a README:
+        ``--create`` writes none.
+
+        Args:
+            plugin_dir: The plugin's folder.
+        """
         print("\n📋 Next Steps:")
+        quoted_dir = shlex.quote(str(plugin_dir))
         print("1. **Review Generated Files**:")
-        print(f"   cd {plugin_dir}")
+        print(f"   cd {quoted_dir}")
         print("   ls -la")
 
         print("\n2. **Customize Implementation**:")
         print("   • Edit the main plugin file")
-        print("   • Modify configuration schema")
-        print("   • Update Dockerfile if needed")
 
         print("\n3. **Test the Plugin**:")
-        print("   panther validate-plugin --plugin-dir .")
-        print("   python -m pytest tests/")
+        print(f"   panther plugins validate {quoted_dir}")
 
         print("\n4. **Integration Testing**:")
         print("   • Create a test experiment configuration")
@@ -1830,46 +941,35 @@ def demonstrate_plugin_communication():
         print("   • Verify functionality")
 
         print("\n5. **Documentation**:")
-        print("   • Review and update README.md")
+        has_readme = (plugin_dir / "README.md").is_file()
+        if has_readme:
+            print("   • Review and update README.md")
         print("   • Add usage examples")
-        print("   • Document configuration options")
+        if has_readme:
+            print("   • Document configuration options")
 
-    def create_new_plugin(self, plugin_name):
-        """
-        Creates a new environment plugin with the specified name
+    def create_new_plugin(self, plugin_name, kind="network_environment"):
+        """Create a new environment plugin with the specified name.
 
         Args:
             plugin_name: The name of the plugin to create
+            kind: network_environment or execution_environment
+
+        Returns:
+            bool: True if the plugin was created, False otherwise.
         """
         print(f"Creating new environment plugin: {plugin_name}")
 
-        # Set plugin attributes
-        plugin_type = "environments"
-
-        # Create the plugin directory in the appropriate location
-        base_dir = self.plugins_dir
-        plugin_dir = base_dir / plugin_type / plugin_name
-
-        if plugin_dir.exists():
-            print(f"❌ Plugin already exists at {plugin_dir}")
+        if not plugin_creator.create_plugin(
+            "environment", plugin_name, kind=kind, output_dir=self.output_dir
+        ):
             return False
 
-        # Create the plugin directory
-        plugin_dir.mkdir(parents=True, exist_ok=True)
-
-        # Copy template files
-        template_dir = self.tutorial_dir / "template"
-        if not template_dir.exists():
-            print(f"❌ Template directory not found: {template_dir}")
-            return False
-
-        os.system(f"cp -r {template_dir}/* {plugin_dir}/")
-
-        print(f"✅ Created new environment plugin: {plugin_name}")
-        print(f"Plugin location: {plugin_dir}")
-
-        # Show next steps
-        self.show_next_steps(plugin_dir)
+        self.show_next_steps(
+            plugin_creator.get_plugin_destination(
+                "environment", plugin_name, kind=kind, output_dir=self.output_dir
+            )
+        )
         return True
 
 
@@ -1883,11 +983,18 @@ if __name__ == "__main__":
         metavar="NAME",
         help="Create a new environment plugin with the specified name",
     )
+    parser.add_argument(
+        "--kind",
+        choices=plugin_creator.PLUGIN_KINDS["environment"],
+        default="network_environment",
+        help="With --create: the environment kind (default: network_environment)",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        help="Folder that receives the files (default: PANTHER's plugin folder)",
+    )
     args = parser.parse_args()
 
-    tutorial = EnvironmentPluginTutorial()
-
-    if args and hasattr(args, "create") and args.create:
-        sys.exit(0 if tutorial.create_new_plugin(args.create) else 1)
-    else:
-        tutorial.run()
+    tutorial = EnvironmentPluginTutorial(output_dir=args.output_dir)
+    sys.exit(tutorial.run(args))

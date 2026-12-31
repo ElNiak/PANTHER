@@ -4,11 +4,8 @@ Uses NiceGUI's ``screen`` fixture (real Chrome via Selenium).
 Run with: pytest tests/integration/test_config_builder_browser.py -m integration -x
 """
 
-import pytest
 from nicegui import ui
 from nicegui.testing.screen import Screen
-
-pytestmark = [pytest.mark.integration]
 
 
 def _setup_config_builder(mock_config_service, screen, monkeypatch):

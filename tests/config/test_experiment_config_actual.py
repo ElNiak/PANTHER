@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Comprehensive test suite for actual PANTHER ExperimentConfig and related models.
+"""Tests for the experiment configuration models.
 
-This module tests the real configuration structure as discovered through Serena analysis.
+Covers StepsConfig, ExperimentMetadata, the network and execution environment
+configs, ServiceConfig, TestConfig (its services, depends_on and execution
+order) and ExperimentConfig, and the business rules checked at load.
 """
 
 import json
-import sys
-from typing import Any, Dict, List
 
 import pytest
 import yaml
@@ -27,9 +27,6 @@ from panther.config.core.models.service import (
     ProtocolConfig,
     ServiceConfig,
 )
-
-# Add PANTHER to Python path
-# PANTHER is now available in Python path since we're in the PANTHER project
 
 
 class TestStepsConfig:
@@ -207,7 +204,7 @@ class TestServiceConfig:
             environment={"DEBUG": "true", "LOG_LEVEL": "info"},
             timeout=300,
             ports=["8080:80", "8443:443"],
-            volumes=["/host/data:/app/data", "/host/logs:/app/logs"],
+            volumes=["/host/data:/app/data", "/host/logs:/app/host_logs"],
             generate_new_certificates=True,
             command_override="nginx -g 'daemon off;'",
             working_directory="/app",
@@ -303,7 +300,6 @@ class TestTestConfig:
                 ),
                 protocol=ProtocolConfig(name="quic", role="server"),
                 timeout=300,
-                depends_on=["client"],
             ),
         }
 
@@ -346,10 +342,33 @@ class TestTestConfig:
         assert len(config.services) == 2
         assert config.services["client"].protocol.role == "client"
         assert config.services["server"].protocol.role == "server"
-        assert config.services["server"].depends_on == ["client"]
+        assert config.services["client"].depends_on == []
+        assert config.services["server"].depends_on == []
+        assert config.services["client"].to_docker_service()["depends_on"] == ["server"]
 
         assert config.steps.wait == 60
         assert len(config.steps.pre_commands) == 1
+
+    def test_a_server_depending_on_its_client_is_a_refused_cycle(self):
+        """The client depends on its target, so the server's entry closes a cycle."""
+        services = {
+            "client": ServiceConfig(
+                implementation=ImplementationConfig(name="picoquic", type="iut"),
+                protocol=ProtocolConfig(name="quic", role="client", target="server"),
+            ),
+            "server": ServiceConfig(
+                implementation=ImplementationConfig(name="nginx", type="iut"),
+                protocol=ProtocolConfig(name="quic", role="server"),
+                depends_on=["client"],
+            ),
+        }
+
+        with pytest.raises(ValidationError, match="closes a cycle"):
+            TestConfig(
+                name="Cyclic Test",
+                network_environment=NetworkEnvironmentConfig(type="shadow_ns"),
+                services=services,
+            )
 
     def test_test_config_validation(self):
         """Test TestConfig validation rules."""
@@ -622,6 +641,264 @@ class TestExperimentConfig:
         assert json_dict["metadata"]["name"] == "Roundtrip Experiment"
 
 
+class TestDependsOn:
+    """A service's depends_on is checked at load; render adds a client's target."""
+
+    @staticmethod
+    def pair(server_depends_on=(), client_depends_on=()):
+        """A server and a client that targets it, with the given depends_on."""
+        return {
+            "server": ServiceConfig(
+                implementation=ImplementationConfig(name="picoquic", type="iut"),
+                protocol=ProtocolConfig(name="quic", role="server"),
+                depends_on=list(server_depends_on),
+            ),
+            "client": ServiceConfig(
+                implementation=ImplementationConfig(name="picoquic", type="iut"),
+                protocol=ProtocolConfig(name="quic", role="client", target="server"),
+                depends_on=list(client_depends_on),
+            ),
+        }
+
+    @staticmethod
+    def client(target):
+        """A client service that targets ``target``."""
+        return ServiceConfig(
+            implementation=ImplementationConfig(name="picoquic", type="iut"),
+            protocol=ProtocolConfig(name="quic", role="client", target=target),
+        )
+
+    @staticmethod
+    def build(services):
+        return TestConfig(
+            name="Depends On Test",
+            network_environment=NetworkEnvironmentConfig(type="docker_compose"),
+            services=services,
+        )
+
+    @staticmethod
+    def rendered(config, name):
+        """The depends_on the service's Docker Compose keys carry, or None."""
+        return config.services[name].to_docker_service().get("depends_on")
+
+    def test_a_client_depends_on_its_target(self):
+        config = self.build(self.pair())
+
+        assert config.services["client"].depends_on == []
+        assert config.services["server"].depends_on == []
+        assert self.rendered(config, "client") == ["server"]
+        assert self.rendered(config, "server") is None
+        assert config.get_execution_order() == ["server", "client"]
+
+    def test_a_dump_carries_only_the_declared_list(self):
+        config = self.build(self.pair())
+
+        dumped = config.model_dump()["services"]
+
+        assert dumped["client"]["depends_on"] == []
+        assert dumped["server"]["depends_on"] == []
+
+    def test_a_declared_target_is_kept_once(self):
+        config = self.build(self.pair(client_depends_on=["server"]))
+
+        assert config.services["client"].depends_on == ["server"]
+        assert self.rendered(config, "client") == ["server"]
+
+    def test_the_target_follows_the_declared_names(self):
+        services = self.pair(client_depends_on=["helper"])
+        services["helper"] = ServiceConfig(
+            implementation=ImplementationConfig(name="picoquic", type="iut"),
+            protocol=ProtocolConfig(name="quic", role="server"),
+        )
+
+        config = self.build(services)
+
+        assert config.services["client"].depends_on == ["helper"]
+        assert self.rendered(config, "client") == ["helper", "server"]
+
+    def test_a_server_target_adds_no_dependency(self):
+        services = self.pair()
+        services["server"].protocol.target = "client"
+
+        config = self.build(services)
+
+        assert config.services["server"].depends_on == []
+        assert self.rendered(config, "server") is None
+        assert config.get_service_dependencies() == {
+            "server": [],
+            "client": ["server"],
+        }
+
+    @pytest.mark.parametrize(
+        "peers",
+        [
+            [("b", "peer", "a"), ("a", "peer", "b")],
+            [("relay", "peer", "echo"), ("echo", "server", None)],
+            [("relay", "peer", "echo"), ("echo", "peer", None)],
+            [("m", "peer", "z"), ("z", "server", None), ("a", "peer", None)],
+        ],
+        ids=[
+            "mutual",
+            "one_way_to_a_server",
+            "one_way_to_a_peer",
+            "neither_sorted_nor_reverse_sorted",
+        ],
+    )
+    def test_a_peer_target_adds_no_dependency(self, peers):
+        services = {
+            name: ServiceConfig(
+                implementation=ImplementationConfig(name="picoquic", type="iut"),
+                protocol=ProtocolConfig(name="quic", role=role, target=target),
+            )
+            for name, role, target in peers
+        }
+        names = [name for name, _, _ in peers]
+
+        config = self.build(services)
+
+        assert config.get_service_dependencies() == {name: [] for name in names}
+        for name in names:
+            assert self.rendered(config, name) is None
+        assert config.get_execution_order() == names
+
+    def test_a_config_rebuilt_from_its_dump_keeps_the_declared_list(self):
+        config = self.build(self.pair())
+
+        again = TestConfig(**config.model_dump())
+
+        assert again.services["client"].depends_on == []
+        assert self.rendered(again, "client") == ["server"]
+
+    def test_a_retargeted_client_can_join_another_test(self):
+        services = self.pair()
+        self.build(services)
+        client = services["client"]
+        client.protocol.target = "other"
+
+        config = self.build({"other": services["server"], "client": client})
+
+        assert config.services["client"].depends_on == []
+        assert self.rendered(config, "client") == ["other"]
+
+    @pytest.mark.parametrize(
+        "server_depends_on, client_depends_on, message",
+        [
+            (["nope"], [], "Service 'server' depends on unknown service 'nope'"),
+            (["server"], [], "Service 'server' depends on itself"),
+            (
+                [],
+                ["server", "server"],
+                "Service 'client' lists 'server' in depends_on more than once",
+            ),
+            ([], [""], "Service 'client' has an empty depends_on entry"),
+            (
+                ["client"],
+                [],
+                "Service 'client' depends on 'server' (its protocol target), "
+                "which closes a cycle: server -> client -> server",
+            ),
+            (
+                ["client"],
+                ["server"],
+                "Service 'client' depends on 'server', "
+                "which closes a cycle: server -> client -> server",
+            ),
+        ],
+        ids=[
+            "unknown",
+            "self",
+            "duplicate",
+            "empty",
+            "cycle_with_target",
+            "cycle_of_entries",
+        ],
+    )
+    def test_a_wrong_depends_on_is_refused_with_its_message(
+        self, server_depends_on, client_depends_on, message
+    ):
+        services = self.pair(server_depends_on, client_depends_on)
+
+        with pytest.raises(ValidationError) as refused:
+            self.build(services)
+
+        assert message in str(refused.value)
+
+    def test_a_cycle_message_marks_its_edge_only_when_the_role_adds_it(self):
+        # c's protocol target adds c -> s; the edge the message names, x -> c,
+        # is an entry x lists, so it carries no marker.
+        services = {
+            "c": self.client("s"),
+            "x": ServiceConfig(
+                implementation=ImplementationConfig(name="picoquic", type="iut"),
+                protocol=ProtocolConfig(name="quic", role="server"),
+                depends_on=["c"],
+            ),
+            "s": ServiceConfig(
+                implementation=ImplementationConfig(name="picoquic", type="iut"),
+                protocol=ProtocolConfig(name="quic", role="server"),
+                depends_on=["x"],
+            ),
+        }
+
+        with pytest.raises(ValidationError) as refused:
+            self.build(services)
+
+        assert (
+            "Service 'x' depends on 'c', which closes a cycle: c -> s -> x -> c"
+            in str(refused.value)
+        )
+
+    @pytest.mark.parametrize(
+        "targets, message",
+        [
+            (
+                {"c": "c"},
+                "Service 'c' depends on 'c' (its protocol target), "
+                "which closes a cycle: c -> c",
+            ),
+            (
+                {"a": "b", "b": "a"},
+                "Service 'b' depends on 'a' (its protocol target), "
+                "which closes a cycle: a -> b -> a",
+            ),
+        ],
+        ids=["self_targeting_client", "clients_targeting_each_other"],
+    )
+    def test_a_cycle_of_client_targets_is_refused(self, targets, message):
+        services = {name: self.client(target) for name, target in targets.items()}
+
+        with pytest.raises(ValidationError) as refused:
+            self.build(services)
+
+        assert message in str(refused.value)
+
+    def test_a_refused_graph_leaves_the_client_unchanged(self):
+        services = self.pair(server_depends_on=["client"])
+
+        with pytest.raises(ValidationError):
+            self.build(services)
+
+        assert services["client"].depends_on == []
+
+    def test_a_refused_services_assignment_keeps_the_old_services(self):
+        config = self.build(self.pair())
+        old = config.services
+
+        with pytest.raises(ValidationError):
+            config.services = self.pair(server_depends_on=["client"])
+
+        assert config.services is old
+        assert config.services["server"].depends_on == []
+
+    def test_assigning_a_field_after_a_retarget_rechecks_nothing(self):
+        config = self.build(self.pair())
+        config.services["client"].protocol.target = "ghost"
+
+        config.name = "Renamed"
+
+        assert config.name == "Renamed"
+
+
 class TestBusinessRulesValidation:
     """Test BusinessRulesValidator service validation rules."""
 
@@ -721,11 +998,13 @@ class TestBusinessRulesValidation:
 
     def test_client_without_server_produces_warning(self):
         """Rule 3: Client without server should produce a warning."""
-        # Pydantic requires clients to have a target, so we point them at each other
+        # Pydantic requires a client to have a target, and two clients that
+        # target each other depend on each other, a refused cycle: the client
+        # targets a peer instead
         tc = self._make_test_config(
             {
-                "client1": ("iut", "client", "client2"),
-                "client2": ("testers", "client", "client1"),
+                "client1": ("iut", "client", "peer1"),
+                "peer1": ("testers", "peer", None),
             }
         )
         result = self._validate(tc)
@@ -829,7 +1108,6 @@ if __name__ == "__main__":
         test_service.test_service_config_serialization()
         print("✓ ServiceConfig tests passed")
 
-        # Test TestConfig
         test_test_config = TestTestConfig()
         test_test_config.test_test_config_minimal()
         test_test_config.test_test_config_complete()
@@ -837,7 +1115,6 @@ if __name__ == "__main__":
         test_test_config.test_test_config_serialization()
         print("✓ TestConfig tests passed")
 
-        # Test ExperimentConfig
         test_experiment = TestExperimentConfig()
         test_experiment.test_experiment_config_defaults()
         test_experiment.test_experiment_config_with_metadata()

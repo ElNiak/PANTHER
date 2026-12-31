@@ -1,3 +1,5 @@
+"""Base configuration dataclass for the network environments."""
+
 from dataclasses import dataclass, field
 from typing import List
 
@@ -21,9 +23,17 @@ class EnvironmentConfig:
         type: Environment type identifier (set by each plugin).
         enable_background_monitoring: Run health checks in background thread.
         monitoring_interval_seconds: Seconds between health check polls.
-        failure_threshold_count: Consecutive failures before termination.
+        failure_threshold_count: Consecutive failures before termination. With
+            docker_compose, a service has failed when this many checks in a row
+            count a failure of it. A tester's exit, or an exit with 0 or 124, is
+            no failure. The check that reaches this count ends the test, unless
+            continue_on_failure or allow_partial_deployment keeps it running. A
+            failed service in critical_services ends the test whatever those two
+            say.
         allow_partial_deployment: Continue if some services fail to start.
-        critical_services: Services that must stay healthy for the experiment.
+        critical_services: Services whose failure ends the test. A planned
+            exit (0 or 124) of such a service while a tester runs does not end it.
+            Only docker_compose reads this setting.
     """
 
     type: str = MISSING

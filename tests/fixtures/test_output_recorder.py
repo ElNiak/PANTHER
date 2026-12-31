@@ -1,5 +1,4 @@
-"""
-Test Output Recorder - Comprehensive test output capture and logging
+"""Test Output Recorder - Comprehensive test output capture and logging.
 
 This module provides utilities for recording test outputs, results, and metrics
 to files for analysis and documentation purposes.
@@ -128,7 +127,6 @@ class TestOutputRecorder:
 
             result = subprocess.run(*args, **kwargs, capture_output=True, text=True)
 
-            # Record the output
             self.record_output(f"Command: {args[0]}", "command")
             if result.stdout:
                 self.record_output(result.stdout, "stdout")
@@ -155,7 +153,6 @@ class TestOutputRecorder:
         captured_calls = []
 
         def mock_function(*args, **kwargs):
-            # Record the call
             call_record = {
                 "function": f"{module_path}.{function_name}",
                 "args": str(args),
@@ -172,7 +169,6 @@ class TestOutputRecorder:
                 original_func = getattr(module, function_name)
                 result = original_func(*args, **kwargs)
 
-                # Record result
                 call_record["result"] = str(result)
                 self.record_output(
                     f"Function call: {module_path}.{function_name} -> {result}",
@@ -264,9 +260,7 @@ class TestOutputRecorder:
                     status_emoji = (
                         "✅"
                         if result["result"] == "PASS"
-                        else "❌"
-                        if result["result"] == "FAIL"
-                        else "⏭️"
+                        else "❌" if result["result"] == "FAIL" else "⏭️"
                     )
                     f.write(f"### {status_emoji} {test_case}\n\n")
                     f.write(f"**Result:** {result['result']}\n\n")
@@ -489,7 +483,6 @@ class TestMetricsCollector:
         with open(analysis_file, "w") as f:
             json.dump(analysis, f, indent=2)
 
-        # Generate report
         self._generate_metrics_report(analysis)
 
         return analysis

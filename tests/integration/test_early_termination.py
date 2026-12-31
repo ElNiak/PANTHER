@@ -1,9 +1,8 @@
 """Integration tests for early termination feature with non-blocking monitoring."""
 
-import threading
 import time
 from pathlib import Path
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -86,13 +85,11 @@ class TestEarlyTermination:
             docker_compose_env, services, mock_env_config
         )
 
-        # Start monitoring
         monitor.start_monitoring()
         assert monitor.monitoring_active
         assert monitor.monitor_thread is not None
         assert monitor.monitor_thread.is_alive()
 
-        # Stop monitoring
         monitor.stop_monitoring()
         assert not monitor.monitoring_active
         # Give thread time to stop
@@ -109,7 +106,6 @@ class TestEarlyTermination:
         # Mock service as unhealthy
         docker_compose_env._is_service_ready = Mock(return_value=False)
 
-        # Start monitoring
         monitor.start_monitoring()
 
         # Wait for failure threshold to be exceeded
@@ -130,7 +126,6 @@ class TestEarlyTermination:
         assert docker_compose_env._early_termination_reason is not None
         assert "failing_service" in docker_compose_env._early_termination_reason
 
-        # Stop monitoring
         monitor.stop_monitoring()
 
     def test_critical_service_triggers_termination(
@@ -148,7 +143,6 @@ class TestEarlyTermination:
 
         docker_compose_env._is_service_ready = Mock(side_effect=mock_is_ready)
 
-        # Start monitoring
         monitor.start_monitoring()
 
         # Wait for failure detection
@@ -275,7 +269,6 @@ class TestEarlyTermination:
         mock_event_manager.get_observer_by_type = Mock(return_value=mock_observer)
         test_case.event_manager = mock_event_manager
 
-        # Mock emitters
         test_case.step_emitter = Mock()
         test_case.experiment_emitter = Mock()
 
@@ -286,7 +279,6 @@ class TestEarlyTermination:
         assert mock_env_manager.should_terminate_early.called
         assert test_case.experiment_emitter.emit_finished_early.called
 
-    @pytest.mark.requires_docker
     def test_end_to_end_early_termination(self, docker_compose_env, mock_env_config):
         """End-to-end test of early termination with real threading."""
         services = ["service1", "service2"]

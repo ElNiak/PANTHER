@@ -5,28 +5,16 @@ logging:
 paths:
   output_dir: "outputs"
   log_dir: "outputs/logs"
-  config_dir: "panther/configs"
   plugin_dir: "panther/plugins"
 
 docker:
   build_docker_image: True
 
 tests:
-  - name: "Test - Strace - QUIC IyvClient-Server Communication Test"
-    description: "Verify that the Picoquic server can communicate with the Ivy-Tester client over Shadow network."
+  - name: "Test - Localhost - QUIC IvyClient-Server Communication Test"
+    description: "Verify that the Picoquic server can communicate with the Ivy-Tester client in one container on localhost."
     network_environment:
-      type: "shadow_ns"  # Environment plugin name
-      general:
-        stop_time: 100 # TODO - copy from timeout
-        model_unblocked_syscall_latency: false
-      experimental:
-        strace_logging_mode: "standard"
-      network:
-        latency: 10
-        jitter: 10
-        packet_loss: 0.0
-      host_option_defaults:
-        pcap_enabled: true
+      type: "localhost_single_container"  # Environment plugin name
       # should_no_be_ignore : "should_no_be_ignore"
     iterations: 1
     should_be_ignore : "should_be_ignore"
@@ -36,7 +24,7 @@ tests:
         name: "picoquic_server"
         timeout: 100
         implementation:
-          name: "picoquic_shadow" # parameters are presents in folder plugins/services/implementations/quic/picoquic/config.yaml
+          name: "picoquic" # parameters are presents in folder plugins/services/implementations/quic/picoquic/config.yaml
           type: "IUT" # plugin is present plugins/services/iut/quic/picoquic
           # should_no_be_ignore : "should_no_be_ignore"
         protocol: # plugin is present plugins/services/iut/quic
@@ -60,33 +48,20 @@ tests:
           name: "quic"
           version: "rfc9000"
           role: "client"
-          target: "picoquic_server"  # Docker Compose service name
+          target: "picoquic_server"  # the other service's name
         ports:
           - "5000:5000"
           - "4987:4987"
           - "8081:8081"
         generate_new_certificates: True
     steps:
-      wait: 100  # seconds to wait during the test
+      wait: 400  # seconds to wait during the test
 
-  - name: "Test - Strace - QUIC IvyServer-client Communication Test"
-    description: "Verify that the Picoquic client can communicate with the Ivy-Tester server over Shadow NS network."
+  - name: "Test - Localhost - QUIC IvyServer-client Communication Test"
+    description: "Verify that the Picoquic client can communicate with the Ivy-Tester server in one container on localhost."
     network_environment:
-      type: "shadow_ns"  # Environment plugin name
-      general:
-        stop_time: 100 # TODO - copy from timeout
-        model_unblocked_syscall_latency: false
-      experimental:
-        strace_logging_mode: "standard"
-      network:
-        latency: 10
-        jitter: 10
-        packet_loss: 0.0
-      host_option_defaults:
-        pcap_enabled: true
+      type: "localhost_single_container"  # Environment plugin name
       # should_no_be_ignore : "should_no_be_ignore"
-    execution_environment:
-      - type: "strace"
     iterations: 1
     should_be_ignore : "should_be_ignore"
     services:
@@ -95,14 +70,14 @@ tests:
         name: "picoquic_client"
         timeout: 100
         implementation:
-          name: "picoquic_shadow" # parameters are presents in folder plugins/services/implementations/quic/picoquic/config.yaml
+          name: "picoquic" # parameters are presents in folder plugins/services/implementations/quic/picoquic/config.yaml
           type: "IUT" # plugin is present plugins/services/iut/quic/picoquic
           # should_no_be_ignore : "should_no_be_ignore"
         protocol: # plugin is present plugins/services/iut/quic
           name: "quic"
           version: "rfc9000"
           role: "client"
-          target: "ivy_server"  # Docker Compose service name
+          target: "ivy_server"  # the other service's name
         ports:
           - "4443:4443"
           - "8080:8080"  # Health check endpoint
@@ -120,11 +95,11 @@ tests:
           name: "quic"
           version: "rfc9000"
           role: "server"
-          target: "picoquic_client"  # Docker Compose service name
+          target: "picoquic_client"  # the other service's name
         ports:
           - "5000:5000"
           - "4987:4987"
           - "8081:8081"
         generate_new_certificates: True
     steps:
-      wait: 100  # seconds to wait during the test
+      wait: 400  # seconds to wait during the test

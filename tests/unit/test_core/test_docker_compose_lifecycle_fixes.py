@@ -11,6 +11,7 @@ Tests cover:
 """
 
 import logging
+import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch
 
@@ -55,6 +56,9 @@ class TestDockerComposeConfigTimeout:
 # ---------------------------------------------------------------------------
 
 
+SUCCEEDED = subprocess.CompletedProcess([], 0, "", "")
+
+
 def _make_lifecycle_manager(timeout=60):
     """Create a DockerComposeLifecycleManager with mocked dependencies."""
     from panther.plugins.environments.network_environment.docker_compose.docker_compose_lifecycle_manager import (
@@ -62,7 +66,7 @@ def _make_lifecycle_manager(timeout=60):
     )
 
     mock_executor = MagicMock()
-    mock_executor.execute_docker_command = MagicMock(return_value="ok")
+    mock_executor.execute_docker_command = MagicMock(return_value=SUCCEEDED)
 
     manager = DockerComposeLifecycleManager(
         services_managers=[],
@@ -126,7 +130,7 @@ class TestDockerComposeTeardown:
             docker_args = kwargs.get("docker_args", [])
             if "kill" in docker_args:
                 raise RuntimeError("No containers to kill")
-            return "ok"
+            return SUCCEEDED
 
         mock_executor.execute_docker_command.side_effect = side_effect
 

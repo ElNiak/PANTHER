@@ -1,8 +1,25 @@
 import os
 import subprocess
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.requires_docker
 
 env = os.environ.copy()
 env["COVERAGE_PROCESS_START"] = ".coveragerc"
+
+
+@pytest.fixture(autouse=True)
+def panther_has_a_home_of_its_own(tmp_path, monkeypatch):
+    """Keep the runs out of ~/.panther, where a build deletes a file.
+
+    The ``docker`` command still reads the developer's own settings, which name
+    its context and can hold the Buildx plugin.
+    """
+    settings = os.environ.get("DOCKER_CONFIG", str(Path.home() / ".docker"))
+    monkeypatch.setitem(env, "DOCKER_CONFIG", settings)
+    monkeypatch.setitem(env, "HOME", str(tmp_path))
 
 
 def test_cli_create_experiment_docker_compose_quic():
@@ -58,17 +75,6 @@ def test_cli_create_experiment_shadow_ns_quic_invalid_impl():
     assert result.returncode != 0
 
     # assert "All experiment tests completed." in result.stdout
-
-
-# def test_cli_create_experiment_shadow_ns_quic_determinism():
-#     result = subprocess.run(
-#         ["panther","--experiment-name", "test_experiment_quic_e2e_config_shadow_ns",
-#          "--experiment-config", "tests/e2e/quic_e2e_config_shadow_ns.yaml",],
-#         capture_output=True,
-#         text=True
-#     )
-#     assert result.returncode == 0
-#     assert "All experiment tests completed." in result.stdout
 
 
 def test_cli_create_experiment_not_existing():

@@ -8,13 +8,9 @@ import json
 from enum import Enum
 from typing import Dict, List, Literal, Optional
 
-import pytest
 from nicegui import ui
 from nicegui.testing.screen import Screen
 from pydantic import BaseModel, Field
-
-pytestmark = [pytest.mark.integration]
-
 
 # ── Test models ───────────────────────────────────────────────────
 
@@ -131,7 +127,7 @@ class CategoryModel(BaseModel):
 
 def _setup_form_page(model_cls, instance=None, config=None):
     """Set up a page with PydanticForm + Get Value bridge button."""
-    from panther.webapp.components.forms.pydantic_form import FormConfig, PydanticForm
+    from panther.webapp.components.forms.pydantic_form import PydanticForm
 
     form_ref = {}
 
@@ -173,8 +169,8 @@ def test_list_field_renders_as_textarea(screen: Screen):
     screen.should_contain("Percentiles")
 
 
-def test_number_field_respects_ge_constraint(screen: Screen):
-    """Optional[int] with ge=1 defaults to 1, not 0."""
+def test_optional_number_field_without_a_value_opens_empty(screen: Screen):
+    """Optional[int] with ge=1 and no value opens empty, not at 1 or 0."""
     from panther.webapp.components.forms.pydantic_form import PydanticForm
 
     class TestModel(BaseModel):
@@ -185,7 +181,8 @@ def test_number_field_respects_ge_constraint(screen: Screen):
         PydanticForm(TestModel)
 
     screen.open("/")
-    screen.should_contain_input("1")
+    screen.should_contain("Timeout")
+    screen.should_contain_input("")
 
 
 def test_form_get_set_roundtrip(screen: Screen):
@@ -395,7 +392,13 @@ def test_optional_model_toggle_on_shows_form(screen: Screen):
 
 def test_optional_model_toggle_off_returns_none(screen: Screen):
     """Start enabled, toggle off, get_value returns None for that field."""
-    _setup_form_page(OptionalOuterWithDefault)
+    from panther.webapp.components.forms.pydantic_form import FormConfig
+
+    # A section whose default a function builds starts enabled only when the
+    # form is asked to open with such defaults.
+    _setup_form_page(
+        OptionalOuterWithDefault, config=FormConfig(call_default_factory=True)
+    )
     screen.open("/")
     # Toggle off
     screen.click("Enable Extra")
@@ -620,7 +623,8 @@ def test_show_advanced_hides_and_shows_fields(screen: Screen):
     # "Debug Mode" should exist in the DOM (form2 renders it directly)
     dm_els = screen.selenium.find_elements(
         By.XPATH,
-        '//*[not(self::script) and not(self::style) and contains(text(), "Debug Mode")]',
+        "//*[not(self::script) and not(self::style)"
+        ' and contains(text(), "Debug Mode")]',
     )
     assert len(dm_els) > 0, "Debug Mode should exist in the DOM"
 
@@ -644,7 +648,10 @@ def test_group_by_category(screen: Screen):
 
 
 def test_port_widget_constraints(screen: Screen):
-    """widget_type='port' renders number input with min=0, max=65535."""
+    """widget_type='port' renders in the browser with its label and its value.
+
+    The input's bounds are checked by the unit tests of the port widget.
+    """
     from panther.webapp.components.forms.pydantic_form import PydanticForm
 
     @ui.page("/")
@@ -704,7 +711,8 @@ def test_global_config_renders_all_sections(screen: Screen):
     for section in ("Paths", "Docker"):
         els = screen.selenium.find_elements(
             By.XPATH,
-            f'//*[not(self::script) and not(self::style) and text()[contains(., "{section}")]]',
+            "//*[not(self::script) and not(self::style)"
+            f' and text()[contains(., "{section}")]]',
         )
         assert len(els) > 0, f"{section} section should exist in the DOM"
 

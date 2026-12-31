@@ -44,22 +44,29 @@ import json
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 try:
-    from jinja2 import Environment, FileSystemLoader, Template
+    from jinja2 import Environment, FileSystemLoader
 
     JINJA2_AVAILABLE = True
 except ImportError:
     JINJA2_AVAILABLE = False
 
+from panther import __version__
+from panther.core.utils.format_utils import markdown_cell, markdown_text
+
 from .status_collector import (
+    REPLAYS_NOTE,
     ExperimentStatus,
     ExperimentSummary,
-    ServiceHealthSummary,
+    ReplayCounts,
     StatusCollector,
     TestStatus,
 )
+
+if TYPE_CHECKING:
+    from panther.core.exceptions.fast_fail import FastFailHandler
 
 
 class ExperimentReporter:
@@ -125,17 +132,36 @@ class ExperimentReporter:
     **File Management**: Automatic output directory creation and structured file naming
     """
 
-    def __init__(self, experiment_dir: Path, experiment_name: Optional[str] = None):
+    def __init__(
+        self,
+        experiment_dir: Path,
+        experiment_name: Optional[str] = None,
+        fast_fail_handler: Optional["FastFailHandler"] = None,
+        teardown_failures: Optional[List[Dict[str, Any]]] = None,
+        replays: Optional[List[ReplayCounts]] = None,
+    ):
         """Initialize experiment reporter.
 
         Args:
             experiment_dir: Path to experiment output directory
             experiment_name: Optional experiment name override
+            fast_fail_handler: The experiment's fast-fail handler, from which
+                the reports learn whether fast-fail stopped the run (see
+                ``StatusCollector``)
+            teardown_failures: The failed teardowns the reports name, each with
+                its ``test``, ``folder``, ``environment``, ``error`` and
+                ``command`` (see ``ExperimentAnalysisMixin.failed_teardowns``)
+            replays: How the replays of each replayed test ended (see
+                ``ExperimentAnalysisMixin.replay_results``)
         """
         self.experiment_dir = Path(experiment_dir)
         self.experiment_name = experiment_name or self.experiment_dir.name
+        self.teardown_failures = teardown_failures or []
+        self.replays = replays or []
         self.logger = logging.getLogger(__name__)
-        self.status_collector = StatusCollector(self.experiment_dir)
+        self.status_collector = StatusCollector(
+            self.experiment_dir, fast_fail_handler=fast_fail_handler
+        )
 
         # Set up Jinja2 environment if available
         if JINJA2_AVAILABLE:
@@ -148,12 +174,23 @@ class ExperimentReporter:
                 # corrupt <, >, & in variable content.
                 autoescape=False,
             )
+            # For a text from a log, which may hold line breaks and markup
+            self.jinja_env.filters["markdown_cell"] = markdown_cell
+            self.jinja_env.filters["markdown_text"] = markdown_text
         else:
             self.jinja_env = None
             self.logger.warning("Jinja2 not available - using basic templates")
 
-    def generate_reports(self) -> Dict[str, bool]:
+    def generate_reports(self, include_markdown: bool = True) -> Dict[str, bool]:
         """Generate all experiment reports.
+
+        The JSON summary, ``experiment_summary.json``, is always written: the
+        web UI reads it.
+
+        Args:
+            include_markdown: Whether to write the human-readable
+                ``EXPERIMENT_REPORT.md``. When False it is not written and the
+                result has no ``"markdown"`` entry.
 
         Returns:
             Dict[str, bool]: Success status for each report type
@@ -161,14 +198,14 @@ class ExperimentReporter:
         results = {}
 
         try:
-            # Collect experiment summary
             summary = self.status_collector.collect_experiment_summary()
+            summary.teardown_failures = self.teardown_failures
+            summary.replays = self.replays
 
-            # Generate JSON report
             results["json"] = self._generate_json_report(summary)
 
-            # Generate Markdown report
-            results["markdown"] = self._generate_markdown_report(summary)
+            if include_markdown:
+                results["markdown"] = self._generate_markdown_report(summary)
 
             # Generate simple text summary if other formats fail
             if not any(results.values()):
@@ -231,9 +268,9 @@ class ExperimentReporter:
                 "panther_version": self._get_panther_version(),
                 "status_emoji": self._get_status_emoji(summary.status),
                 "duration_str": self._format_duration(summary.duration),
+                "replays_note": REPLAYS_NOTE,
             }
 
-            # Render template
             content = template.render(**context)
 
             # Write to file
@@ -274,11 +311,17 @@ class ExperimentReporter:
                 "",
             ]
 
+            if summary.replays:
+                lines.extend(["## Replays", REPLAYS_NOTE, ""])
+                lines.extend(
+                    f"- **{counts.test}**: {counts}" for counts in summary.replays
+                )
+                lines.append("")
+
             # Add individual test results
             if summary.tests:
                 lines.extend(["## Individual Test Results", ""])
 
-                # Passed tests
                 passed_tests = [
                     t for t in summary.tests if t.status == TestStatus.PASSED
                 ]
@@ -290,7 +333,6 @@ class ExperimentReporter:
                         )
                     lines.append("")
 
-                # Failed tests
                 failed_tests = [
                     t for t in summary.tests if t.status != TestStatus.PASSED
                 ]
@@ -301,23 +343,36 @@ class ExperimentReporter:
                             f"- **{test.name}** - Status: {test.status.value.title()} - Duration: {test.duration:.1f}s"
                         )
                         if test.error_message:
-                            lines.append(f"  - Error: {test.error_message}")
+                            lines.append(
+                                f"  - Error: {markdown_text(test.error_message)}"
+                            )
                         if test.fast_fail_triggered:
                             lines.append("  - ⚡ Fast-fail triggered")
                     lines.append("")
+
+            if summary.teardown_failures:
+                lines.extend(["## Failed Teardowns", ""])
+                for failure in summary.teardown_failures:
+                    lines.append(
+                        f"- **{failure['test']}** (`{failure['folder']}`, "
+                        f"{failure['environment']}): {failure['error']}"
+                    )
+                    if failure["command"]:
+                        lines.append(
+                            f"  - Remove what is left with: `{failure['command']}`"
+                        )
+                lines.append("")
 
             # Service health summary (if available), grouped by test
             if summary.services:
                 lines.extend(["## Service Health Summary", ""])
 
-                # Group services by test_name
+                # Group services by test_name. They come test by test, in the
+                # order of the configuration file, which a sort would lose
                 from itertools import groupby as _groupby
 
-                sorted_services = sorted(
-                    summary.services, key=lambda s: s.test_name or ""
-                )
                 for test_name, test_services_iter in _groupby(
-                    sorted_services, key=lambda s: s.test_name or "Unknown"
+                    summary.services, key=lambda s: s.test_name or "Unknown"
                 ):
                     test_services = list(test_services_iter)
                     lines.append(f"### Test: {test_name}")
@@ -349,12 +404,8 @@ class ExperimentReporter:
                                     phases = f"{done}/{len(svc.phases_completed)}"
                                 else:
                                     phases = "N/A"
-                                ec = (
-                                    str(svc.exit_code)
-                                    if svc.exit_code is not None
-                                    else "N/A"
-                                )
-                                err = svc.error_summary or "None"
+                                ec = svc.exit_code_text
+                                err = markdown_cell(svc.error_summary or "None")
                                 lines.append(
                                     f"| {svc.service_name} | {svc.status} | {comp} | {phases} | {ec} | {err} |"
                                 )
@@ -375,7 +426,8 @@ class ExperimentReporter:
                 lines.extend(
                     [
                         "- **⚡ Fast-Fail Triggered**: Yes",
-                        f"- **Termination Reason**: {summary.fast_fail.reason or 'Unknown'}",
+                        "- **Termination Reason**: "
+                        + markdown_text(summary.fast_fail.reason or "Unknown"),
                     ]
                 )
                 if summary.fast_fail.error_category:
@@ -387,7 +439,6 @@ class ExperimentReporter:
 
             lines.extend(["", ""])
 
-            # Resource usage
             lines.append("## Resource Usage")
             resource_items = []
             if summary.resources.peak_memory_mb:
@@ -400,7 +451,7 @@ class ExperimentReporter:
                 )
             if summary.resources.docker_images_created:
                 resource_items.append(
-                    f"- **Docker Images Created**: {summary.resources.docker_images_created}"
+                    f"- **Docker Image Builds**: {summary.resources.docker_images_created}"
                 )
             if summary.resources.total_log_size_mb:
                 resource_items.append(
@@ -515,28 +566,7 @@ class ExperimentReporter:
 
     def _get_panther_version(self) -> str:
         """Get PANTHER version string."""
-        try:
-            # Try to get version from package metadata
-            import pkg_resources
-
-            return pkg_resources.get_distribution("panther").version
-        except Exception:
-            try:
-                # Try to get from git if in development
-                import subprocess
-
-                result = subprocess.run(
-                    ["git", "describe", "--tags", "--always"],
-                    capture_output=True,
-                    text=True,
-                    cwd=Path(__file__).parent.parent.parent.parent,
-                )
-                if result.returncode == 0:
-                    return f"dev-{result.stdout.strip()}"
-            except Exception:
-                pass
-
-        return "Development"
+        return __version__
 
     def generate_quick_summary(self) -> Optional[str]:
         """Generate a quick one-line summary for logging.

@@ -4,9 +4,6 @@ This module provides color codes for different event types to improve
 readability and user experience in console and log outputs.
 """
 
-import os
-import sys
-
 # Map PANTHER event types to colorlog colors
 EVENT_LOG_COLORS = {
     "error": "bold_red",
@@ -63,25 +60,3 @@ def get_severity_indicator(event_type: str) -> str:
         return "[DATA]"
     else:
         return "[EVENT]"
-
-
-def is_terminal_capable() -> bool:
-    """Check if the current terminal supports color output.
-
-    Returns:
-        bool: True if terminal supports colors, False otherwise
-    """
-    # Check if we're in a terminal
-    if not hasattr(sys.stdout, "isatty") or not sys.stdout.isatty():
-        return False
-
-    # Check environment variables
-    if os.environ.get("NO_COLOR"):
-        return False
-
-    if os.environ.get("FORCE_COLOR"):
-        return True
-
-    # Check TERM environment variable
-    term = os.environ.get("TERM", "")
-    return term not in ["dumb", "unknown"]

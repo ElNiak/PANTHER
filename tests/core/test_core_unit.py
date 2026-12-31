@@ -4,19 +4,19 @@ This module tests the core components that consume configuration data,
 including experiment_manager.py and related core functionality.
 """
 
+import logging
 import shutil
-
-# Import the classes under test
-import sys
 import tempfile
 from pathlib import Path
 from unittest.mock import Mock, mock_open, patch
 
 import pytest
 
-sys.path.insert(0, "/Users/elniak/Documents/Project/PANTHER")
+# Import the classes under test
 from panther.config.core.models.experiment import ExperimentConfig, TestConfig
 from panther.config.core.models.global_config import GlobalConfig, PathsConfig
+from panther.core.docker_builder.docker_builder import DockerBuilder
+from panther.core.exceptions.experiment_exceptions import ExperimentInitializationError
 from panther.core.experiment_manager import ExperimentManager
 from panther.core.observer.management.event_manager import EventManager
 from panther.plugins.plugin_manager import PluginManager as RealPluginManager
@@ -37,22 +37,53 @@ def reset_singletons():
     of_mod._observer_factory = None
 
 
+@pytest.fixture
+def temp_output_dir():
+    """Create a temporary output directory, and check that no log stays in it.
+
+    LoggerFactory gives the root logger a file handler on the log file it holds.
+    One left in the removed folder would keep later tests' loggers without a
+    file, so each test's managers must be cleaned up by then (``managers``).
+    """
+    temp_dir = tempfile.mkdtemp(prefix="panther_test_output_")
+    yield Path(temp_dir)
+    folder = Path(temp_dir).resolve()
+    left_open = [
+        handler.baseFilename
+        for handler in logging.getLogger().handlers
+        if isinstance(handler, logging.FileHandler)
+        and Path(handler.baseFilename).resolve().is_relative_to(folder)
+    ]
+    shutil.rmtree(temp_dir, ignore_errors=True)
+    assert left_open == [], "a manager of this test was not cleaned up"
+
+
+@pytest.fixture
+def mock_global_config(temp_output_dir):
+    """Create a global configuration with temp output dir."""
+    return GlobalConfig(
+        paths=PathsConfig(output_dir=str(temp_output_dir)),
+    )
+
+
+@pytest.fixture
+def managers(temp_output_dir):
+    """Collect a test's managers, and clean each up before their folder goes.
+
+    A manager's cleanup takes LoggerFactory off the manager's log file. The
+    Docker step is kept away from any real daemon.
+    """
+    made = []
+    yield made
+    with patch.object(
+        DockerBuilder, "get_instance", side_effect=RuntimeError("no Docker here")
+    ):
+        for manager in made:
+            manager.cleanup()
+
+
 class TestExperimentManager:
     """Comprehensive tests for ExperimentManager class."""
-
-    @pytest.fixture
-    def temp_output_dir(self):
-        """Create a temporary output directory."""
-        temp_dir = tempfile.mkdtemp(prefix="panther_test_output_")
-        yield Path(temp_dir)
-        shutil.rmtree(temp_dir, ignore_errors=True)
-
-    @pytest.fixture
-    def mock_global_config(self, temp_output_dir):
-        """Create a global configuration with temp output dir."""
-        return GlobalConfig(
-            paths=PathsConfig(output_dir=str(temp_output_dir)),
-        )
 
     @pytest.fixture
     def mock_experiment_config(self):
@@ -61,19 +92,22 @@ class TestExperimentManager:
         mock_test_config = Mock(spec=TestConfig)
         mock_test_config.name = "test_experiment"
         mock_test_config.description = "Test experiment description"
+        mock_test_config.iterations = 1
         mock_config.tests = [mock_test_config]
         return mock_config
 
     @pytest.fixture
-    def experiment_manager(self, mock_global_config):
+    def experiment_manager(self, mock_global_config, managers):
         """Create an ExperimentManager instance for testing."""
         with patch("panther.core.experiment_manager.PluginManager"):
-            return ExperimentManager(
+            manager = ExperimentManager(
                 global_config=mock_global_config, experiment_name="test_experiment"
             )
+        managers.append(manager)
+        return manager
 
     def test_experiment_manager_initialization(
-        self, mock_global_config, temp_output_dir
+        self, mock_global_config, temp_output_dir, managers
     ):
         """Test ExperimentManager initialization."""
         with patch(
@@ -82,6 +116,7 @@ class TestExperimentManager:
             manager = ExperimentManager(
                 global_config=mock_global_config, experiment_name="test_experiment"
             )
+            managers.append(manager)
 
             # Verify basic attributes
             assert manager.global_config == mock_global_config
@@ -94,12 +129,13 @@ class TestExperimentManager:
             # Verify plugin manager is initialized
             mock_plugin_manager.assert_called_once()
 
-    def test_experiment_manager_unique_naming(self, mock_global_config):
+    def test_experiment_manager_unique_naming(self, mock_global_config, managers):
         """Test that experiment names include timestamps and experiment name."""
         with patch("panther.core.experiment_manager.PluginManager"):
             manager = ExperimentManager(
                 global_config=mock_global_config, experiment_name="test"
             )
+            managers.append(manager)
 
             # Name should contain both a timestamp portion and the experiment name
             assert "test" in manager.experiment_name
@@ -108,13 +144,14 @@ class TestExperimentManager:
             assert len(parts) >= 3  # date, time parts, and experiment name
 
     def test_experiment_manager_directory_creation(
-        self, mock_global_config, temp_output_dir
+        self, mock_global_config, temp_output_dir, managers
     ):
         """Test that ExperimentManager creates required directories."""
         with patch("panther.core.experiment_manager.PluginManager"):
             manager = ExperimentManager(
                 global_config=mock_global_config, experiment_name="directory_test"
             )
+            managers.append(manager)
 
             # Verify directories are created
             assert manager.experiment_dir.exists()
@@ -171,9 +208,12 @@ class TestExperimentManager:
             with pytest.raises(Exception, match="Plugin validation failed"):
                 experiment_manager.initialize_experiments(mock_experiment_config)
 
-    def test_save_configuration(self, experiment_manager, mock_experiment_config):
+    def test_save_configuration(self, experiment_manager):
         """Test configuration saving."""
-        experiment_manager.experiment_config = mock_experiment_config
+        # A real experiment: its dump is the mapping that is saved
+        experiment_manager.experiment_config = ExperimentConfig.model_construct(
+            tests=[]
+        )
 
         with (
             patch("builtins.open", mock_open()) as mock_file,
@@ -190,15 +230,19 @@ class TestExperimentManager:
             # Verify OmegaConf was used to serialize config
             assert mock_omega_conf.to_yaml.call_count == 2  # global + experiment
 
-    def test_save_configuration_file_error(
-        self, experiment_manager, mock_experiment_config
-    ):
+    def test_save_configuration_file_error(self, experiment_manager):
         """Test configuration saving with file write error."""
-        experiment_manager.experiment_config = mock_experiment_config
+        experiment_manager.experiment_config = ExperimentConfig.model_construct(
+            tests=[]
+        )
 
         with patch("builtins.open", side_effect=IOError("Permission denied")):
-            with pytest.raises(IOError, match="Permission denied"):
+            with pytest.raises(
+                ExperimentInitializationError, match="Permission denied"
+            ) as raised:
                 experiment_manager._save_configuration()
+
+        assert isinstance(raised.value.__cause__, OSError)
 
     @patch("panther.core.experiment_manager.TestCase")
     def test_initialize_test_cases_success(
@@ -209,6 +253,9 @@ class TestExperimentManager:
         mock_test_config = Mock()
         mock_test_config.name = "test_case_1"
         mock_test_config.description = "A test case"
+        mock_test_config.iterations = 1
+        mock_test_config.replays.return_value = [mock_test_config]
+        mock_test_config.services = {}
         mock_experiment_config.tests = [mock_test_config]
         experiment_manager.experiment_config = mock_experiment_config
 
@@ -240,6 +287,9 @@ class TestExperimentManager:
             mock_test_config = Mock(spec=TestConfig)
             mock_test_config.name = f"test_case_{i}"
             mock_test_config.description = f"Test case {i}"
+            mock_test_config.iterations = 1
+            mock_test_config.replays.return_value = [mock_test_config]
+            mock_test_config.services = {}
             mock_test_configs.append(mock_test_config)
 
         mock_experiment_config.tests = mock_test_configs
@@ -393,16 +443,17 @@ class TestExperimentManager:
             result = experiment_manager.plugin_manager.discover_plugins()
             assert len(result) == 2
 
-    def test_experiment_manager_file_system_operations(
-        self, experiment_manager, mock_experiment_config
-    ):
+    def test_experiment_manager_file_system_operations(self, experiment_manager):
         """Test file system operations in ExperimentManager."""
         # Test directory creation
         assert experiment_manager.experiment_dir.exists()
         assert experiment_manager.logs_dir.exists()
 
         # Test file creation during configuration save
-        experiment_manager.experiment_config = mock_experiment_config
+        # A real experiment: its dump is the mapping that is saved
+        experiment_manager.experiment_config = ExperimentConfig.model_construct(
+            tests=[]
+        )
 
         with (
             patch("builtins.open", mock_open()) as mock_file,
@@ -415,12 +466,13 @@ class TestExperimentManager:
             expected_path = experiment_manager.experiment_dir / "experiment_config.yaml"
             mock_file.assert_called_once_with(expected_path, "w", encoding="utf-8")
 
-    def test_experiment_manager_resource_cleanup(self, mock_global_config):
+    def test_experiment_manager_resource_cleanup(self, mock_global_config, managers):
         """Test resource cleanup in ExperimentManager."""
         with patch("panther.core.experiment_manager.PluginManager"):
             manager = ExperimentManager(
                 global_config=mock_global_config, experiment_name="cleanup_test"
             )
+            managers.append(manager)
 
             experiment_dir = manager.experiment_dir
             logs_dir = manager.logs_dir
@@ -429,8 +481,9 @@ class TestExperimentManager:
             assert experiment_dir.exists()
             assert logs_dir.exists()
 
-            # After manager goes out of scope, directories should still exist
-            # (ExperimentManager doesn't auto-cleanup, that's by design)
+            # Dropping this reference to the manager removes no directory
+            # (ExperimentManager doesn't auto-cleanup, that's by design; the
+            # managers fixture cleans it up once the test is over)
             del manager
             assert experiment_dir.exists()
             assert logs_dir.exists()
@@ -439,22 +492,8 @@ class TestExperimentManager:
 class TestExperimentManagerEdgeCases:
     """Edge case tests for ExperimentManager."""
 
-    @pytest.fixture
-    def temp_output_dir(self):
-        """Create a temporary output directory."""
-        temp_dir = tempfile.mkdtemp(prefix="panther_test_output_")
-        yield Path(temp_dir)
-        shutil.rmtree(temp_dir, ignore_errors=True)
-
-    @pytest.fixture
-    def mock_global_config(self, temp_output_dir):
-        """Create a global configuration with temp output dir."""
-        return GlobalConfig(
-            paths=PathsConfig(output_dir=str(temp_output_dir)),
-        )
-
     def test_experiment_manager_with_special_characters_in_name(
-        self, mock_global_config
+        self, mock_global_config, managers
     ):
         """Test ExperimentManager with special characters in experiment name."""
         special_names = [
@@ -471,6 +510,7 @@ class TestExperimentManagerEdgeCases:
                 manager = ExperimentManager(
                     global_config=mock_global_config, experiment_name=name
                 )
+                managers.append(manager)
 
                 # Should handle special characters gracefully
                 sanitized = name.replace("/", "_").replace("\\", "_")
@@ -480,7 +520,7 @@ class TestExperimentManagerEdgeCases:
                 assert sanitized in manager.experiment_name
                 assert manager.experiment_dir.exists()
 
-    def test_experiment_manager_with_very_long_name(self, mock_global_config):
+    def test_experiment_manager_with_very_long_name(self, mock_global_config, managers):
         """Test ExperimentManager with very long experiment name."""
         long_name = "a" * 200  # Very long name
 
@@ -488,36 +528,63 @@ class TestExperimentManagerEdgeCases:
             manager = ExperimentManager(
                 global_config=mock_global_config, experiment_name=long_name
             )
+            managers.append(manager)
 
             # Should handle long names (may truncate)
             assert manager.experiment_name is not None
             assert len(manager.experiment_name) > 0
             assert manager.experiment_dir.exists()
 
-    def test_experiment_manager_concurrent_initialization(self, mock_global_config):
+    def test_experiment_manager_releases_a_relative_log_from_another_directory(
+        self, monkeypatch, temp_output_dir, managers
+    ):
+        """Its cleanup finds its own log after the working directory changed.
+
+        The temp_output_dir fixture checks that no log stays open. It and the
+        managers' cleanup end before monkeypatch, so from that directory.
+        """
+        elsewhere = temp_output_dir / "elsewhere"
+        elsewhere.mkdir()
+        monkeypatch.chdir(temp_output_dir)
+        with patch("panther.core.experiment_manager.PluginManager"):
+            manager = ExperimentManager(
+                global_config=GlobalConfig(paths=PathsConfig(output_dir="out")),
+                experiment_name="relative_test",
+            )
+        managers.append(manager)
+
+        monkeypatch.chdir(elsewhere)
+        manager.logger.warning("logged from elsewhere")
+
+        log_file = temp_output_dir / manager.experiment_dir / "experiment.log"
+        assert "logged from elsewhere" in log_file.read_text()
+
+    def test_experiment_manager_concurrent_initialization(
+        self, mock_global_config, managers
+    ):
         """Test concurrent ExperimentManager initialization."""
         import threading
 
-        managers = []
-
         def create_manager(idx):
-            with patch("panther.core.experiment_manager.PluginManager"):
-                manager = ExperimentManager(
-                    global_config=mock_global_config,
-                    experiment_name=f"concurrent_test_{idx}",
-                )
-                managers.append(manager)
+            manager = ExperimentManager(
+                global_config=mock_global_config,
+                experiment_name=f"concurrent_test_{idx}",
+            )
+            managers.append(manager)
 
         # Create multiple threads with distinct names to guarantee uniqueness
         threads = [threading.Thread(target=create_manager, args=(i,)) for i in range(3)]
 
-        # Start all threads
-        for thread in threads:
-            thread.start()
+        # One patch for all threads: patches that threads enter and leave in turn
+        # can restore each other's mock and leave it for the tests that follow
+        with patch("panther.core.experiment_manager.PluginManager"):
+            # Start all threads
+            for thread in threads:
+                thread.start()
 
-        # Wait for completion
-        for thread in threads:
-            thread.join()
+            # Wait for completion
+            for thread in threads:
+                thread.join()
 
         # Verify all managers were created
         assert len(managers) == 3
@@ -525,11 +592,10 @@ class TestExperimentManagerEdgeCases:
         for manager in managers:
             assert "concurrent_test" in manager.experiment_name
 
-    def test_experiment_manager_memory_stress(self, mock_global_config):
+    def test_experiment_manager_memory_stress(self, mock_global_config, managers):
         """Test ExperimentManager under memory stress conditions."""
         with patch("panther.core.experiment_manager.PluginManager"):
             # Create many managers to test memory handling
-            managers = []
             for i in range(10):
                 manager = ExperimentManager(
                     global_config=mock_global_config, experiment_name=f"stress_test_{i}"
@@ -540,6 +606,3 @@ class TestExperimentManagerEdgeCases:
             for manager in managers:
                 assert manager.experiment_dir.exists()
                 assert manager.logger is not None
-
-            # Cleanup
-            del managers

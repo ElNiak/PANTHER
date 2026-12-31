@@ -1,0 +1,62 @@
+# lsquic (LiteSpeed QUIC, pinned to v4.0.9 by its version config) as the QUIC server,
+# tested by the Ivy QUIC tester as the client.
+#
+#   panther run --config experiment-config/protocols/quic/experiment_config_quic_lsquic.yaml
+
+logging:
+  level: ERROR
+  format: "%(asctime)s [%(levelname)s] - %(module)s - %(message)s"
+
+paths:
+  output_dir: "outputs"
+  log_dir: "outputs/logs"
+  plugin_dir: "panther/plugins"
+
+docker:
+  force_build_docker_image: false
+  log_docker_image_build: true
+  use_buildx: true
+
+tests:
+  - name: "lsquic Server with Ivy Client"
+    description: "The Ivy QUIC tester runs its stream test as a client against an lsquic server."
+    network_environment:
+      type: "docker_compose"
+    iterations: 1
+    services:
+      lsquic_server:
+        name: "lsquic_server"
+        timeout: 200
+        implementation:
+          name: "lsquic"
+          type: "iut"
+        protocol:
+          name: "quic"
+          version: "rfc9000"
+          role: "server"
+        # QUIC runs over UDP: the server's port is published as UDP.
+        ports:
+          - "4443:4443/udp"
+        # The server's -c option reads /opt/certs/cert.pem and key.pem, which
+        # exist only when PANTHER generates and mounts them. The generated
+        # certificate's CN is panther.local; lsquic picks the certificate by the
+        # -c domain (servername, the SNI the Ivy client sends), not by its CN.
+        generate_new_certificates: true
+
+      ivy_client:
+        name: "ivy_client"
+        timeout: 200
+        implementation:
+          name: "panther_ivy"
+          type: "testers"
+          test: quic_server_test_stream
+        protocol:
+          name: "quic"
+          version: "rfc9000"
+          role: "client"
+          target: "lsquic_server"
+        ports:
+          - "5001:5001"
+        generate_new_certificates: False
+    steps:
+      wait: 540

@@ -1,9 +1,8 @@
-"""Tests for webapp UI components (data/logic only, no NiceGUI runtime)."""
+"""Tests for webapp UI components: their data, and the health card."""
 
 import pytest
 
 
-@pytest.mark.unit
 class TestStatusBadge:
     def test_color_mapping(self):
         from panther.webapp.components.status.status_badge import _STATUS_COLORS
@@ -29,7 +28,6 @@ class TestStatusBadge:
             assert status in _STATUS_COLORS
 
 
-@pytest.mark.unit
 class TestErrorBoundary:
     def test_import(self):
         from panther.webapp.components.status.error_boundary import error_boundary
@@ -37,7 +35,6 @@ class TestErrorBoundary:
         assert callable(error_boundary)
 
 
-@pytest.mark.unit
 class TestNotifications:
     def test_imports(self):
         from panther.webapp.components.status.notifications import (
@@ -53,7 +50,6 @@ class TestNotifications:
         )
 
 
-@pytest.mark.unit
 class TestExperimentProgress:
     def test_import(self):
         from panther.webapp.components.status.progress_bar import ExperimentProgress
@@ -61,7 +57,6 @@ class TestExperimentProgress:
         assert ExperimentProgress is not None
 
 
-@pytest.mark.unit
 class TestComponentExports:
     def test_init_exports(self):
         from panther.webapp.components import (
@@ -88,3 +83,33 @@ class TestComponentExports:
                 status_badge,
             ]
         )
+
+
+class TestServiceHealthCard:
+    @pytest.mark.parametrize(
+        ("exit_code", "exit_note", "shown"),
+        [
+            (1, "violation reported", ["Exit code: 1 (violation reported)"]),
+            (139, None, ["Exit code: 139"]),
+            (0, ["x"], ["Exit code: 0 (['x'])"]),
+            (None, None, []),
+        ],
+        ids=["noted", "bare", "a-note-of-any-type", "no-code"],
+    )
+    def test_the_card_shows_the_exit_code_with_its_note(
+        self, render_client, exit_code, exit_note, shown
+    ):
+        from nicegui import ui
+
+        from panther.webapp.components import service_health_card
+
+        service = {"service_name": "s", "exit_code": exit_code, "exit_note": exit_note}
+        with render_client("/exit-note-card") as client:
+            service_health_card(service)
+            texts = [
+                element.text
+                for element in client.layout.descendants()
+                if isinstance(element, ui.label)
+            ]
+
+        assert [text for text in texts if text.startswith("Exit code")] == shown

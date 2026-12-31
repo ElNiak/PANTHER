@@ -3,15 +3,16 @@
 Tests thread error detection functionality, configuration handling, and command generation.
 """
 
-from pathlib import Path
-from typing import List
-from unittest.mock import MagicMock, Mock, call, patch
+import inspect
+import re
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
 from panther.config.core.models.global_config import GlobalConfig
-from panther.core.observer.management.event_manager import EventManager
-from panther.plugins.environments.config_schema import EnvironmentConfig
+from panther.plugins.environments.execution_environment.command_generation_utils import (  # noqa: E501
+    ExecutionEnvironmentCommandBuilder,
+)
 from panther.plugins.environments.execution_environment.helgrind.config_schema import (
     HelgrindConfig,
 )
@@ -19,6 +20,45 @@ from panther.plugins.environments.execution_environment.helgrind.helgrind import
     HelgrindEnvironment,
 )
 from panther.plugins.services.services_interface import IServiceManager
+
+
+def _post_processing_calls(command_builder):
+    """Return each add_post_processing call's arguments, by parameter name.
+
+    Each call is bound to the method's signature, so a call passing its
+    arguments by position reads the same as one passing them by keyword.
+
+    Args:
+        command_builder: The mock command builder the plugin was given.
+
+    Returns:
+        A list of dicts from parameter name to value, defaults included, in
+        call order.
+    """
+    signature = inspect.signature(
+        ExecutionEnvironmentCommandBuilder.add_post_processing
+    )
+    calls = []
+    for call in command_builder.add_post_processing.call_args_list:
+        bound = signature.bind(command_builder, *call.args, **call.kwargs)
+        bound.apply_defaults()
+        calls.append(dict(bound.arguments))
+    return calls
+
+
+def _post_processing_steps(command_builder):
+    """Return each add_post_processing call's file type, input file and output file.
+
+    Args:
+        command_builder: The mock command builder the plugin was given.
+
+    Returns:
+        A list of (file_type, input_file, output_file) tuples, in call order.
+    """
+    return [
+        (arguments["file_type"], arguments["input_file"], arguments["output_file"])
+        for arguments in _post_processing_calls(command_builder)
+    ]
 
 
 class TestHelgrindEnvironmentInitialization:
@@ -142,7 +182,6 @@ class TestHelgrindCommandGeneration:
         assert "--log-file=/tmp/helgrind.log" in command
         assert "--history-level=full" in command
         assert "--conflict-cache-size=1000000" in command
-        assert "--cache-size=32M" in command
 
     @patch(
         "panther.plugins.environments.execution_environment.base_execution_environment.BaseExecutionEnvironment.standardized_environment_initialization"
@@ -164,7 +203,7 @@ class TestHelgrindCommandGeneration:
         command = env._build_helgrind_command("/tmp/helgrind.log")
 
         assert "--xml=yes" in command
-        assert "--xml-file=/tmp/helgrind.log.xml" in command
+        assert "--xml-file=/tmp/helgrind.log.%p.xml" in command
 
     @patch(
         "panther.plugins.environments.execution_environment.base_execution_environment.BaseExecutionEnvironment.standardized_environment_initialization"
@@ -274,27 +313,6 @@ class TestHelgrindCommandGeneration:
     @patch(
         "panther.plugins.environments.execution_environment.base_execution_environment.BaseExecutionEnvironment.standardized_environment_initialization"
     )
-    def test_build_helgrind_command_with_cache_size(
-        self, mock_std_init, temp_output_dir, event_manager
-    ):
-        """Test helgrind command generation with custom cache size."""
-        config = HelgrindConfig(cache_size=64)
-
-        env = HelgrindEnvironment(
-            env_config_to_test=config,
-            output_dir=temp_output_dir,
-            env_type="execution",
-            env_sub_type="helgrind",
-            event_manager=event_manager,
-        )
-
-        command = env._build_helgrind_command("/tmp/helgrind.log")
-
-        assert "--cache-size=64M" in command
-
-    @patch(
-        "panther.plugins.environments.execution_environment.base_execution_environment.BaseExecutionEnvironment.standardized_environment_initialization"
-    )
     def test_build_helgrind_command_with_suppression_file(
         self, mock_std_init, temp_output_dir, event_manager
     ):
@@ -343,11 +361,12 @@ class TestHelgrindCommandGeneration:
     @patch(
         "panther.plugins.environments.execution_environment.base_execution_environment.BaseExecutionEnvironment.standardized_environment_initialization"
     )
+    @pytest.mark.parametrize("verbosity", [0, 1, 2, 3])
     def test_build_helgrind_command_with_verbosity(
-        self, mock_std_init, temp_output_dir, event_manager
+        self, mock_std_init, temp_output_dir, event_manager, verbosity
     ):
-        """Test helgrind command generation with verbosity level."""
-        config = HelgrindConfig(verbosity=2)
+        """Each verbosity level adds one separate --verbose option."""
+        config = HelgrindConfig(verbosity=verbosity)
 
         env = HelgrindEnvironment(
             env_config_to_test=config,
@@ -359,7 +378,8 @@ class TestHelgrindCommandGeneration:
 
         command = env._build_helgrind_command("/tmp/helgrind.log")
 
-        assert "--verbose--verbose" in command  # Two verbose flags for level 2
+        assert command.split().count("--verbose") == verbosity
+        assert "--verbose--verbose" not in command
 
     @patch(
         "panther.plugins.environments.execution_environment.base_execution_environment.BaseExecutionEnvironment.standardized_environment_initialization"
@@ -476,32 +496,6 @@ class TestHelgrindCommandInterface:
         # Falls back to env_config_to_test.output_file or absolute default
         assert "--log-file=" in command
 
-    @patch(
-        "panther.plugins.environments.execution_environment.base_execution_environment.BaseExecutionEnvironment.standardized_environment_initialization"
-    )
-    def test_to_command_with_pid_warning(
-        self, mock_std_init, temp_output_dir, event_manager
-    ):
-        """Test to_command logs warning when PID is provided."""
-        config = HelgrindConfig()
-        env = HelgrindEnvironment(
-            env_config_to_test=config,
-            output_dir=temp_output_dir,
-            env_type="execution",
-            env_sub_type="helgrind",
-            event_manager=event_manager,
-        )
-
-        mock_logger = MagicMock()
-        env._logger = mock_logger
-
-        command = env.to_command(pid=1234)
-
-        # Should log warning about PID not being supported
-        mock_logger.warning.assert_called_once()
-        assert "PID parameter" in str(mock_logger.warning.call_args)
-        assert "1234" in str(mock_logger.warning.call_args)
-
 
 class TestHelgrindAnalysisCommands:
     """Test suite for helgrind analysis and post-processing."""
@@ -534,8 +528,8 @@ class TestHelgrindAnalysisCommands:
         mock_builder.add_post_processing.assert_called_once()
 
         # Verify the post-processing command content
-        call_args = mock_builder.add_post_processing.call_args
-        processing_command = call_args[1]["processing_command"]
+        [arguments] = _post_processing_calls(mock_builder)
+        processing_command = arguments["processing_command"]
 
         assert "Helgrind Thread Error Analysis for test_service" in processing_command
         assert "Thread Error Summary" in processing_command
@@ -552,14 +546,18 @@ class TestHelgrindAnalysisCommands:
     @patch(
         "panther.plugins.environments.execution_environment.base_execution_environment.BaseExecutionEnvironment.standardized_environment_initialization"
     )
-    def test_add_helgrind_analysis_commands_with_detailed_analysis(
+    def test_add_helgrind_analysis_commands_with_generate_detailed(
         self, mock_std_init, temp_output_dir, event_manager
     ):
-        """Test helgrind analysis with detailed analysis enabled."""
-        config = HelgrindConfig()
-        # generate_detailed_analysis is not a declared field; set it as an
-        # extra attribute so _get_config_value (getattr) picks it up.
-        config.generate_detailed_analysis = True  # type: ignore[attr-defined]
+        """A config built with generate_detailed_analysis True adds the detailed step.
+
+        The summary step and the detailed step are both added, and the detailed
+        report's output file is registered as helgrind_detailed. The detailed
+        command names no other file than that one and the Helgrind log. That is
+        a guard: it does not show what the command reads from the log, which
+        the tests that run the step show.
+        """
+        config = HelgrindConfig(generate_detailed_analysis=True)
 
         env = HelgrindEnvironment(
             env_config_to_test=config,
@@ -578,8 +576,18 @@ class TestHelgrindAnalysisCommands:
             mock_builder, "/tmp/helgrind.log", "/tmp/helgrind_summary.txt"
         )
 
-        # Verify both basic and detailed post-processing were added
-        assert mock_builder.add_post_processing.call_count == 2
+        # The summary step, then the detailed step writing the registered file,
+        # each reading the Helgrind log
+        assert _post_processing_steps(mock_builder) == [
+            ("helgrind_summary", "/tmp/helgrind.log", "/tmp/helgrind_summary.txt"),
+            ("helgrind_detailed", "/tmp/helgrind.log", "/tmp/helgrind_detailed.txt"),
+        ]
+        # The detailed command names the log it reads and the file it writes only
+        detailed_command = _post_processing_calls(mock_builder)[1]["processing_command"]
+        assert set(re.findall(r"/tmp/[\w.]+", detailed_command)) == {
+            "/tmp/helgrind.log",
+            "/tmp/helgrind_detailed.txt",
+        }
 
         # Verify detailed file was registered
         mock_builder.register_output_file.assert_called_once_with(
@@ -587,37 +595,6 @@ class TestHelgrindAnalysisCommands:
             extension="detailed.txt",
             description="Detailed Helgrind race condition analysis",
         )
-
-    @patch(
-        "panther.plugins.environments.execution_environment.base_execution_environment.BaseExecutionEnvironment.standardized_environment_initialization"
-    )
-    def test_add_helgrind_analysis_commands_with_generate_detailed(
-        self, mock_std_init, temp_output_dir, event_manager
-    ):
-        """Test helgrind analysis triggers detailed analysis via config attribute."""
-        config = HelgrindConfig()
-        # Set generate_detailed_analysis as extra attribute on the config
-        config.generate_detailed_analysis = True  # type: ignore[attr-defined]
-
-        env = HelgrindEnvironment(
-            env_config_to_test=config,
-            output_dir=temp_output_dir,
-            env_type="execution",
-            env_sub_type="helgrind",
-            event_manager=event_manager,
-        )
-
-        # Create mock command builder
-        mock_builder = Mock()
-        mock_builder.service_name = "test_service"
-        mock_builder.register_output_file.return_value = "/tmp/helgrind_detailed.txt"
-
-        env._add_helgrind_analysis_commands(
-            mock_builder, "/tmp/helgrind.log", "/tmp/helgrind_summary.txt"
-        )
-
-        # Should generate detailed analysis
-        assert mock_builder.add_post_processing.call_count == 2
 
 
 class TestHelgrindPluginSpecificSetup:
@@ -660,7 +637,6 @@ class TestHelgrindPluginSpecificSetup:
         mock_cmd_builder.build_and_apply.return_value = ["command1", "command2"]
         mock_builder.return_value = mock_cmd_builder
 
-        # Create mock service
         service = self.create_mock_service()
 
         with patch.object(env, "register_output_file") as mock_register:
@@ -689,8 +665,8 @@ class TestHelgrindPluginSpecificSetup:
                 assert second_call[1]["file_type"] == "helgrind_summary"
                 assert second_call[1]["extension"] == "txt"
 
-                # Verify conditional wrapper was added
-                mock_cmd_builder.add_conditional_wrapper.assert_called_once()
+                # Verify the wrapper was added
+                mock_cmd_builder.add_wrapper_command.assert_called_once()
 
                 # Verify post-processing was added
                 mock_cmd_builder.add_post_processing.assert_called()
@@ -774,10 +750,10 @@ class TestHelgrindPluginSpecificSetup:
     @patch(
         "panther.plugins.environments.execution_environment.base_execution_environment.BaseExecutionEnvironment.standardized_environment_initialization"
     )
-    def test_setup_conditional_wrapper_details(
+    def test_setup_wraps_the_service_with_to_command(
         self, mock_std_init, mock_builder, temp_output_dir, event_manager
     ):
-        """Test that setup uses conditional wrapper for Valgrind availability."""
+        """Test that setup hands the builder to_command as the service's wrapper."""
         config = HelgrindConfig()
         env = HelgrindEnvironment(
             env_config_to_test=config,
@@ -802,20 +778,20 @@ class TestHelgrindPluginSpecificSetup:
             with patch.object(env, "modify_service_commands"):
                 env._setup_plugin_specific_environment([service], "test_timestamp")
 
-                # Verify conditional wrapper was called with correct parameters
-                mock_cmd_builder.add_conditional_wrapper.assert_called_once()
-                call_args = mock_cmd_builder.add_conditional_wrapper.call_args
+                # The wrapper is to_command for the registered log, without "$@"
+                mock_cmd_builder.add_wrapper_command.assert_called_once()
+                kwargs = mock_cmd_builder.add_wrapper_command.call_args.kwargs
 
-                assert (
-                    call_args[1]["condition"] == "command -v valgrind >/dev/null 2>&1"
+                assert kwargs["main_command_wrapper"] == env.to_command(
+                    output_file="/tmp/helgrind.log"
                 )
-                assert "valgrind" in call_args[1]["wrapper_command"]
-                assert "--tool=helgrind" in call_args[1]["wrapper_command"]
-                assert (
-                    call_args[1]["fallback_message"]
-                    == "Valgrind not found - Helgrind thread error detection disabled"
+                assert kwargs["main_command_wrapper"].startswith(
+                    "/usr/bin/valgrind --tool=helgrind --log-file=/tmp/helgrind.log "
                 )
-                assert call_args[1]["is_critical"] is False
+                assert '"$@"' not in kwargs["main_command_wrapper"]
+                # The default format, text, has no report of an earlier start to delete
+                assert kwargs["setup_commands"] is None
+                assert kwargs["is_critical"] is False
 
 
 class TestHelgrindEnvironmentUpdates:
@@ -874,7 +850,9 @@ class TestHelgrindErrorHandling:
         # Create service without service_name attribute
         service = Mock(spec=IServiceManager)
         del service.service_name  # Remove service_name attribute
-        service.__class__.__name__ = "TestHelgrindServiceManager"
+        # A class of its own: a mock with a spec reports the spec's class,
+        # and renaming that would rename IServiceManager itself.
+        service.__class__ = type("TestHelgrindServiceManager", (), {})
 
         with patch(
             "panther.plugins.environments.execution_environment.helgrind.helgrind.create_execution_environment_builder"
@@ -940,7 +918,6 @@ class TestHelgrindErrorHandling:
             HelgrindConfig(verbosity=5)
 
 
-@pytest.mark.unit
 class TestHelgrindIntegration:
     """Integration-like tests within unit test scope."""
 
@@ -960,7 +937,6 @@ class TestHelgrindIntegration:
             check_stack_refs=False,
             ignore_thread_creation=True,
             free_is_write=True,
-            cache_size=64,
             suppression_file="/tmp/suppressions.supp",
             show_below_main=True,
             track_fds=True,
@@ -984,22 +960,20 @@ class TestHelgrindIntegration:
         assert "--tool=helgrind" in command
         assert "--log-file=/tmp/test_helgrind.log" in command
         assert "--xml=yes" in command
-        assert "--xml-file=/tmp/test_helgrind.log.xml" in command
+        assert "--xml-file=/tmp/test_helgrind.log.%p.xml" in command
         assert "--history-level=approx" in command
         assert "--conflict-cache-size=5000000" in command
         assert "--track-lockorders=no" in command
         assert "--check-stack-refs=no" in command
         assert "--ignore-thread-creation=yes" in command
         assert "--free-is-write=yes" in command
-        assert "--cache-size=64M" in command
         assert "--suppressions=/tmp/suppressions.supp" in command
         assert "--show-below-main=yes" in command
         assert "--track-fds=yes" in command
         assert "--time-stamp=yes" in command
-        assert "--verbose--verbose" in command  # Two verbose flags
+        assert command.split().count("--verbose") == 2  # Two verbose options
         assert "--show-reachable=yes" in command
 
-        # Test to_command interface
         cmd_interface = env.to_command(output_file="/tmp/interface_test.log")
         assert "--log-file=/tmp/interface_test.log" in cmd_interface
 

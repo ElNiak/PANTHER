@@ -24,10 +24,6 @@ class EnvironmentEvent(BaseEvent):
         self.environment_name = environment_name
         self.environment_type = environment_type
 
-    def get_full_name(self) -> str:
-        """Get the full event name with environment prefix."""
-        return f"environment.{self.name}"
-
 
 class EnvironmentCreatedEvent(EnvironmentEvent):
     """Event emitted when an environment is created."""
@@ -476,35 +472,6 @@ class EnvironmentResourceEvent(EnvironmentEvent):
         self.resource_type = resource_type
         self.resource_action = resource_action
         self.resource_details = resource_details or {}
-
-
-class EnvironmentConfigurationEvent(EnvironmentEvent):
-    """Event emitted for environment configuration changes."""
-
-    def __init__(
-        self,
-        environment_id: str,
-        environment_name: str,
-        environment_type: str,
-        config_change: str,
-        old_config: Optional[Dict[str, Any]] = None,
-        new_config: Optional[Dict[str, Any]] = None,
-    ):
-        """Initialize environment configuration event."""
-        super().__init__(
-            "configuration",
-            environment_id,
-            environment_name,
-            environment_type,
-            {
-                "config_change": config_change,
-                "old_config": old_config or {},
-                "new_config": new_config or {},
-            },
-        )
-        self.config_change = config_change
-        self.old_config = old_config or {}
-        self.new_config = new_config or {}
 
 
 class EnvironmentMonitoringEvent(EnvironmentEvent):
@@ -1012,39 +979,6 @@ class OutputCollectionStartedEvent(EnvironmentEvent):
         )
         self.collection_targets = collection_targets or []
         self.collection_config = collection_config or {}
-
-
-class OutputCollectedEvent(EnvironmentEvent):
-    """Event emitted when an output is collected from an execution environment."""
-
-    def __init__(
-        self,
-        environment_id: str,
-        environment_name: str,
-        environment_type: str,
-        output_type: str,
-        output_path: str,
-        output_size: Optional[int] = None,
-        metadata: Optional[Dict[str, Any]] = None,
-    ):
-        """Initialize output collected event."""
-        super().__init__(
-            "output_collected",
-            environment_id,
-            environment_name,
-            environment_type,
-            {
-                "output_type": output_type,
-                "output_path": output_path,
-                "output_size": output_size,
-                "metadata": metadata or {},
-                "action": "output_collected",
-            },
-        )
-        self.output_type = output_type
-        self.output_path = output_path
-        self.output_size = output_size
-        self.metadata = metadata or {}
 
 
 class OutputsCollectedEvent(EnvironmentEvent):

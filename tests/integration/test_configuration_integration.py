@@ -1,6 +1,5 @@
 """Integration tests for configuration system interactions."""
 
-import tempfile
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -8,7 +7,7 @@ import pytest
 import yaml
 from omegaconf import OmegaConf
 
-pytestmark = [pytest.mark.integration, pytest.mark.config_validation]
+pytestmark = [pytest.mark.config_validation]
 
 
 class TestConfigurationPluginIntegration:
@@ -173,7 +172,7 @@ class TestConfigurationValidationIntegration:
 
     def test_service_config_validation_chain(self):
         """Test that service configuration validation works across plugin interfaces."""
-        from panther.plugins.services.services_interface import (
+        from panther.plugins.services.service_manager_mixin import (
             RUN_CMD_SCHEMA,
             validate_structure,
         )
@@ -198,7 +197,7 @@ class TestConfigurationValidationIntegration:
                 "command_binary": "picoquic_server",
                 "command_args": "-c /certs/cert.pem -k /certs/key.pem",
                 "timeout": 120,
-                "command_env": {"QUIC_LOG": "1"},
+                "environment": {"QUIC_LOG": "1"},
             },
             "post_run_cmds": ["echo 'Post-run'"],
         }
@@ -208,6 +207,11 @@ class TestConfigurationValidationIntegration:
             validate_structure(valid_command_structure, RUN_CMD_SCHEMA)
         except Exception as e:
             pytest.fail(f"Valid command structure failed validation: {e}")
+
+        # A structure with a wrong type is refused, by its place
+        wrong_type = {**valid_command_structure, "compile_cmds": "make build"}
+        with pytest.raises(TypeError, match="Expected list at 'root.compile_cmds'"):
+            validate_structure(wrong_type, RUN_CMD_SCHEMA)
 
         # Test service config has required fields
         required_fields = ["implementation", "protocol", "timeout"]
@@ -310,7 +314,7 @@ class TestConfigurationTemplateIntegration:
             mock_renderer.return_value = mock_instance
 
             # Test configuration parameter injection
-            service_config = {
+            service_config = {  # noqa: F841
                 "service_name": "test_server",
                 "implementation": {"name": "picoquic"},
                 "protocol": {"name": "quic", "role": "server"},
@@ -461,7 +465,6 @@ class TestMultiServiceConfigurationIntegration:
         assert ivy_service["implementation"]["test"] == "quic_client_test_max"
         assert len(ivy_service["ports"]) == 2
 
-        # Test IUT configuration
         iut_service = ivy_config["services"]["implementation_under_test"]
         assert iut_service["implementation"]["type"] == "iut"
         assert iut_service["protocol"]["target"] == "ivy_tester"

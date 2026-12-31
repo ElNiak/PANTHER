@@ -1,12 +1,11 @@
-"""
-Service Manager Utilities
+"""Service Manager Utilities.
 
 This module provides common utilities and mixins for service managers,
 integrating with PANTHER's existing patterns and interfaces.
 """
 
 import logging
-from typing import Any, Optional, Union
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -18,27 +17,6 @@ class ServiceManagerUtilities:
     """
 
     @staticmethod
-    def standardize_initialization_logging(
-        logger: logging.Logger, implementation_name: str, service_config: Any
-    ) -> None:
-        """
-        Standardize initialization logging across service managers.
-
-        Args:
-            logger: Logger instance
-            implementation_name: Name of the implementation
-            service_config: Service configuration object
-        """
-        logger.debug(
-            "Initializing %s service manager for '%s'",
-            logger.name or "Service",
-            implementation_name,
-        )
-        logger.debug(
-            "Loaded %s configuration: %s", logger.name or "Service", service_config
-        )
-
-    @staticmethod
     def setup_service_attributes(
         service_manager: Any,
         service_config_to_test: Any,
@@ -46,8 +24,7 @@ class ServiceManagerUtilities:
         protocol: Any,
         implementation_name: str,
     ) -> None:
-        """
-        Set up standard service manager attributes.
+        """Set up standard service manager attributes.
 
         Args:
             service_manager: Service manager instance

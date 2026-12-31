@@ -282,6 +282,25 @@ class TestConfigGenerateCommand:
         content = output_file.read_text()
         assert "Basic PANTHER Configuration Template" in content
 
+    def test_the_advanced_template_sets_no_user_mapping(self, cli_runner, temp_dir):
+        """The advanced template's docker section sets the image build only."""
+        output_file = temp_dir / "advanced_config.yaml"
+        result = cli_runner.invoke(
+            cli,
+            [
+                "config",
+                "generate",
+                "--template",
+                "advanced",
+                "--output",
+                str(output_file),
+            ],
+        )
+        assert result.exit_code == 0
+
+        generated = yaml.safe_load(output_file.read_text(encoding="utf-8"))
+        assert generated["docker"] == {"force_build_docker_image": False}
+
 
 class TestConfigDesignCommand:
     """Test the config design subcommand."""
@@ -365,7 +384,7 @@ class TestConfigDesignCommand:
         assert output_file.read_text() == "existing config"
 
     def test_design_from_existing_file(self, cli_runner, temp_dir, sample_config_file):
-        """Test design starting from existing file."""
+        """Test design adds its fixed test after an existing file's tests."""
         output_file = temp_dir / "modified_config.yaml"
 
         result = cli_runner.invoke(
@@ -381,8 +400,14 @@ class TestConfigDesignCommand:
             ],
         )
 
-        # Should handle the from-file option
-        assert result.exit_code is not None
+        assert result.exit_code == 0, result.output
+        written = yaml.safe_load(output_file.read_text())
+        assert [test["name"] for test in written["tests"]] == [
+            "Test Config",
+            "Auto-generated Test",
+        ]
+        # The file's own sections are kept
+        assert written["paths"] == {"output_dir": "outputs"}
 
     def test_design_keyboard_interrupt(self, cli_runner, temp_dir):
         """Test handling of keyboard interrupt in design mode."""

@@ -1,8 +1,10 @@
 """Smoke tests for webapp application factory and components."""
 
+import re
+from pathlib import Path
 from typing import Optional
 
-import pytest
+from packaging.requirements import Requirement
 from pydantic import BaseModel
 
 
@@ -18,7 +20,6 @@ class DashboardStats(BaseModel):
     config_loaded: Optional[str] = None
 
 
-@pytest.mark.unit
 class TestAppFactory:
     def test_webapp_import(self):
         from panther.webapp import create_app
@@ -34,7 +35,16 @@ class TestAppFactory:
         assert create_app is not None
 
 
-@pytest.mark.unit
+def test_the_web_extra_takes_only_a_nicegui_that_filters_a_reports_html():
+    """Before 3.7.0, ui.markdown shows the HTML in a run's report as it is."""
+    pyproject = Path(__file__).resolve().parents[3] / "pyproject.toml"
+    [line] = re.findall(r'"(nicegui[^"]*)"', pyproject.read_text(encoding="utf-8"))
+    allowed = Requirement(line).specifier
+
+    assert "3.6.1" not in allowed
+    assert "3.7.0" in allowed
+
+
 class TestApiModels:
     def test_config_validation_result(self):
         valid = ConfigValidationResult(valid=True)
@@ -57,12 +67,11 @@ class TestApiModels:
         assert stats.plugin_count == 5
 
 
-@pytest.mark.unit
 class TestComponents:
     def test_layout_nav_items(self):
         from panther.webapp.components.layout import NAV_ITEMS
 
-        assert len(NAV_ITEMS) == 6
+        assert len(NAV_ITEMS) == 7
         paths = [item[0] for item in NAV_ITEMS]
         assert "/" in paths
         assert "/config" in paths

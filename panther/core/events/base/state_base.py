@@ -6,8 +6,7 @@ managers in the event system:
 - `BaseState` -- Base ``Enum`` for entity-specific states.
 - `StateTransition` -- Records a single state change with metadata.
 - `StateManager` -- Abstract state machine that validates transitions
-  against an allowed-transitions map, maintains full transition history, and
-  provides time-in-state queries.
+  against an allowed-transitions map and maintains full transition history.
 
 Example:
     Define a custom state machine::
@@ -95,8 +94,8 @@ class StateTransition:
 class StateManager(ABC):
     """Abstract base state manager for entity lifecycle tracking.
 
-    Manages allowed state transitions, maintains a full transition history,
-    and provides time-in-state queries.  Subclasses must implement
+    Manages allowed state transitions and maintains a full transition
+    history.  Subclasses must implement
     `_define_allowed_transitions()` and call `setup_transitions()`
     before using ``transition_to()``.
 
@@ -140,16 +139,6 @@ class StateManager(ABC):
     def setup_transitions(self) -> None:
         """Setup allowed transitions for this state manager."""
         self.allowed_transitions = self._define_allowed_transitions()
-
-    def get_current_state(self) -> BaseState:
-        """Get the current state."""
-        with self._lock:
-            return self.current_state
-
-    def get_state_history(self) -> List[StateTransition]:
-        """Get the complete state transition history."""
-        with self._lock:
-            return self.state_history.copy()
 
     def can_transition_to(self, target_state: BaseState) -> bool:
         """Check if transition to target state is allowed.
@@ -206,37 +195,6 @@ class StateManager(ABC):
 
         self.logger.debug(f"State transition: {transition}")
         return True
-
-    def is_in_state(self, state: BaseState) -> bool:
-        """Check if currently in specified state."""
-        return self.current_state == state
-
-    def is_in_any_state(self, states: Set[BaseState]) -> bool:
-        """Check if currently in any of the specified states."""
-        return self.current_state in states
-
-    def get_time_in_current_state(self) -> Optional[float]:
-        """Get time spent in current state in seconds.
-
-        Returns:
-            Time in seconds, or None if no transitions recorded
-        """
-        with self._lock:
-            if not self.state_history:
-                return None
-            last_transition = self.state_history[-1]
-            return (datetime.now() - last_transition.timestamp).total_seconds()
-
-    def get_last_transition(self) -> Optional[StateTransition]:
-        """Get the most recent state transition."""
-        with self._lock:
-            return self.state_history[-1] if self.state_history else None
-
-    def reset_to_initial_state(self, initial_state: BaseState) -> None:
-        """Reset to initial state and clear history."""
-        with self._lock:
-            self.current_state = initial_state
-            self.state_history = [StateTransition(None, initial_state, trigger="reset")]
 
     def __str__(self) -> str:
         """Return human-readable string representation."""

@@ -1,13 +1,52 @@
 """Mixin for standardized subprocess execution with logging."""
 
+import errno
 import os
+import shlex
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import AbstractSet, Dict, FrozenSet, List, Optional
 
+from panther.config.core.utils.sensitive_keys import mask_json_strings
+from panther.core.command_processor import masked_output
 from panther.core.exceptions.fast_fail import DockerComposeException
+from panther.plugins.environments.network_environment.link_safe_copy import (
+    RefusedPlaceError,
+    opener_below,
+)
+
+# How many of stderr's last lines execute_with_logging logs when a command fails
+STDERR_TAIL_LINES = 10
+# How many characters of those lines it keeps, the last ones
+STDERR_TAIL_CHARS = 2000
+
+# A background monitor's thread runs docker commands through the same executor
+# as the main thread, so the command logs they share are appended under one lock
+_COMMAND_LOG_LOCK = threading.Lock()
+
+# How the opening of a command log fails when a container takes away what
+# stands in its place just then, or swaps it for a link or for a named pipe, or
+# swaps the folder of the logs for a link (ENOTDIR)
+_SWAPPED_PLACE_ERRORS = (errno.ENOENT, errno.ELOOP, errno.ENXIO, errno.ENOTDIR)
+
+# The program names whose failure raises DockerComposeException (fast-fail)
+DOCKER_PROGRAMS = ("docker", "docker-compose")
+
+
+def _runs_docker(command: List[str]) -> bool:
+    """Tell whether a command's program is docker or docker-compose."""
+    return os.path.basename(command[0]) in DOCKER_PROGRAMS
+
+
+def _decoded(output) -> Optional[str]:
+    """Return a timed-out call's partial output as text, bad bytes replaced."""
+    if isinstance(output, bytes):
+        return output.decode("utf-8", errors="replace")
+    return output
 
 
 @dataclass
@@ -22,24 +61,37 @@ class CommandResult:
 
 
 class SubprocessExecutorMixin:
-    """
-    Mixin providing standardized subprocess execution with consistent error handling and logging.
+    """Mixin providing standardized subprocess execution with consistent error handling and logging.
 
     This mixin eliminates duplicated subprocess execution patterns across network environments.
     """
 
+    # What a container left in the places of command logs, each said once
+    _refused_command_logs: FrozenSet[str] = frozenset()
+
+    # The variables of the services that take in a secret from another variable,
+    # for an environment that finds them; the logs of docker commands hide them
+    secret_bearing: AbstractSet[str] = frozenset()
+
     def execute_command(
         self,
         command: List[str],
-        timeout: Optional[int] = None,
+        timeout: Optional[float] = None,
         capture_output: bool = True,
         check: bool = True,
         cwd: Optional[str] = None,
         env: Optional[Dict[str, str]] = None,
         log_prefix: Optional[str] = None,
     ) -> CommandResult:
-        """
-        Execute a command with standardized error handling and logging.
+        """Execute a command with standardized error handling and logging.
+
+        Output is read as UTF-8 whatever the host's encoding: a byte that is not
+        valid UTF-8 becomes U+FFFD instead of raising.
+
+        With ``log_prefix``, each call's output is appended to the command's log
+        files, a timed-out call's partial output too. A failed command logs its
+        exit code and stderr at ERROR, and is not logged again as an execution
+        failure.
 
         Args:
             command: Command and arguments to execute
@@ -54,7 +106,10 @@ class SubprocessExecutorMixin:
             CommandResult with execution details
 
         Raises:
-            subprocess.CalledProcessError: If check=True and command fails
+            subprocess.CalledProcessError: If check=True and a command other
+                than docker or docker-compose fails
+            DockerComposeException: If check=True and docker or docker-compose
+                fails
             subprocess.TimeoutExpired: If command exceeds timeout
             ValueError: If command contains security risks
         """
@@ -74,7 +129,6 @@ class SubprocessExecutorMixin:
 
         start_time = time.time()
 
-        # Log command execution
         self.logger.debug(f"Executing command: {' '.join(command)}")
         if cwd:
             self.logger.debug(f"Working directory: {cwd}")
@@ -85,119 +139,96 @@ class SubprocessExecutorMixin:
                 command,
                 capture_output=capture_output,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
                 check=False,  # We'll handle the check ourselves
                 cwd=cwd,
                 env=env,
             )
-
-            duration = time.time() - start_time
-
-            # Log output if prefix provided
-            if log_prefix and hasattr(self, "output_dir"):
-                self._write_command_logs(log_prefix, result.stdout, result.stderr)
-
-            # Create CommandResult
-            cmd_result = CommandResult(
-                returncode=result.returncode,
-                stdout=result.stdout if capture_output else "",
-                stderr=result.stderr if capture_output else "",
-                duration=duration,
-                command=command,
-            )
-
-            # Check return code if requested
-            if check and result.returncode != 0:
-                self.logger.error(
-                    f"Command failed with return code {result.returncode}: "
-                    f"{' '.join(command)}"
-                )
-                if result.stderr:
-                    self.logger.error(f"Error output: {result.stderr}")
-
-                # Check if this is a docker-compose command that should trigger fast-fail
-                if "docker-compose" in command[0] or "docker" in command[0]:
-                    raise DockerComposeException(
-                        f"Docker command failed with return code {result.returncode}",
-                        " ".join(command),
-                        result.returncode,
-                        result.stdout,
-                        result.stderr,
-                    )
-                else:
-                    # Raise CalledProcessError for non-docker commands
-                    raise subprocess.CalledProcessError(
-                        result.returncode, command, result.stdout, result.stderr
-                    )
-
-            self.logger.debug(
-                f"Command completed in {duration:.2f}s with return code {result.returncode}"
-            )
-
-            return cmd_result
-
         except subprocess.TimeoutExpired as e:
             self.logger.error(
                 f"Command timed out after {timeout}s: {' '.join(command)}"
             )
+            if log_prefix and hasattr(self, "output_dir"):
+                self._write_command_logs(
+                    log_prefix,
+                    command,
+                    f"timed out after {e.timeout} s",
+                    _decoded(e.stdout),
+                    _decoded(e.stderr),
+                )
             raise
         except Exception as e:
             self.logger.error(f"Command execution failed: {e}")
             raise
 
-    def execute_with_retry(
-        self, command: List[str], max_retries: int = 3, retry_delay: int = 5, **kwargs
-    ) -> CommandResult:
-        """
-        Execute command with automatic retry logic.
+        duration = time.time() - start_time
 
-        Args:
-            command: Command to execute
-            max_retries: Maximum number of retry attempts
-            retry_delay: Delay in seconds between retries
-            **kwargs: Additional arguments passed to execute_command
+        # Log output if prefix provided
+        if log_prefix and hasattr(self, "output_dir"):
+            self._write_command_logs(
+                log_prefix,
+                command,
+                f"exit {result.returncode}",
+                result.stdout,
+                result.stderr,
+            )
 
-        Returns:
-            CommandResult from successful execution
+        # Create CommandResult
+        cmd_result = CommandResult(
+            returncode=result.returncode,
+            stdout=result.stdout if capture_output else "",
+            stderr=result.stderr if capture_output else "",
+            duration=duration,
+            command=command,
+        )
 
-        Raises:
-            Exception: The last exception if all retries fail
-        """
-        last_exception = None
+        # Check return code if requested
+        if check and result.returncode != 0:
+            self.logger.error(
+                f"Command failed with return code {result.returncode}: "
+                f"{' '.join(command)}"
+            )
+            if result.stderr:
+                self.logger.error(f"Error output: {result.stderr}")
 
-        for attempt in range(max_retries + 1):
-            try:
-                return self.execute_command(command, **kwargs)
-            except Exception as e:
-                last_exception = e
-                if attempt < max_retries:
-                    self.logger.warning(
-                        f"Command failed (attempt {attempt + 1}/{max_retries + 1}), "
-                        f"retrying in {retry_delay}s: {e}"
-                    )
-                    time.sleep(retry_delay)
-                else:
-                    self.logger.error(
-                        f"Command failed after {max_retries + 1} attempts"
-                    )
+            # A docker or docker-compose failure triggers fast-fail
+            if _runs_docker(command):
+                raise DockerComposeException(
+                    f"Docker command failed with return code {result.returncode}",
+                    " ".join(command),
+                    result.returncode,
+                    result.stdout,
+                    result.stderr,
+                )
+            # Raise CalledProcessError for non-docker commands
+            raise subprocess.CalledProcessError(
+                result.returncode, command, result.stdout, result.stderr
+            )
 
-        raise last_exception
+        self.logger.debug(
+            f"Command completed in {duration:.2f}s with return code {result.returncode}"
+        )
+
+        return cmd_result
 
     def execute_docker_command(
         self,
         docker_args: List[str],
-        timeout: Optional[int] = 300,
+        timeout: Optional[float] = 300,
         check: bool = True,
         log_prefix: Optional[str] = None,
+        env: Optional[Dict[str, str]] = None,
     ) -> CommandResult:
-        """
-        Execute a Docker command with standard configuration.
+        """Execute a Docker command with standard configuration.
 
         Args:
             docker_args: Arguments to pass to docker command
             timeout: Command timeout (default 5 minutes)
             check: Whether to raise exception on failure
             log_prefix: Prefix for log files
+            env: Environment of the command; PANTHER's own when None
 
         Returns:
             CommandResult from docker command execution
@@ -208,6 +239,7 @@ class SubprocessExecutorMixin:
             timeout=timeout,
             check=check,
             log_prefix=log_prefix or f"docker_{docker_args[0]}",
+            env=env,
         )
 
     def execute_with_logging(
@@ -219,11 +251,21 @@ class SubprocessExecutorMixin:
         check: bool = True,
         **kwargs,
     ) -> CommandResult:
-        """
-        Execute command and write output to specified log files.
+        """Execute command and write output to specified log files.
 
         This method replicates the common pattern of opening log files
-        and writing command output to them.
+        and writing command output to them. When ``check`` is set and the
+        command fails, the last ``STDERR_TAIL_LINES`` lines of stderr are also
+        logged at ERROR, since Docker prints the error that stopped it last.
+        That record keeps only the last ``STDERR_TAIL_CHARS`` characters of
+        those lines, saying so when it cuts them; stderr with nothing but
+        whitespace logs no record. The record names the stderr file that
+        holds all of it; when that file could not be written, the record says
+        so and the whole stderr is logged at DEBUG, which reaches the run's
+        log file while ``debug_file_logging`` is on. A call that times out writes
+        the output it gave before the timeout, then raises. The files are
+        written as UTF-8, as the command logs are; a file that cannot be
+        written is reported at WARNING, and the command's own result stands.
 
         Args:
             command: Command to execute
@@ -244,33 +286,58 @@ class SubprocessExecutorMixin:
             f"execute_with_logging called with stderr_file={stderr_file}, type={type(stderr_file)}"
         )
 
-        # Ensure log directories exist
-        os.makedirs(os.path.dirname(stdout_file), exist_ok=True)
-        os.makedirs(os.path.dirname(stderr_file), exist_ok=True)
+        try:
+            result = self.execute_command(
+                command,
+                timeout=timeout,
+                check=False,  # We'll handle the check after writing logs
+                **kwargs,
+            )
+        except subprocess.TimeoutExpired as e:
+            # A timed-out call's partial output is kept, then the error stands
+            self._write_output_files(
+                stdout_file, stderr_file, _decoded(e.stdout), _decoded(e.stderr)
+            )
+            raise
 
-        # Execute command
-        result = self.execute_command(
-            command,
-            timeout=timeout,
-            check=False,  # We'll handle the check after writing logs
-            **kwargs,
+        written = self._write_output_files(
+            stdout_file, stderr_file, result.stdout, result.stderr
         )
-
-        # Write output to files
-        with open(stdout_file, "w") as f:
-            f.write(result.stdout)
-
-        with open(stderr_file, "w") as f:
-            f.write(result.stderr)
-
-        # Log file locations
-        self.logger.debug(f"Command stdout written to: {stdout_file}")
-        self.logger.debug(f"Command stderr written to: {stderr_file}")
 
         # Check return code if requested
         if check and result.returncode != 0:
-            # Check if this is a docker-compose command that should trigger fast-fail
-            if "docker-compose" in command[0] or "docker" in command[0]:
+            stderr_lines = (result.stderr or "").rstrip().splitlines()
+            tail = "\n".join(stderr_lines[-STDERR_TAIL_LINES:])
+            if tail:
+                cut = ""
+                if len(tail) > STDERR_TAIL_CHARS:
+                    tail = tail[-STDERR_TAIL_CHARS:]
+                    cut = f", cut to their last {STDERR_TAIL_CHARS} characters"
+                # The lines the record leaves out are kept only in the stderr
+                # file, so the record says when that file could not be written
+                if stderr_file in written:
+                    kept = f"all of it in {stderr_file}"
+                else:
+                    kept = (
+                        f"{stderr_file} could not be written; "
+                        "all of it is logged at DEBUG"
+                    )
+                    self.logger.debug(
+                        "Stderr of the failed command %s, all of it:\n%s",
+                        " ".join(command),
+                        result.stderr.rstrip(),
+                    )
+                self.logger.error(
+                    "Command failed with return code %s: %s\n"
+                    "Last lines of stderr%s (%s):\n%s",
+                    result.returncode,
+                    " ".join(command),
+                    cut,
+                    kept,
+                    tail,
+                )
+            # A docker or docker-compose failure triggers fast-fail
+            if _runs_docker(command):
                 raise DockerComposeException(
                     f"Docker command failed with return code {result.returncode}",
                     " ".join(command),
@@ -285,59 +352,6 @@ class SubprocessExecutorMixin:
 
         return result
 
-    def run_background_process(
-        self,
-        command: List[str],
-        log_prefix: str,
-        cwd: Optional[str] = None,
-        env: Optional[Dict[str, str]] = None,
-    ) -> subprocess.Popen:
-        """
-        Start a process in the background with logging.
-
-        Args:
-            command: Command to execute
-            log_prefix: Prefix for log files
-            cwd: Working directory
-            env: Environment variables
-
-        Returns:
-            Popen object for the background process
-        """
-        # Create log file paths
-        stdout_file = os.path.join(self.output_dir, "logs", f"{log_prefix}.log")
-        stderr_file = os.path.join(self.output_dir, "logs", f"{log_prefix}.err.log")
-
-        # Ensure log directory exists
-        os.makedirs(os.path.dirname(stdout_file), exist_ok=True)
-
-        # Open log files
-        stdout_handle = open(stdout_file, "w")
-        stderr_handle = open(stderr_file, "w")
-
-        self.logger.info(f"Starting background process: {' '.join(command)}")
-
-        # Start process
-        process = subprocess.Popen(
-            command,
-            stdout=stdout_handle,
-            stderr=stderr_handle,
-            cwd=cwd,
-            env=env,
-            text=True,
-        )
-
-        # Store process and file handles for cleanup
-        if hasattr(self, "processes"):
-            self.processes.append(process)
-
-        # Store file handles for cleanup (if needed)
-        process._log_files = (stdout_handle, stderr_handle)
-
-        self.logger.debug(f"Background process started with PID: {process.pid}")
-
-        return process
-
     def monitor_docker_container(
         self,
         container_name: str,
@@ -345,8 +359,7 @@ class SubprocessExecutorMixin:
         timeout: int = 60,
         check_interval: int = 5,
     ) -> bool:
-        """
-        Monitor Docker container status.
+        """Monitor Docker container status.
 
         Args:
             container_name: Name of container to monitor
@@ -379,20 +392,148 @@ class SubprocessExecutorMixin:
         self.logger.error(f"Container {container_name} did not start within {timeout}s")
         return False
 
-    def _write_command_logs(self, prefix: str, stdout: str, stderr: str) -> None:
-        """Write command output to log files."""
+    def _write_output_files(
+        self,
+        stdout_file: str,
+        stderr_file: str,
+        stdout: Optional[str],
+        stderr: Optional[str],
+    ) -> List[str]:
+        """Write a call's two streams to execute_with_logging's own files.
+
+        Each file is replaced, its folder made first, as UTF-8. The text comes
+        from the command's output decoded to str, which holds no character
+        UTF-8 cannot encode; the backslash escape that would write one is only
+        a guard. A stream with no output (None) writes an empty file. A file
+        that cannot be written, or whose folder cannot be made, is reported at
+        WARNING.
+
+        Args:
+            stdout_file: Path of the file for standard output.
+            stderr_file: Path of the file for standard error.
+            stdout: Standard output of the command, or None.
+            stderr: Standard error of the command, or None.
+
+        Returns:
+            The paths of the files written.
+        """
+        written = []
+        for path, text in ((stdout_file, stdout), (stderr_file, stderr)):
+            try:
+                folder = os.path.dirname(path)
+                if folder:
+                    os.makedirs(folder, exist_ok=True)
+                with open(path, "w", encoding="utf-8", errors="backslashreplace") as f:
+                    f.write(text or "")
+            except OSError as err:
+                self.logger.warning(
+                    "Could not write the command output %s: %s", path, err
+                )
+                continue
+            written.append(path)
+            self.logger.debug(f"Command output written to: {path}")
+        return written
+
+    def _write_command_logs(
+        self,
+        prefix: str,
+        command: List[str],
+        outcome: str,
+        stdout: Optional[str],
+        stderr: Optional[str],
+    ) -> None:
+        r"""Append one call's output to the command's log files, under a header.
+
+        Each stream with output is appended to ``logs/<prefix>.stdout.log`` or
+        ``logs/<prefix>.stderr.log`` under the output directory, after one
+        line that gives the local time at which the block is written (just
+        after the command returned or timed out), the shell-quoted command
+        (a newline or carriage return in it shown as ``\n`` or ``\r``, so the
+        line stays one line) and the outcome, so that the calls sharing a
+        prefix can be told apart. The time is read under the lock the appends
+        share, so within one process the times of one file's blocks follow the
+        order the blocks were written, unless the clock is set back: the time
+        is naive local wall-clock time, so a daylight-saving change can give a
+        later block an earlier time. Both streams of one call get the same
+        header. Output without a
+        final newline gets one. A stream with no output, or not captured
+        (None), writes nothing. The files are UTF-8; a character UTF-8 cannot
+        hold, such as the escaped byte of an undecodable file name in the
+        command, is written as a backslash escape. A log that cannot be
+        written is reported at WARNING; the command's own result stands.
+
+        A container can write in the output directory of some environments. A log
+        whose place is a link, lies below one or is no plain file is therefore not
+        written, and one WARNING names that place, however many calls meet it.
+        The same goes for an error that only a place swapped during its opening
+        gives. The other stream's log is written all the same.
+
+        What ``docker logs`` and ``docker inspect`` print holds a container's
+        own output and environment, so the file shows placeholders for the
+        secrets that ``masked_output`` or ``mask_json_strings`` finds in it, the
+        values of the variables in ``secret_bearing`` among them. The
+        output of any other command is written as it is.
+
+        Args:
+            prefix: Name of the log files, without the stream's suffix.
+            command: Command the output came from.
+            outcome: How the call ended, e.g. "exit 0" or "timed out after 5 s".
+            stdout: Standard output of the command, or None if not captured.
+            stderr: Standard error of the command, or None if not captured.
+        """
         if not hasattr(self, "output_dir"):
             return
 
+        if _runs_docker(command) and command[1:2] in (["logs"], ["inspect"]):
+            mask = mask_json_strings if command[1] == "inspect" else masked_output
+            stdout, stderr = (
+                text and mask(text, secret_bearing=self.secret_bearing)
+                for text in (stdout, stderr)
+            )
+
         log_dir = os.path.join(self.output_dir, "logs")
-        os.makedirs(log_dir, exist_ok=True)
-
-        if stdout:
-            stdout_file = os.path.join(log_dir, f"{prefix}.stdout.log")
-            with open(stdout_file, "w") as f:
-                f.write(stdout)
-
-        if stderr:
-            stderr_file = os.path.join(log_dir, f"{prefix}.stderr.log")
-            with open(stderr_file, "w") as f:
-                f.write(stderr)
+        shown = shlex.join(command).replace("\r", "\\r").replace("\n", "\\n")
+        problems = []
+        try:
+            # A link there is refused by the opener below, which names it
+            if not os.path.islink(log_dir):
+                os.makedirs(log_dir, exist_ok=True)
+            with _COMMAND_LOG_LOCK:
+                header = (
+                    f"===== {datetime.now().isoformat(timespec='milliseconds')} "
+                    f"$ {shown} ({outcome}) =====\n"
+                )
+                for stream, text in (("stdout", stdout), ("stderr", stderr)):
+                    if not text:
+                        continue
+                    if not text.endswith("\n"):
+                        text += "\n"
+                    log_file = os.path.join(log_dir, f"{prefix}.{stream}.log")
+                    try:
+                        with open(
+                            log_file,
+                            "a",
+                            encoding="utf-8",
+                            errors="backslashreplace",
+                            opener=opener_below(Path(self.output_dir)),
+                        ) as f:
+                            f.write(header + text)
+                    except OSError as err:
+                        problem = getattr(err, "reason", str(err))
+                        if (
+                            isinstance(err, RefusedPlaceError)
+                            or err.errno in _SWAPPED_PLACE_ERRORS
+                        ):
+                            if problem in self._refused_command_logs:
+                                continue
+                            self._refused_command_logs |= {problem}
+                            problem += ". It is left alone, and this is said once"
+                        # A full disk gives both streams the same text
+                        if problem not in problems:
+                            problems.append(problem)
+        except OSError as err:
+            problems.append(str(err))
+        for problem in problems:
+            self.logger.warning(
+                "Could not write the command log %s in %s: %s", prefix, log_dir, problem
+            )
