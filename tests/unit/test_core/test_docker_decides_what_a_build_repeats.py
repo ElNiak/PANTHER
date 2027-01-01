@@ -310,6 +310,7 @@ class Daemon:
 @pytest.fixture
 def daemon(home, monkeypatch):
     """A daemon on an ARM machine."""
+    DockerBuilder.reset_singleton()  # an earlier test of another file may leave one
     monkeypatch.setattr(platform, "machine", lambda: "arm64")
     fake = Daemon()
     with (
