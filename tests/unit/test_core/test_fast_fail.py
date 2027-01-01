@@ -1052,7 +1052,7 @@ def _failed_build(client, tmp_path, process):
     with (
         patch(SUBPROCESS_RUN, side_effect=_docker_cli),
         patch(SUBPROCESS_POPEN, return_value=process),
-        patch(OS_KILLPG),
+        patch(OS_KILLPG, side_effect=lambda *_: process.kill()),
     ):
         DockerBuilder.reset_singleton()
         with patch(DOCKER_MODULE) as docker_module:

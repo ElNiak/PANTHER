@@ -130,6 +130,11 @@ BUILDX_TIMEOUT_TAIL_LINES = 10
 # waits for its pipes' ends (a process the kill does not reach can keep one
 # open).
 _DRAIN_SECONDS = 1.0
+# How long the wait for a build's next line lasts before Python gets to run the
+# handler of a signal that arrived just before that wait began.
+_SIGNAL_CHECK_SECONDS = 0.5
+# How often a wait for a build's end looks whether the watchdog has seen it.
+_END_CHECK_SECONDS = 0.01
 
 # The build arguments a user's docker.build_args does not decide: a build sets
 # them itself, or drops them. The last two have their own part of the image's name.
@@ -199,6 +204,15 @@ class _StreamedBuildCommand:
     preferred encoding, replacing the bytes it cannot decode, as
     ``subprocess.run(text=True, errors="replace")`` decodes it.
 
+    The handler of a signal (Ctrl-C's, or those of ``panther run``) can raise
+    between two steps of the main thread, and it runs only between two steps
+    or when the signal interrupts a wait. So a thread that reads the build
+    never uses a ``queue.Queue``, nor ``Popen``'s ``poll`` or ``kill``: each
+    takes a lock in Python code, and an exception right after that leaves the
+    lock held, which hangs the next one that takes it. And while the command
+    may still run, no wait is without a limit: a signal that arrives just
+    before a wait begins does not interrupt it.
+
     Args:
         cmd: The command line.
         cwd: The directory the command runs in.
@@ -226,8 +240,10 @@ class _StreamedBuildCommand:
         self.returncode: Optional[int] = None
         self._stdout_lines: List[str] = []
         self._stderr_lines: List[str] = []
-        self._queue: queue.Queue = queue.Queue()
+        self._queue: queue.SimpleQueue = queue.SimpleQueue()
         self._timed_out = threading.Event()
+        # Set by who waited for the command: the watchdog, or close()
+        self._exit_code: Optional[int] = None
         self._pipes_ended = 0
         # Set before the start, so close() works whatever fails after it
         self._readers: List[threading.Thread] = []
@@ -285,16 +301,31 @@ class _StreamedBuildCommand:
             self._queue.put(self._PIPE_ENDED)
 
     def _watch(self, deadline: float) -> None:
+        """Run the watchdog, and leave ``lines`` nothing to wait for if it fails.
+
+        ``lines`` waits for the exit code, and for the timeout's marker while a
+        pipe is open. A watchdog that an error ends (a refused kill, when the
+        command runs as another user) still gives both, once the command ended.
+        """
+        try:
+            self._stop_at_the_timeout(deadline)
+        except BaseException:
+            self._exit_code = self._process.wait()
+            self._join_readers()
+            self._queue.put(self._TIMED_OUT)
+            raise
+
+    def _stop_at_the_timeout(self, deadline: float) -> None:
         """Stop the command, or the reading, when the timeout is reached."""
         try:
-            self._process.wait(timeout=self.timeout)
+            self._exit_code = self._process.wait(timeout=self.timeout)
         except subprocess.TimeoutExpired:
             # Set before the kill: on the main thread the kill ends both
             # pipes (unless a process that left the group holds one), so the
             # consumer can see both ends before the timeout marker
             self._timed_out.set()
             self._kill_group()
-            self._process.wait()
+            self._exit_code = self._process.wait()
             self._join_readers()
             self._queue.put(self._TIMED_OUT)
             return
@@ -333,8 +364,14 @@ class _StreamedBuildCommand:
                 # waited for, on Linux when a process of the group is one the
                 # caller may not signal
                 pass
-        # Does nothing once the command was waited for
-        self._process.kill()
+        # Not Popen's own kill: it takes the lock of Popen's waits, which an
+        # interrupt could leave held
+        if self._process.returncode is None:
+            try:
+                os.kill(self._process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                # The watchdog waited for it meanwhile
+                pass
 
     def _process_id_is_held(self) -> bool:
         """Return whether a process holds the command's process id."""
@@ -346,6 +383,27 @@ class _StreamedBuildCommand:
             # A process the caller may not signal holds it
             return True
         return True
+
+    def _wait_for_the_end(self) -> int:
+        """Wait until the watchdog has waited for the command.
+
+        It is for a command whose output was read to its end: once the
+        interpreter exits, no watchdog runs, and ``close`` can still be called.
+
+        Returns:
+            int: The command's exit code.
+        """
+        while self._exit_code is None:
+            time.sleep(_END_CHECK_SECONDS)
+        return self._exit_code
+
+    def _next_item(self):
+        """Wait for what a reader or the watchdog queues next, and return it."""
+        while True:
+            try:
+                return self._queue.get(timeout=_SIGNAL_CHECK_SECONDS)
+            except queue.Empty:
+                continue
 
     def _join_readers(self) -> None:
         """Wait at most a second for the readers to read their pipes' ends."""
@@ -392,7 +450,7 @@ class _StreamedBuildCommand:
         """
         try:
             while self._pipes_ended < 2:
-                item = self._queue.get()
+                item = self._next_item()
                 if item is self._TIMED_OUT:
                     # The lines read before the timeout may still be queued
                     # behind the marker: relay them first
@@ -402,7 +460,7 @@ class _StreamedBuildCommand:
                     self._pipes_ended += 1
                     continue
                 yield item
-            self.returncode = self._process.wait()
+            self.returncode = self._wait_for_the_end()
             if self._timed_out.is_set():
                 raise self._timeout()
         finally:
@@ -429,23 +487,23 @@ class _StreamedBuildCommand:
     def close(self) -> None:
         """Kill the command and wait for it, if it is still running.
 
-        A command that has ended is left alone once its pipes were read to
-        their ends or its readers have stopped, so a further call does nothing
-        then. Otherwise the command is killed, with every process of its group
-        when it has a group of its own (it was made on the main thread), the
-        processes it started that are still in it included, and the readers
-        get at most a second to read their pipes' ends, on each call. A further
-        call while a reader still reads (a process the kill does not reach
-        holds its pipe: one that left the group, or any process the command
-        started when the build was made off the main thread) kills again, and
-        sends the group kill only while the command's process id can still be
-        its group's: no other process holds it.
+        A command that has ended and was waited for is left alone once its
+        pipes were read to their ends or its readers have stopped, so a further
+        call does nothing then. Otherwise the command is killed, with every
+        process of its group when it has a group of its own (it was made on the
+        main thread), the processes it started that are still in it included,
+        and the readers get at most a second to read their pipes' ends, on each
+        call. A further call while a reader still reads (a process the kill
+        does not reach holds its pipe: one that left the group, or any process
+        the command started when the build was made off the main thread) kills
+        again, and sends the group kill only while the command's process id can
+        still be its group's: no other process holds it.
         """
-        if self._process.poll() is None or (
+        if self._exit_code is None or (
             self._pipes_ended < 2 and any(reader.is_alive() for reader in self._readers)
         ):
             self._kill_group()
-            self._process.wait()
+            self._exit_code = self._process.wait()
             self._join_readers()
 
     def discard_output(self) -> None:
