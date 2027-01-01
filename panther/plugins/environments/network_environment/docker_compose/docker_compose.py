@@ -18,6 +18,7 @@ from panther.config.core.models.network_resolution import NetworkResolutionConte
 from panther.config.core.utils.sensitive_keys import (
     assigned_values,
     environment_dump_command,
+    names_cut_from_secrets,
     secret_bearing_names,
 )
 from panther.core.command_processor import (
@@ -1153,6 +1154,9 @@ class DockerComposeEnvironment(
         self.output_manager.secret_bearing = self.secret_bearing
         # A command that expands a variable shows a password in its address too
         hiding_names = secret_bearing_names(variables, addresses=True)
+        self.cut_from_secrets = self.cut_from_secrets | names_cut_from_secrets(
+            variables
+        )
         hidden_commands, hiding_functions = _hidden_commands(
             processed_commands, hiding_names
         )

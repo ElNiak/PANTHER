@@ -12,12 +12,19 @@ sensitive when:
   token, credential or apikey (``DB_PASSWORD``, ``API_TOKEN``, ``tokens``,
   ``authtoken``, ``secretkey``); or
 - it has several segments and the last is ``key``, ``keys`` or ``pem``
-  (``PRIVATE_KEY``, ``api_keys``, ``PRIVATE_KEY_PEM``).
+  (``PRIVATE_KEY``, ``api_keys``, ``PRIVATE_KEY_PEM``); or
+- its last segment ends in ``pass`` or ``pwd`` (``DB_PASS``, ``MYSQL_PWD``,
+  ``SSHPASS``), but for an ordinary word such as ``bypass``, the program that an
+  ``ASKPASS`` names, and a name of which each other word tells of a count or a
+  working folder (``NUM_TESTS_PASS``, ``PWD``, ``SAVED_PWD``, ``BUILD_PWD``). So
+  ``DB_HOST_PWD`` is sensitive, and so is ``ROOT_PWD``, which may be a folder or
+  the password of root. The word ``pass`` alone, as in the ``pass=3 fail=0`` of a
+  test's result, is sensitive in capitals only.
 
 So ``key``, ``key_file``, ``keylog_enabled``, ``SSLKEYLOGFILE``, ``PWD`` and
 ``certificate`` are not sensitive. A sensitive value, whatever its type, is
-replaced by the placeholder of the first word found, or ``<KEY>`` for the last
-segment rule.
+replaced by the placeholder of the first word found, ``<KEY>`` for the rule of
+``key``, or ``<REDACTED>`` for that of ``pass`` and ``pwd``.
 
 ``mask_sensitive`` walks mappings (an OmegaConf ``DictConfig`` unresolved),
 lists, tuples, sets, frozensets and plain pydantic models (a ``BaseConfig``
@@ -64,6 +71,43 @@ SENSITIVE_WORDS = (
 #: Last segments that mark a key of several segments as sensitive.
 SENSITIVE_LAST_SEGMENTS = ("key", "keys", "pem")
 
+#: Ends of a last segment that mark a key as sensitive, and the last segments
+#: with such an end that do not.
+SENSITIVE_ENDINGS = ("pass", "pwd")
+_HARMLESS_ENDINGS = frozenset(
+    (
+        "oldpwd",
+        "askpass",
+        "bypass",
+        "compass",
+        "encompass",
+        "multipass",
+        "surpass",
+        "trespass",
+        "xpass",
+    )
+)
+
+#: The words that may stand before a last segment pass or pwd in the name of a
+#: count or of a working folder. One other word makes the key sensitive.
+HARMLESS_WORDS_BEFORE = {
+    "pass": ("first", "second", "single", "multi", "num", "tests"),
+    "pwd": (
+        "old",
+        "saved",
+        "prev",
+        "previous",
+        "orig",
+        "original",
+        "start",
+        "current",
+        "work",
+        "host",
+        "build",
+        "script",
+    ),
+}
+
 #: Last segments that mark a key of several segments as a path, never sensitive.
 PATH_LAST_SEGMENTS = (
     "file",
@@ -95,12 +139,12 @@ TAKEN_IN_PLACEHOLDER = "<REDACTED>"
 
 _SEGMENT_SEPARATORS = re.compile(r"[_\-.]+")
 _LOWER_TO_UPPER = re.compile(r"([a-z0-9])([A-Z])")
-_CAPITALS_TO_WORD = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_CAPITALS_TO_WORD = re.compile(r"(?<=[A-Z])(?=[A-Z][a-z])")
 
 
 def _segments(key: str) -> List[str]:
     """Split a key into its lower-case segments."""
-    spaced = _CAPITALS_TO_WORD.sub(r"\1_\2", _LOWER_TO_UPPER.sub(r"\1_\2", key))
+    spaced = _CAPITALS_TO_WORD.sub("_", _LOWER_TO_UPPER.sub(r"\1_\2", key))
     return [part.lower() for part in _SEGMENT_SEPARATORS.split(spaced) if part]
 
 
@@ -129,7 +173,19 @@ def _placeholder_of(key: str) -> Optional[str]:
                 return placeholder
     if len(segments) > 1 and segments[-1] in SENSITIVE_LAST_SEGMENTS:
         return "<KEY>"
+    if segments and _ends_as_a_password(key, segments):
+        return "<REDACTED>"
     return None
+
+
+def _ends_as_a_password(key: str, segments: List[str]) -> bool:
+    """Tell whether a key's last segment is a short word for a password."""
+    before, last = segments[:-1], segments[-1]
+    if last == "pass" and not before:
+        return key.isupper()
+    if last in HARMLESS_WORDS_BEFORE:
+        return not set(before).issubset(HARMLESS_WORDS_BEFORE[last])
+    return last.endswith(SENSITIVE_ENDINGS) and last not in _HARMLESS_ENDINGS
 
 
 def is_sensitive_key(key: Any) -> bool:
@@ -212,6 +268,39 @@ _ADDRESS_USER = re.compile(r"://[^/ \t-\r]+@")
 _ADDRESSES_BY_SED = (
     "LC_ALL=C sed " f"'s|://[^/[:space:]][^/[:space:]]*@|://{TAKEN_IN_PLACEHOLDER}@|g'"
 )
+
+
+# A value that is one ${NAME} and nothing more, which names another variable
+_WHOLE_REFERENCE = re.compile(r"\$\{[A-Za-z_]\w*\}", re.ASCII)
+
+
+def names_cut_from_secrets(variables: Iterable[Tuple[str, Any]]) -> Set[str]:
+    """Return the names that a secret's own text seems to expand.
+
+    Docker Compose reads the password ``hunt$er2`` as ``hunt`` and a variable
+    ``er2``, and says that this one is not set: the name is a part of the secret.
+
+    Args:
+        variables: The names and values as written.
+
+    Returns:
+        The names that the values of sensitive names, and the user names and
+        passwords of addresses, expand. A sensitive name, that of a variable
+        given and one that is a whole value, as in ``${NAME}``, are left out.
+    """
+    texts = [(name, str(value)) for name, value in variables]
+    secrets = [
+        text if is_sensitive_key(name) else " ".join(_ADDRESS_USER.findall(text))
+        for name, text in texts
+    ]
+    found = {
+        match["bare"] or match["braced"]
+        for secret in secrets
+        if not _WHOLE_REFERENCE.fullmatch(secret)
+        for match in _EXPANDED_NAME.finditer(secret)
+    }
+    given = {name for name, _ in texts}
+    return {name for name in found - given if name and not is_sensitive_key(name)}
 
 
 def mask_addresses(text: str) -> str:
@@ -451,12 +540,20 @@ def _read_on(text: str, at: int, limit: int, opened: List[str]) -> int:
     return at
 
 
+# What stands between the two parts of a word in single quotes with a ' in it; the
+# double quotes may be written with a backslash, as in a text that is quoted itself
+_QUOTED_APOSTROPHE = re.compile(r"""(?:\\'|\\?"'\\?")'""")
+
+
 def _quoted_value_end(text: str, start: int, limit: int, quote: str) -> int:
     """Return where the quote before the name closes, or -1 when it does not."""
     end = _read_on(text, start, limit, [quote])
-    # A shell writes the ' in a quoted word as '\''
-    while quote == "'" and text.startswith("\\''", end) and end >= 0:
-        end = _read_on(text, end + 3, limit, [quote])
+    # A shell writes the ' in a quoted word as '\'' and Python's shlex as '"'"'
+    while quote == "'" and end >= 0:
+        again = _QUOTED_APOSTROPHE.match(text, end)
+        if again is None:
+            break
+        end = _read_on(text, again.end(), limit, [quote])
     return end - 1 if end >= 0 else -1
 
 

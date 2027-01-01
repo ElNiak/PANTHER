@@ -22,6 +22,7 @@ from panther.config.core.utils.sensitive_keys import (
     mask_assignments,
     mask_json_strings,
     mask_sensitive,
+    names_cut_from_secrets,
     secret_bearing_names,
 )
 
@@ -44,6 +45,8 @@ SECRET = "pa55-hidden"
         (f'"API_TOKEN={SECRET} b" c', '"API_TOKEN=<TOKEN>" c'),
         (f"$'API_TOKEN={SECRET}\\' b' c", "$'API_TOKEN=<TOKEN>' c"),
         (f"'API_TOKEN={SECRET}'\\''b' c", "'API_TOKEN=<TOKEN>' c"),
+        (f"""'API_TOKEN=a'"'"'{SECRET} b' c""", "'API_TOKEN=<TOKEN>' c"),
+        (f"""'API_TOKEN=a'\\"'\\"'{SECRET} b' c""", "'API_TOKEN=<TOKEN>' c"),
         (f"https://h/?password={SECRET}", "https://h/?password=<REDACTED>"),
         (f"A_TOKEN={SECRET} B_TOKEN={SECRET}", "A_TOKEN=<TOKEN> B_TOKEN=<TOKEN>"),
         (f"API_TOKEN='a B_TOKEN={SECRET} b' c", "API_TOKEN=<TOKEN> c"),
@@ -325,6 +328,25 @@ def test_env_prints_a_placeholder_for_each_sensitive_variable_that_is_set(shell)
     assert not [line for line in printed if line.startswith("UNSET_SECRET")]
     # The shell's own variable keeps the value
     assert printed[-1] == f"end {SECRET} b"
+
+
+@pytest.mark.parametrize(
+    ("variables", "names"),
+    [
+        ({"DB_PASSWORD": "hunt$er2"}, {"er2"}),
+        ({"DB_PASS": "hunt${er2-x}y$z"}, {"er2", "z"}),
+        ({"URL": "pg://bob:hunt$er2@$HOST/x"}, {"er2"}),
+        # Two dollars are one, which opens no name
+        ({"DB_PASSWORD": "hunt$$er2"}, set()),
+        # A value that names another variable, a sensitive name, one that is given
+        ({"DB_PASSWORD": "${FROM_OUTSIDE}"}, set()),
+        ({"DB_PASSWORD": "a$API_TOKEN"}, set()),
+        ({"DB_PASSWORD": "a$SALT", "SALT": "b"}, set()),
+        ({"PLAIN": "a$HOST", "N": 1}, set()),
+    ],
+)
+def test_the_names_that_are_a_part_of_a_secrets_own_text(variables, names):
+    assert names_cut_from_secrets(variables.items()) == names
 
 
 def test_only_the_addresses_are_read_when_no_name_is_sensitive():

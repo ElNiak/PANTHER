@@ -572,8 +572,14 @@ class StraceEnvironment(BaseExecutionEnvironment):
             self.logger.debug(f"  Summary file: {strace_summary_file}")
 
             main_wrapper = self.to_command(output_file=strace_output_file)
+            # The user's additional_parameters may hold a secret, as in -E NAME=value
+            shown_wrapper = (
+                masked_command_text(main_wrapper)
+                if self.logger.isEnabledFor(logging.DEBUG)
+                else ""
+            )
             self.logger.debug(
-                f"Built strace command for {service_name}: {main_wrapper}"
+                f"Built strace command for {service_name}: {shown_wrapper}"
             )
 
             setup_commands = self._strace_setup_commands(
@@ -583,7 +589,7 @@ class StraceEnvironment(BaseExecutionEnvironment):
             self.logger.debug(
                 f"Setup commands for {service_name}: {len(setup_commands)} commands"
             )
-            self.logger.debug(f"Main wrapper for {service_name}: {main_wrapper}")
+            self.logger.debug(f"Main wrapper for {service_name}: {shown_wrapper}")
 
             # Add the strace wrapper using new architecture
             self.logger.debug(f"Adding strace wrapper command for {service_name}")

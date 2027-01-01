@@ -504,6 +504,13 @@ class TestSaveAuditTrail:
         ]
         assert data["modifications"] == {}
 
+    def test_only_the_user_can_read_the_file(self, real_command_audit_observer):
+        """Its commands are in clear text, so no other account may read them."""
+        obs = real_command_audit_observer
+        obs.on_command_generated(_make_cmd_generated_event())
+
+        assert obs.audit_file.stat().st_mode & 0o777 == 0o600
+
     def test_audit_trail_survives_write_error(self, real_command_audit_observer):
         """If writing the audit file fails, the observer does not crash."""
         obs = real_command_audit_observer

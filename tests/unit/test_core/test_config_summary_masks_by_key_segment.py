@@ -2,7 +2,8 @@
 
 A key is split on ``_``, ``-``, ``.`` and camelCase. Its value is masked when a
 segment holds password, secret, token, credential or apikey (plural and joined
-words included), or when the last of several segments is key, keys or pem. A
+words included), when the last of several segments is key, keys or pem, or when
+the last segment ends in pass or pwd and names no program, count or folder. A
 flag or a path whose key only starts with "key" stays readable, and so do a
 certificate section's paths and a key whose last of several segments names
 a file or folder, whatever its other segments. ``diff_configs`` masks both
@@ -34,6 +35,18 @@ MASKED_KEYS = [
     "server_private_key",
     "tokenfile",
     "file_token",
+    "DB_PASS",
+    "dbPass",
+    "SSHPASS",
+    "MYSQL_PWD",
+    "DBPWD",
+    "PASS",
+    # A word for a count or a folder is not the only other word, or may be a user
+    "DB_FIRST_PASS",
+    "DB_HOST_PWD",
+    "DB_OLD_PWD",
+    "ROOT_PWD",
+    "TEST_PASS",
 ]
 
 READABLE_KEYS = [
@@ -42,6 +55,24 @@ READABLE_KEYS = [
     "key_file",
     "key",
     "PWD",
+    "OLDPWD",
+    "SAVED_PWD",
+    "WORK_PWD",
+    "HOST_PWD",
+    "BUILD_PWD",
+    "SCRIPT_PWD",
+    "TESTS_PASS",
+    "NUM_PASS",
+    "num_tests_pass",
+    "FIRST_PASS",
+    "XPASS",
+    "MULTIPASS",
+    "TRESPASS",
+    "GIT_ASKPASS",
+    "bypass",
+    "pass",
+    "DB_PASS_FILE",
+    "passes",
     "SSLKEYLOGFILE",
     "RUST_LOG",
     "RETRY_TOKEN_FILE",

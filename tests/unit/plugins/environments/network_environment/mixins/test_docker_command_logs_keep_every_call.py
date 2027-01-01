@@ -7,7 +7,9 @@ and every log is written as UTF-8. A finished command's output is read as
 UTF-8 whatever the host's encoding: a byte that is not valid UTF-8 is returned
 and logged as U+FFFD, and a failed docker command that printed one still fails
 as a docker command. The files of ``docker logs`` and ``docker inspect`` show
-placeholders for a container's secrets; the result returned keeps them.
+placeholders for a container's secrets; the result returned keeps them. What
+``docker compose`` prints is masked in its files, in the log lines and in the
+error raised, since it quotes a value of its file that it cannot read.
 """
 
 import json
@@ -24,6 +26,7 @@ import pytest
 from panther.core.exceptions.fast_fail import DockerComposeException
 from panther.plugins.environments.network_environment.mixins.subprocess_executor import (  # noqa: E501
     SubprocessExecutorMixin,
+    masked_compose_output,
 )
 
 MODULE = "panther.plugins.environments.network_environment.mixins.subprocess_executor"
@@ -649,6 +652,172 @@ def test_a_timed_out_compose_up_with_no_error_output_leaves_an_empty_file(tmp_pa
 
     assert out.read_text(encoding="utf-8") == "partial"
     assert err.read_text(encoding="utf-8") == ""
+
+
+# Docker Compose's words for a value it cannot read and for a name it does not know
+REFUSED = (
+    "invalid interpolation format for services.client.environment.{}.\n"
+    "You may need to escape any $ with another $.\n{}\n"
+)
+# The same of Compose with a compose-go older than 1.3: the value as Go quotes it,
+# and from its version 1.2 on no full stop at the end
+OLD_REFUSED = (
+    'invalid interpolation format for services.client.environment.{}: "{}". '
+    "You may need to escape any $ with another ${}\n"
+)
+UNSET = (
+    'time="2026-01-01T00:00:00Z" level=warning msg="The \\"{}\\" variable is not '
+    'set. Defaulting to a blank string."\n'
+)
+
+
+def compose_errors(value):
+    """Return what Compose prints for a password, a plain value and two names."""
+    return (
+        UNSET.format("er2Zq")
+        + UNSET.format("PLAIN_NAME")
+        + REFUSED.format("DB_PASSWORD", f"{value}${{Zq")
+        + REFUSED.format("MODE", "fast${x")
+        + "error while interpolating services.client.environment.DB_PASS: "
+        + f"required variable a is missing a value: {value}\n"
+    )
+
+
+SHOWN_ERRORS = (
+    UNSET.format("<REDACTED>")
+    + UNSET.format("PLAIN_NAME")
+    + REFUSED.format("DB_PASSWORD", "<REDACTED>")
+    + REFUSED.format("MODE", "fast${x")
+    + "error while interpolating services.client.environment.DB_PASS: <REDACTED>"
+)
+
+
+def compose_executor(output_dir):
+    """An executor that knows the name in a password, and its records."""
+    executor, records = recording_executor(output_dir)
+    executor.cut_from_secrets = {"er2Zq"}
+    return executor, records
+
+
+def assert_hidden(raised, records):
+    """Check that neither the error raised nor any record holds the password."""
+    assert raised.context["stderr"] == SHOWN_ERRORS[-500:]
+    messages = [record.getMessage() for record in records.records]
+    assert [text for text in messages if "hunter2" in text or "er2Zq" in text] == []
+    assert any(SHOWN_ERRORS in text for text in messages), messages
+
+
+@pytest.mark.parametrize(
+    "command", [["docker", "compose"], ["/opt/bin/docker-compose"]]
+)
+def test_what_compose_quotes_of_a_secret_is_hidden_everywhere(tmp_path, command):
+    executor, records = compose_executor(tmp_path)
+    printed = compose_errors("hunter2")
+    with (
+        patch(RUN, side_effect=run_returning((15, "", printed))),
+        pytest.raises(DockerComposeException) as caught,
+    ):
+        executor.execute_command([*command, "down"], log_prefix="docker_compose")
+
+    assert logged_text(tmp_path, "docker_compose.stderr.log") == SHOWN_ERRORS + "\n"
+    assert_hidden(caught.value, records)
+
+
+def test_what_compose_up_quotes_of_a_secret_is_hidden_everywhere(tmp_path):
+    executor, records = compose_executor(tmp_path)
+    err = tmp_path / "up.stderr.log"
+    # The first try writes the file; in the second its place is a folder, so that
+    # the whole of it is logged at DEBUG
+    folder = tmp_path / "a-folder"
+    folder.mkdir()
+    for place in (err, folder):
+        printed = compose_errors("hunter2")
+        with (
+            patch(RUN, side_effect=run_returning((15, printed, printed))),
+            pytest.raises(DockerComposeException) as caught,
+        ):
+            executor.execute_with_logging(
+                ["docker", "compose", "up"], str(tmp_path / "up.stdout.log"), str(place)
+            )
+        assert_hidden(caught.value, records)
+        records.records.clear()
+
+    assert err.read_text("utf-8") == SHOWN_ERRORS
+    assert (tmp_path / "up.stdout.log").read_text("utf-8") == SHOWN_ERRORS
+
+
+def test_a_timed_out_compose_up_hides_a_secret_in_its_files(tmp_path):
+    def run(command, **kwargs):
+        raise subprocess.TimeoutExpired(
+            command, 10, output=None, stderr=compose_errors("hunter2").encode()
+        )
+
+    err = tmp_path / "up.stderr.log"
+    executor, _ = compose_executor(tmp_path)
+    with patch(RUN, side_effect=run), pytest.raises(subprocess.TimeoutExpired):
+        executor.execute_with_logging(
+            ["docker", "compose", "up"], str(tmp_path / "up.stdout.log"), str(err)
+        )
+
+    assert err.read_text("utf-8") == SHOWN_ERRORS
+
+
+@pytest.mark.parametrize(
+    ("printed", "shown"),
+    [
+        # A value of several lines, up to the next message
+        (
+            REFUSED.format("DB_PASSWORD", "a\nhunter2${") + UNSET.format("X"),
+            REFUSED.format("DB_PASSWORD", "<REDACTED>") + UNSET.format("X"),
+        ),
+        # A variable that takes in a secret, and one whose value shows one
+        (REFUSED.format("DSN", "hunter2${"), REFUSED.format("DSN", "<REDACTED>")),
+        (
+            REFUSED.format("OPTS", "--passwd hunter2${ -v"),
+            REFUSED.format("OPTS", "--passwd=<MASKED> -v"),
+        ),
+        # An older Compose puts the value before the advice; the message after it
+        # and a value that is no secret stay
+        *(
+            (
+                OLD_REFUSED.format("DB_PASSWORD", value, stop)
+                + OLD_REFUSED.format("MODE", "fast${x", stop)
+                + UNSET.format("X"),
+                OLD_REFUSED.format("DB_PASSWORD", "-", stop).replace(
+                    '"-"', "<REDACTED>"
+                )
+                + OLD_REFUSED.format("MODE", "fast${x", stop)
+                + UNSET.format("X"),
+            )
+            for stop in ("", ".")
+            for value in ("hunter2${Zq", 'a \\"hunter2\\" ${\\nhunter2')
+        ),
+        # For a list of variables the place has no name, but the value has it; the
+        # ${ that does not close takes the rest of the line with it
+        (
+            OLD_REFUSED.format("[]", "DB_PASSWORD=hunter2 ${Zq", "") + "next",
+            "invalid interpolation format for services.client.environment.[]: "
+            '"DB_PASSWORD=<REDACTED>\nnext',
+        ),
+        (" Container client  Removed\n", " Container client  Removed\n"),
+        ("", ""),
+    ],
+)
+def test_the_text_shown_for_what_compose_prints(printed, shown):
+    text = masked_compose_output(printed, {"DSN"}, frozenset())
+
+    assert text.strip() == shown.strip()
+
+
+@pytest.mark.parametrize(
+    "opening",
+    ["invalid interpolation format for a", "error while interpolating a"],
+)
+def test_a_message_that_opens_over_and_over_is_read_in_a_short_time(opening):
+    start = time.process_time()
+    masked_compose_output(opening * 10_000)
+
+    assert time.process_time() - start < 10
 
 
 def debug_lines(records):

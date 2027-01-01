@@ -17,6 +17,7 @@ nothing is masked above DEBUG.
 
 import copy
 import logging
+import shlex
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -468,7 +469,12 @@ def test_a_found_version_files_sensitive_variable_is_masked(lines):
         (
             f"./login --password {SECRET}",
             "Parsed command: ./login --password=<MASKED>, Executable: ./login, "
-            "Arguments: --password=<MASKED>, Redirections: []",
+            "Arguments: <MASKED>, Redirections: []",
+        ),
+        (
+            f"DB_PASS='a {SECRET}' ./server > /a/log",
+            "Parsed command: DB_PASS=<REDACTED> ./server > /a/log, "
+            "Executable: <MASKED>, Arguments: <MASKED>, Redirections: <MASKED>",
         ),
         (
             f"./set-password {SECRET}",
@@ -487,7 +493,8 @@ def test_a_parsed_commands_line_is_masked(lines, command, shown):
 
     assert _starting_with(lines, "Parsed command: ") == [shown]
     assert parsed.command == command
-    assert parsed.arguments == command.split()[1:]
+    words = shlex.split(parsed.base_command)
+    assert [parsed.executable, *parsed.arguments] == words
 
 
 def test_the_pre_run_preview_is_masked_and_then_cut(lines):
