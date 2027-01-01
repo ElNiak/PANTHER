@@ -232,6 +232,18 @@ def test_a_quote_left_open_in_a_trace_line_ends_with_the_line():
         "\n+ A_TOKEN=''\"$(" * 1_000,
         "+ A_TOKEN=x 1%\r" * 8_000,
     ],
+    # Without them a test's name is its whole value, and a log with such a line
+    # is cut off there by some tools
+    ids=[
+        "open-substitutions",
+        "backquotes-and-substitutions",
+        "open-indexes",
+        "alternating-quotes",
+        "names-after-a-blank",
+        "names-after-a-semicolon",
+        "trace-lines-with-open-quotes",
+        "progress-lines",
+    ],
 )
 def test_a_value_with_many_marks_is_read_in_a_short_time(value):
     start = time.process_time()
