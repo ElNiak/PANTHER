@@ -12,13 +12,28 @@ import os
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Collection, Dict, List, NamedTuple, Optional, Set, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Collection,
+    Dict,
+    Iterable,
+    List,
+    NamedTuple,
+    Optional,
+    Set,
+    Tuple,
+)
 
 from panther.plugins.environments.network_environment.link_safe_copy import (
     RefusedPlaceError,
     names_below,
     opener_below,
 )
+
+if TYPE_CHECKING:
+    from panther.plugins.services.services_interface import IServiceManager
 
 logger = logging.getLogger(__name__)
 
@@ -374,8 +389,8 @@ class ServiceHealthAnalyzer:
 
     def analyze_all_services(
         self,
-        services_managers,
-        get_log_dir_func,
+        services_managers: Iterable["IServiceManager"],
+        get_log_dir_func: Callable[[str], Path],
         testers_with_a_violation: Collection[str] = (),
         run_dir: Optional[Path] = None,
     ) -> List[ServiceHealth]:

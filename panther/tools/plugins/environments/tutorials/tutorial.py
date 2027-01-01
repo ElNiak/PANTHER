@@ -11,6 +11,7 @@ Author: PANTHER Development Team
 License: MIT
 """
 
+import argparse
 import ast
 import os
 import shlex
@@ -30,7 +31,7 @@ INTEGRATION_EXAMPLE_FILES = (
 class EnvironmentPluginTutorial:
     """Interactive tutorial for creating PANTHER environment plugins."""
 
-    def __init__(self, output_dir=None):
+    def __init__(self, output_dir: str | Path | None = None):
         """Keep the folder that receives the tutorial's plugins and examples.
 
         Args:
@@ -44,7 +45,7 @@ class EnvironmentPluginTutorial:
         # Absolute: a README names its folder, and is read from any other one
         self.output_dir = Path(output_dir).absolute() if output_dir else None
 
-    def run(self, args=None):
+    def run(self, args: argparse.Namespace | None = None) -> int:
         """Run the interactive tutorial, or create a plugin directly.
 
         Args:
@@ -948,7 +949,9 @@ if __name__ == "__main__":
         if has_readme:
             print("   • Document configuration options")
 
-    def create_new_plugin(self, plugin_name, kind="network_environment"):
+    def create_new_plugin(
+        self, plugin_name: str, kind: str = "network_environment"
+    ) -> bool:
         """Create a new environment plugin with the specified name.
 
         Args:
@@ -974,8 +977,6 @@ if __name__ == "__main__":
 
 
 if __name__ == "__main__":
-    import argparse
-
     # Set up argument parsing
     parser = argparse.ArgumentParser(description="PANTHER Environment Plugin Tutorial")
     parser.add_argument(

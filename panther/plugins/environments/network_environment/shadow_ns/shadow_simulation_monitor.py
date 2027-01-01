@@ -2,10 +2,15 @@
 
 import time
 from pathlib import Path
-from typing import Any, Dict
+from typing import TYPE_CHECKING, Any, Dict
 
 from ..base_environment_monitor import BaseEnvironmentMonitor, ServiceHealthState
 from ..link_safe_copy import RefusedPlaceError, opener_below
+
+if TYPE_CHECKING:
+    from panther.config.core.models.environment import EnvironmentConfig
+
+    from .shadow_ns import ShadowNsEnvironment
 
 # The container's states in which no simulation runs any more
 ENDED_STATES = ("exited", "dead", "missing")
@@ -20,7 +25,7 @@ class ShadowSimulationMonitor(BaseEnvironmentMonitor):
     simulator's own ERROR lines raise that count and end nothing by themselves.
     """
 
-    def __init__(self, shadow_env, config):
+    def __init__(self, shadow_env: "ShadowNsEnvironment", config: "EnvironmentConfig"):
         """Initialize the monitor for a Shadow NS environment.
 
         Args:

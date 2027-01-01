@@ -21,7 +21,7 @@ Usage::
 """
 
 import threading
-from typing import Dict, Optional
+from typing import Dict, Optional, Union
 
 from panther.core.events.assertion.emitter import AssertionEventEmitter
 from panther.core.events.environment.emitter import EnvironmentEventEmitter
@@ -107,7 +107,16 @@ class EmitterRegistry:
                 )
             return self.test_emitters[test_name]
 
-    def get_emitter(self, emitter_type: str, test_name: str = "default_test"):
+    def get_emitter(self, emitter_type: str, test_name: str = "default_test") -> Union[
+        ExperimentEventEmitter,
+        ServiceEventEmitter,
+        EnvironmentEventEmitter,
+        StepEventEmitter,
+        PluginEventEmitter,
+        AssertionEventEmitter,
+        MetricsEventEmitter,
+        TestEventEmitter,
+    ]:
         """Get an emitter by type string.
 
         Args:

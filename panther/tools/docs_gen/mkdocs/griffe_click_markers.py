@@ -9,6 +9,8 @@ only the marker, the rule mkdocs-click follows for the CLI reference, so the
 example block below it renders as code.
 """
 
+from typing import Any
+
 import griffe
 
 #: Click's no-rewrap marker: a line that holds only this character.
@@ -18,7 +20,7 @@ CLICK_NO_REWRAP_MARKER = "\b"
 class ClickMarkerLinesExtension(griffe.Extension):
     """Remove click's marker lines from each function's docstring."""
 
-    def on_function_instance(self, *, func: griffe.Function, **kwargs) -> None:
+    def on_function_instance(self, *, func: griffe.Function, **kwargs: Any) -> None:
         """Drop the docstring lines that hold only click's no-rewrap marker.
 
         Every other line is kept byte for byte, and a docstring without a

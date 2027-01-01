@@ -7,9 +7,11 @@ implements boilerplate methods, and defines the template for execution environme
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, Tuple
 
+from panther.config.core.models.environment import EnvironmentConfig
 from panther.config.core.models.global_config import GlobalConfig
 from panther.config.core.models.service import ImplementationType
 from panther.core.command_processor.mixins import CommandModificationMixin
+from panther.core.events.base.event_base import BaseEvent
 from panther.core.observer.management.event_manager import EventManager
 from panther.core.outputs.output_environment_mixins import StandardOutputCollectorMixin
 from panther.core.utils import log_omega_config_summary
@@ -61,7 +63,7 @@ class BaseExecutionEnvironment(
 
     def __init__(
         self,
-        env_config_to_test,
+        env_config_to_test: EnvironmentConfig,
         output_dir: str,
         env_type: str,
         env_sub_type: str,
@@ -90,7 +92,7 @@ class BaseExecutionEnvironment(
         output_dir: str,
         event_manager: EventManager,
         global_config: GlobalConfig,
-    ):
+    ) -> bool:
         """Initialize the execution environment with configuration settings.
 
         Args:
@@ -211,7 +213,7 @@ class BaseExecutionEnvironment(
         """Implementation of environment teardown."""
         self.logger.debug(f"{self.__class__.__name__} teardown: cleaning up resources")
 
-    def handle_event(self, event):
+    def handle_event(self, event: BaseEvent):
         """Handle events sent to this execution environment.
 
         Args:

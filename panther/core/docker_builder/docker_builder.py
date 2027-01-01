@@ -83,7 +83,17 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Set
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Set,
+    Union,
+)
 
 import docker
 from docker.errors import BuildError, DockerException
@@ -113,6 +123,11 @@ from .caching.docker_registry import (
 )
 from .tag_generator import declared_build_args, effective_source_repository
 from .tag_generator import generate_image_tag as _generate_image_tag
+
+if TYPE_CHECKING:
+    from panther.config.core.models import GlobalConfig
+    from panther.core.experiment_manager import ExperimentManager
+    from panther.core.test_cases.test_interface_impl import ITestCase
 
 # What a contact with a Docker server raises when it fails. The Docker SDK lets
 # two kinds through as they are: a connection that breaks off once it was made
@@ -675,8 +690,8 @@ class DockerBuilder(LoggerMixin, ErrorHandlerMixin):
     def __init__(
         self,
         build_log_file: bool = True,
-        global_config=None,
-        experiment_context=None,
+        global_config: Optional["GlobalConfig"] = None,
+        experiment_context: Optional[Union["ExperimentManager", "ITestCase"]] = None,
     ):
         """Initialize DockerBuilder singleton with configuration options.
 
@@ -1060,7 +1075,12 @@ class DockerBuilder(LoggerMixin, ErrorHandlerMixin):
             self.logger.warning(f"Failed to get image info: {e}")
             return 0
 
-    def update_parameters(self, global_config, experiment_context, updated_params):
+    def update_parameters(
+        self,
+        global_config: Optional["GlobalConfig"],
+        experiment_context: Optional[Union["ExperimentManager", "ITestCase"]],
+        updated_params: List[str],
+    ):
         """Update singleton configuration parameters if they have changed.
 
         Args:
@@ -2855,17 +2875,17 @@ class DockerBuilder(LoggerMixin, ErrorHandlerMixin):
 
     def generate_image_tag(
         self,
-        impl_name,
-        version,
-        tag_version,
-        build_mode="",
-        runtime_mode="minimal",
-        target_platform="",
-        z3_source="",
-        source_repository=None,
-        debug_cflags="",
-        build_args=None,
-    ):
+        impl_name: str,
+        version: str,
+        tag_version: str,
+        build_mode: str = "",
+        runtime_mode: str = "minimal",
+        target_platform: str = "",
+        z3_source: str = "",
+        source_repository: Optional[str] = None,
+        debug_cflags: str = "",
+        build_args: Optional[Mapping[str, str]] = None,
+    ) -> str:
         """Generate Docker image tag. Delegates to ``tag_generator`` module.
 
         Args:
@@ -3002,7 +3022,7 @@ class DockerBuilder(LoggerMixin, ErrorHandlerMixin):
         """
         return self.image_cache.image_exists(image_tag, self.client)
 
-    def remove_dangling_images(self):
+    def remove_dangling_images(self) -> bool:
         """Remove the dangling images PANTHER built (``<none>:<none>``).
 
         Delegates to DockerImageCache, which lists from the daemon only the
@@ -3015,7 +3035,9 @@ class DockerBuilder(LoggerMixin, ErrorHandlerMixin):
         """
         return self.image_cache.remove_dangling_images(self.client)
 
-    def set_experiment_context(self, experiment_context):
+    def set_experiment_context(
+        self, experiment_context: Optional[Union["ExperimentManager", "ITestCase"]]
+    ):
         """Set the experiment context for DockerBuilder.
 
         This allows DockerBuilder to organize build logs and other outputs
@@ -3066,8 +3088,8 @@ class DockerBuilder(LoggerMixin, ErrorHandlerMixin):
     def get_instance(
         cls,
         build_log_file: bool = True,
-        global_config=None,
-        experiment_context=None,
+        global_config: Optional["GlobalConfig"] = None,
+        experiment_context: Optional[Union["ExperimentManager", "ITestCase"]] = None,
     ) -> "DockerBuilder":
         """Get the singleton instance of DockerBuilder.
 

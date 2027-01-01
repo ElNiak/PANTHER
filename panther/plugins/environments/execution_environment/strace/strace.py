@@ -33,7 +33,12 @@ from panther.plugins.environments.execution_environment.strace.config_schema imp
 from panther.plugins.services.services_interface import IServiceManager
 
 if TYPE_CHECKING:
-    pass
+    from panther.config.core.models.experiment import TestConfig
+    from panther.config.core.models.global_config import GlobalConfig
+    from panther.plugins.environments.execution_environment.execution_environment_interface import (
+        IExecutionEnvironment,
+    )
+    from panther.plugins.plugin_manager import PluginManager
 
 # Removes what strace writes before a syscall's name: -f's process id, the
 # timestamp_format flag's time (-t, -tt, -ttt or -r), then the instruction
@@ -842,11 +847,11 @@ fi"""
 
     def update_environment(
         self,
-        execution_environment,
-        global_config,
-        plugin_manager,
-        services_managers,
-        test_config,
+        execution_environment: List["IExecutionEnvironment"],
+        global_config: "GlobalConfig",
+        plugin_manager: Optional["PluginManager"],
+        services_managers: List[IServiceManager],
+        test_config: "TestConfig",
     ) -> None:
         """Update environment for strace execution.
 

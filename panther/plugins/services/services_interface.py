@@ -322,8 +322,13 @@ class IServiceManager(IPlugin, CommandEventMixin):
         return self._test_context
 
     def render_commands(
-        self, params, template_name, command_args=None, env_vars=None, extra_fields=None
-    ):
+        self,
+        params: Dict[str, Any],
+        template_name: str,
+        command_args: Optional[List[str]] = None,
+        env_vars: Optional[Dict[str, str]] = None,
+        extra_fields: Optional[str] = None,
+    ) -> str:
         """Renders a command using a Jinja2 template with the provided parameters.
 
         The template is one of the service's protocol, from ``templates_dir``. A

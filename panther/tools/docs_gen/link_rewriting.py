@@ -8,6 +8,7 @@ Ivy-to-Markdown conversion.
 import html
 import re
 from pathlib import Path
+from typing import Callable, Optional
 
 _MD_LINK_RE = re.compile(r"(!?\[([^\]]*)\])\(([^)]+)\)")
 _MD_REF_LINK_RE = re.compile(r"^(\s*\[([^\]]+)\]:\s+)(\S+)", re.MULTILINE)
@@ -59,7 +60,9 @@ _CP1252_UNDEFINED_AS_LATIN1 = {
 }
 
 
-def read_md_as_utf8(src, on_fallback=None):
+def read_md_as_utf8(
+    src: Path, on_fallback: Optional[Callable[[Path], None]] = None
+) -> str:
     """Read a markdown file as text, whatever its byte encoding.
 
     UTF-8 is tried first; a byte-order mark at its start is left out of the
@@ -149,7 +152,7 @@ def _escape_bare_brackets(line):
     return escaped
 
 
-def escape_autorefs(text):
+def escape_autorefs(text: str) -> str:
     r"""Escape patterns that mkdocs_autorefs misinterprets in Ivy docs.
 
     Handles two cases:
@@ -242,13 +245,13 @@ def rewrite_links_flat(text, source_rel_path, build_dict, project_root):
 
 
 def copy_md_rewriting_links(
-    src,
-    dst,
+    src: Path,
+    dst: Path,
     *,
-    source_rel=None,
-    build_dict=None,
-    project_root=None,
-    on_fallback=None,
+    source_rel: Optional[str] = None,
+    build_dict: Optional[dict[str, str]] = None,
+    project_root: Optional[Path] = None,
+    on_fallback: Optional[Callable[[Path], None]] = None,
 ):
     """Copy markdown file with link rewriting.
 

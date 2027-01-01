@@ -104,7 +104,7 @@ class StandardOutputCollectorMixin(IOutputCollector, ABC):
     # The services whose empty packet capture a WARNING has named
     _empty_captures: FrozenSet[str] = frozenset()
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args: Any, **kwargs: Any):
         """Initialize the mixin with an empty registry of output files.
 
         Args:

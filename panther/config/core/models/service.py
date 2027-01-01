@@ -839,7 +839,7 @@ class ServiceConfig(BaseConfig):
         version: Optional[str] = None,
         protocol_version_override: Optional[str] = None,
         protocol_name: Optional[str] = None,
-    ):
+    ) -> Optional[VersionBase]:
         """Generic version loading using VERSION_CLASS.
 
         Subclasses set ``VERSION_CLASS`` to their VersionBase subclass.
@@ -916,7 +916,9 @@ class ServiceConfig(BaseConfig):
         return cls.VERSION_CLASS(**merged)
 
     @classmethod
-    def create_with_protocol_context(cls, protocol=None):
+    def create_with_protocol_context(
+        cls, protocol: Optional[ProtocolConfig] = None
+    ) -> "ServiceConfig":
         """Create config instance with optional protocol context.
 
         If ``VERSION_CLASS`` is set and *protocol* carries a version, the
@@ -1013,7 +1015,7 @@ class ServiceConfig(BaseConfig):
 
     @field_validator("ports")
     @classmethod
-    def validate_ports(cls, v):
+    def validate_ports(cls, v: List[str]) -> List[str]:
         """Validate each port mapping, ``HOST:CONTAINER[/PROTOCOL]``.
 
         The container side may end in ``/udp`` or ``/tcp``, as in Docker

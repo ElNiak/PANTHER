@@ -63,7 +63,7 @@ def _quoted(text):
 class ServicePluginTutorial:
     """Interactive tutorial for creating PANTHER service plugins."""
 
-    def __init__(self, output_dir=None):
+    def __init__(self, output_dir: str | Path | None = None):
         """Initialize ServicePluginTutorial.
 
         Args:
@@ -92,7 +92,9 @@ class ServicePluginTutorial:
         print("• Integration with PANTHER framework")
         print("\nLet's get started!\n")
 
-    def create_new_plugin(self, plugin_name, kind="iut", protocol=None):
+    def create_new_plugin(
+        self, plugin_name: str, kind: str = "iut", protocol: str | None = None
+    ) -> bool:
         """Create a new service plugin with the specified name.
 
         Args:
@@ -175,7 +177,7 @@ class ServicePluginTutorial:
                     break
             print(f"✅ Protocol: {self.protocol}")
 
-    def create_plugin_structure(self):
+    def create_plugin_structure(self) -> bool:
         """Create the plugin with the plugin creator, then add its extras.
 
         Returns:
@@ -251,7 +253,7 @@ RUN echo "Building {self.plugin_name}..." && \\
 ENTRYPOINT [ "/bin/bash", "-l", "-c" ]
 """
 
-    def generate_test_config(self):
+    def generate_test_config(self) -> str:
         """Generate an experiment config with one test that names the plugin.
 
         An IUT is the test's server, and the protocol's implementation in
@@ -339,7 +341,7 @@ tests:
             self.plugin_dir, "service", self.plugin_type, self.protocol
         )
 
-    def generate_readme(self):
+    def generate_readme(self) -> str:
         """Generate a README for the plugin.
 
         Its file table names ``test_config.yaml`` when the plugin's folder
@@ -495,7 +497,7 @@ give that file to `panther run --config`.
         print("• Configuration Schema Documentation")
         print("• Testing Framework Integration")
 
-    def run(self, args=None):
+    def run(self, args: argparse.Namespace | None = None) -> int:
         """Run the interactive tutorial, or create a plugin directly.
 
         Args:

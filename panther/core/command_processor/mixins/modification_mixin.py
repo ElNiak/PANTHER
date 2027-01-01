@@ -8,9 +8,12 @@ environment classes that expose ``self.env_sub_type``, ``self.logger`` and an
 """
 
 import logging
-from typing import Any, Dict, Iterable
+from typing import TYPE_CHECKING, Any, Dict, Iterable
 
 from panther.core.command_processor.utils.summarizer import masked_command_text
+
+if TYPE_CHECKING:
+    from panther.plugins.services.services_interface import IServiceManager
 
 
 def _describe_commands(state: Dict[str, Any], keys: Iterable[str]) -> str:
@@ -40,7 +43,10 @@ class CommandModificationMixin:
     """
 
     def modify_service_commands(
-        self, service, modification_type: str, modifications: Dict[str, Any]
+        self,
+        service: "IServiceManager",
+        modification_type: str,
+        modifications: Dict[str, Any],
     ) -> Dict[str, Any]:
         """Modify service commands with proper event emission.
 

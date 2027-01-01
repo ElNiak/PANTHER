@@ -1,7 +1,7 @@
 """Environment configuration models."""
 
 import re
-from typing import ClassVar, Dict, List, Optional
+from typing import ClassVar, Dict, List, Optional, Type
 
 from pydantic import Field, ValidationInfo, field_validator
 
@@ -311,7 +311,9 @@ class ExecutionEnvironmentConfig(EnvironmentConfig):
     )
 
 
-def base_output_format_counts_as_unset(cls, value: object) -> object:
+def base_output_format_counts_as_unset(
+    cls: Type[ExecutionEnvironmentConfig], value: object
+) -> object:
     """Read the base default of output_format as the type's own default.
 
     Earlier versions wrote the base default into each configuration that a run

@@ -2,7 +2,11 @@
 """Summarize configurations for concise, redacted log lines."""
 
 import logging
-from typing import Any, Dict
+from typing import TYPE_CHECKING, Any, Dict, Optional, Union
+
+if TYPE_CHECKING:
+    from omegaconf import DictConfig
+    from pydantic import BaseModel
 
 
 class ConfigSummarizer:
@@ -123,7 +127,11 @@ class ConfigSummarizer:
         return diff
 
 
-def log_omega_config_summary(logger, config_name: str, config_data) -> None:
+def log_omega_config_summary(
+    logger: logging.Logger,
+    config_name: str,
+    config_data: Optional[Union[Dict[str, Any], "DictConfig", "BaseModel"]],
+) -> None:
     """Log OmegaConf configuration with concise summary for debug level.
 
     This function replaces verbose patterns like:
@@ -135,7 +143,8 @@ def log_omega_config_summary(logger, config_name: str, config_data) -> None:
     Args:
         logger: Logger instance
         config_name: Name/type of config (e.g., "Test Config", "Global Config")
-        config_data: Configuration data (dict, OmegaConf, or Pydantic model)
+        config_data: Configuration data (dict, OmegaConf, or Pydantic model), or
+            None, for which the line says that the summary failed
     """
     if not logger.isEnabledFor(logging.DEBUG):
         return

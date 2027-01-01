@@ -25,7 +25,7 @@ class TesterServiceManagerMixin(
     -> FeatureLoggerMixin -> ABC -> CommandEventMixin -> object
     """
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args: Any, **kwargs: Any):
         """Initialize the mixin with empty test parameters, role and version.
 
         Args:

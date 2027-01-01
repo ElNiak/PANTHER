@@ -7,11 +7,14 @@ validation for the PANTHER plugin ecosystem.
 import json
 import logging
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from panther.plugins.core.structures.plugin_dependency import PluginDependency
 from panther.plugins.core.structures.plugin_manifest import PluginManifest
 from panther.plugins.core.structures.plugin_registration import PluginRegistration
+
+if TYPE_CHECKING:
+    from panther.config.core.models import ExperimentConfig
 
 # How a message names a plugin of each catalog type.
 _PLUGIN_KINDS = {
@@ -269,7 +272,9 @@ class PluginCatalog:
         except Exception as e:
             self.logger.warning("Failed to save cache: %s", e)
 
-    def validate_experiment_plugins(self, experiment_config) -> Tuple[bool, List[str]]:
+    def validate_experiment_plugins(
+        self, experiment_config: "ExperimentConfig"
+    ) -> Tuple[bool, List[str]]:
         """Validate that all plugins required by an experiment are available.
 
         An environment plugin is matched by its manifest's name and by the

@@ -70,7 +70,7 @@ for src in srcs:
 docs_dir = Path(mkdocs_gen_files.config.docs_dir)
 
 
-def warn_of_fallback(path):
+def warn_of_fallback(path: Path):
     """Name a Markdown file that was not read as UTF-8.
 
     Args:

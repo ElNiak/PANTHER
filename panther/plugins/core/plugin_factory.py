@@ -55,7 +55,7 @@ the service's own version settings over the version file there.
 import importlib
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Type, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Type, Union
 
 from panther.config.core.utils.sensitive_keys import mask_sensitive
 from panther.core.command_processor import masked_command_text
@@ -69,6 +69,20 @@ from panther.core.utils.logging_mixin import LoggerMixin
 from panther.plugins.core.plugin_config_resolver import PluginConfigResolver
 from panther.plugins.core.structures.plugin_metadata import PluginMetadata
 from panther.plugins.core.structures.plugin_type import PluginType
+
+if TYPE_CHECKING:
+    from panther.config.core.models import (
+        GlobalConfig,
+        ProtocolConfig,
+        ServiceConfig,
+        TestConfig,
+    )
+    from panther.config.core.models.service import ImplementationConfig
+    from panther.core.events.emitter_registry import EmitterRegistry
+    from panther.core.observer.base.observer_interface import IObserver
+    from panther.core.test_cases.test_interface_impl import ITestCase
+    from panther.plugins.environments.environment_interface import IEnvironmentPlugin
+    from panther.plugins.services.services_interface import IServiceManager
 
 
 class PluginFactory(LoggerMixin):
@@ -123,7 +137,11 @@ class PluginFactory(LoggerMixin):
         }
 
     def create_plugin_instance(
-        self, plugin_name: str, plugin_type: Union[str, PluginType], *args, **kwargs
+        self,
+        plugin_name: str,
+        plugin_type: Union[str, PluginType],
+        *args: Any,
+        **kwargs: Any,
     ) -> Any:
         """Create a plugin instance of any type.
 
@@ -302,16 +320,18 @@ class PluginFactory(LoggerMixin):
 
     def create_service_manager(
         self,
-        protocol,
-        implementation,
+        protocol: "ProtocolConfig",
+        implementation: "ImplementationConfig",
         implementation_dir: Path,
-        service_config_to_test,
+        service_config_to_test: "ServiceConfig",
         event_manager: Optional[EventManager] = None,
-        emitter_registry=None,
-        global_config=None,
-        experiment_context=None,
-        test_case=None,  # Reference to parent test case for execution environment access
-    ):
+        emitter_registry: Optional["EmitterRegistry"] = None,
+        global_config: Optional["GlobalConfig"] = None,
+        experiment_context: Optional["ITestCase"] = None,
+        test_case: Optional[
+            "ITestCase"
+        ] = None,  # Reference to parent test case for execution environment access
+    ) -> "IServiceManager":
         """Create a service manager instance using the exact interface from ServiceFactory.
 
         Args:
@@ -551,12 +571,12 @@ class PluginFactory(LoggerMixin):
     def create_environment_manager(
         self,
         environment: str,
-        test_config,
+        test_config: "TestConfig",
         environment_dir: Path,
         output_dir: Path,
         event_manager: EventManager,
         target_platform: Optional[str] = None,
-    ):
+    ) -> "IEnvironmentPlugin":
         """Create an environment manager instance using the exact interface from EnvironmentFactory.
 
         Args:
@@ -784,7 +804,9 @@ class PluginFactory(LoggerMixin):
             self._handle_plugin_error(error, ErrorSeverity.HIGH)
             raise PluginLoadException(error, environment, "environment") from e
 
-    def create_observer_plugin(self, plugin_name: str, *args, **kwargs):
+    def create_observer_plugin(
+        self, plugin_name: str, *args: Any, **kwargs: Any
+    ) -> "IObserver":
         """Create an observer plugin instance.
 
         Args:

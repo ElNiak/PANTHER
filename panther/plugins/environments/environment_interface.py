@@ -89,7 +89,7 @@ class IEnvironmentPlugin(IPlugin, EnvironmentPluginEventMixin):
         self.plugin_manager = None
 
     @abstractmethod
-    def is_network_environment(self):
+    def is_network_environment(self) -> bool:
         """Environment classification method for plugin orchestration.
 
         Returns True for network environments (Docker Compose, Shadow NS) that provide
@@ -245,7 +245,7 @@ class IEnvironmentPlugin(IPlugin, EnvironmentPluginEventMixin):
     @abstractmethod
     def update_environment(
         self,
-        execution_environment,
+        execution_environment: List["IExecutionEnvironment"],
         global_config: "GlobalConfig",
         plugin_manager: "Optional[PluginManager]",
         services_managers: "List[IServiceManager]",

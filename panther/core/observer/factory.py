@@ -35,8 +35,9 @@ Example:
 
 import inspect
 import logging
-from typing import Any, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
+from panther.config.core.models.global_config import GlobalConfig
 from panther.config.core.models.observer import (
     ExperimentObserverConfig,
     LoggerObserverConfig,
@@ -53,6 +54,9 @@ from panther.core.observer.impl import (
     StorageObserver,
 )
 from panther.core.observer.management.event_manager import EventManager
+
+if TYPE_CHECKING:
+    from panther.core.metrics.metrics_collector import MetricsCollector
 
 # ── Core Factory ─────────────────────────────────────────────────────
 
@@ -121,7 +125,7 @@ class ObserverFactory:
         auto_register: bool = False,
         event_types: Optional[List[Union[str, Event]]] = None,
         priority: int = 0,
-        **kwargs,
+        **kwargs: Any,
     ) -> IObserver:
         """Create an observer instance of the specified type.
 
@@ -269,7 +273,9 @@ class ObserverFactory:
 _observer_factory = None
 
 
-def get_observer_factory(global_config=None) -> ObserverFactory:
+def get_observer_factory(
+    global_config: Optional[GlobalConfig] = None,
+) -> ObserverFactory:
     """Get the global observer factory instance.
 
     Args:
@@ -301,11 +307,11 @@ def create_observer(observer_type: str, **kwargs) -> IObserver:
 
 def create_logger(
     name: Optional[str] = None,
-    global_config=None,
+    global_config: Optional[GlobalConfig] = None,
     auto_register: bool = False,
     event_types: Optional[list] = None,
     priority: int = 0,
-    **kwargs,
+    **kwargs: Any,
 ) -> LoggerObserver:
     """Create an enhanced event-aware logger observer.
 
@@ -352,13 +358,13 @@ def create_logger(
 
 def create_metrics(
     name: Optional[str] = None,
-    global_config=None,
+    global_config: Optional[GlobalConfig] = None,
     auto_register: bool = False,
     event_types: Optional[list] = None,
     priority: int = 0,
     output_dir: Optional[str] = None,
-    metrics_collector=None,
-    **kwargs,
+    metrics_collector: Optional["MetricsCollector"] = None,
+    **kwargs: Any,
 ) -> MetricsObserver:
     """Create an enhanced metrics observer.
 
@@ -408,12 +414,12 @@ def create_metrics(
 
 def create_storage(
     name: Optional[str] = None,
-    global_config=None,
+    global_config: Optional[GlobalConfig] = None,
     output_dir: Optional[str] = None,
     auto_register: bool = False,
     event_types: Optional[list] = None,
     priority: int = 0,
-    **kwargs,
+    **kwargs: Any,
 ) -> StorageObserver:
     """Create an enhanced storage observer.
 
@@ -546,7 +552,7 @@ def create_experiment_observer(
     auto_register: bool = False,
     event_types: Optional[list] = None,
     priority: int = 0,
-    **kwargs,
+    **kwargs: Any,
 ) -> ExperimentObserver:
     """Create an enhanced experiment observer.
 

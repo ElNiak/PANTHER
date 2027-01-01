@@ -1,7 +1,7 @@
 """Test execution logic for test cases."""
 
 import time
-from typing import TYPE_CHECKING, Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional, Union
 
 # Use TYPE_CHECKING to avoid circular imports
 if TYPE_CHECKING:
@@ -195,7 +195,12 @@ class TestExecutor:
         else:
             self.logger.warning(f"Unknown step type: {step_type}")
 
-    def emit_start_step(self, step_name, step_details, step_emitter):
+    def emit_start_step(
+        self,
+        step_name: str,
+        step_details: Union[int, float, Dict[str, Any]],
+        step_emitter: Optional[StepEventEmitter],
+    ):
         """Emit a step execution started event under the step's own id.
 
         The step's completed and failed events carry the same id.

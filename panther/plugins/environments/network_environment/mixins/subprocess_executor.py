@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import AbstractSet, Dict, FrozenSet, List, Optional, Tuple
+from typing import AbstractSet, Dict, FrozenSet, List, Optional, Tuple, Union
 
 from panther.config.core.utils.sensitive_keys import (
     TAKEN_IN_PLACEHOLDER,
@@ -323,7 +323,7 @@ class SubprocessExecutorMixin:
         stderr_file: str,
         timeout: Optional[int] = None,
         check: bool = True,
-        **kwargs,
+        **kwargs: Union[bool, str, Dict[str, str], None],
     ) -> CommandResult:
         """Execute command and write output to specified log files.
 

@@ -19,7 +19,7 @@ from panther.tools.plugins import plugin_creator
 class ProtocolPluginTutorial:
     """Interactive tutorial for creating PANTHER protocol plugins."""
 
-    def __init__(self, output_dir=None):
+    def __init__(self, output_dir: str | Path | None = None):
         """Initialize ProtocolPluginTutorial.
 
         Args:

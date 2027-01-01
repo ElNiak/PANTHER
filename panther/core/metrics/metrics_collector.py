@@ -1176,7 +1176,7 @@ class MetricsCollector(LoggerMixin):
         test_case: Optional[str] = None,
         component: Optional[str] = None,
         labels: Optional[Dict[str, str]] = None,
-    ):
+    ) -> "TimingContextManager":
         """Start a timing operation. Alias for start_timer for backward compatibility.
 
         Args:

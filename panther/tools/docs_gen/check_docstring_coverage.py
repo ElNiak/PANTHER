@@ -12,7 +12,9 @@ import sys
 from pathlib import Path
 
 
-def check_docstring_coverage(package_dir: str = "panther", threshold: float = 0.95):
+def check_docstring_coverage(
+    package_dir: str = "panther", threshold: float = 0.95
+) -> tuple[bool, float, list[str]]:
     """Check that __init__.py files have module docstrings.
 
     Args:

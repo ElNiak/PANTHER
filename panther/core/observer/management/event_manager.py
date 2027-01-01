@@ -36,7 +36,7 @@ See Also:
 import threading
 from collections import defaultdict
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple, Type
 
 from panther.core.events.base.event_base import BaseEvent
 from panther.core.observer.base.observer_interface import IObserver
@@ -792,7 +792,9 @@ class EventManager(LoggerMixin):
         with self._lock:
             return self._observer_registry.get(observer_id, None)
 
-    def get_observer_by_type(self, observer_type):
+    def get_observer_by_type(
+        self, observer_type: Type[IObserver]
+    ) -> Optional[IObserver]:
         """Find and return an observer by its type/class.
 
         This method searches both global and event-specific observers for

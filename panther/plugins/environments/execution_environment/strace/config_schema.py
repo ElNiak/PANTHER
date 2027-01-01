@@ -1,7 +1,7 @@
 """Strace system call tracer configuration schema."""
 
 import re
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from pydantic import Field, field_validator, model_validator
 
@@ -365,7 +365,7 @@ class StraceConfig(ExecutionEnvironmentConfig):
 
     @field_validator("output_format")
     @classmethod
-    def validate_output_format(cls, v):
+    def validate_output_format(cls, v: str) -> str:
         """Refuse an output format strace has no flag for.
 
         Args:
@@ -387,7 +387,7 @@ class StraceConfig(ExecutionEnvironmentConfig):
     # Universal validators for flexible type conversion
     @field_validator("timeout", mode="before")
     @classmethod
-    def validate_timeout(cls, v):
+    def validate_timeout(cls, v: Any) -> Optional[int]:
         """Convert string/float to integer for the optional timeout.
 
         Args:
@@ -416,7 +416,7 @@ class StraceConfig(ExecutionEnvironmentConfig):
 
     @field_validator("string_limit", mode="before")
     @classmethod
-    def validate_string_limit(cls, v):
+    def validate_string_limit(cls, v: Any) -> Optional[int]:
         """Convert string/float to integer for optional string limit.
 
         Args:

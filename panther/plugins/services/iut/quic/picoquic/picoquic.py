@@ -11,6 +11,7 @@ from panther.core.docker_builder.plugin_mixin.service_manager_docker_mixin impor
     ServiceManagerDockerMixin,
 )
 from panther.core.exceptions.error_handler_mixin import ErrorHandlerMixin
+from panther.core.observer.management.event_manager import EventManager
 from panther.plugins.core.plugin_decorators import register_plugin
 from panther.plugins.core.structures.plugin_type import PluginType
 from panther.plugins.services.base.quic_service_base import BaseQUICServiceManager
@@ -20,6 +21,7 @@ from panther.plugins.services.iut.iut_service_manager_mixin import (
 )
 
 if TYPE_CHECKING:
+    from panther.core.test_cases.test_interface_impl import ITestCase
     from panther.plugins.plugin_manager import PluginManager
 
 # The binary of the rfc9000 version config's server and client blocks, which
@@ -192,9 +194,9 @@ class PicoquicServiceManager(
         service_type: Any,
         protocol: ProtocolConfig,
         implementation_name: str,
-        event_manager=None,
-        test_case=None,
-        **kwargs,
+        event_manager: Optional[EventManager] = None,
+        test_case: Optional["ITestCase"] = None,
+        **kwargs: Any,
     ):
         """Initialize the PicoQUIC service manager.
 

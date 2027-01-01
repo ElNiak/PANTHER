@@ -23,7 +23,7 @@ class BaseMinipServiceManager(IServiceManager, StringRepresentationMixin, ABC):
         implementation_name: str,
         event_manager: Any = None,
         emitter_registry: Any = None,
-        **kwargs,
+        **kwargs: Any,
     ):
         """Initialize the base MINIP service manager.
 

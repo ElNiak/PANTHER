@@ -13,7 +13,7 @@ from panther.plugins.core.plugin_discovery import PluginDiscovery
 from panther.plugins.core.structures.plugin_registration import PluginRegistration
 
 if TYPE_CHECKING:
-    from panther.config.core.models import ServiceConfig, TestConfig
+    from panther.config.core.models import ExperimentConfig, ServiceConfig, TestConfig
 
 from panther.config.core.models import ProtocolConfig
 from panther.config.core.models.global_config import GlobalConfig
@@ -588,7 +588,9 @@ class PluginManager(LoggerMixin):
         plugins = self.discover_plugins()
         return plugins.get(name)
 
-    def validate_experiment_plugins(self, experiment_config) -> Tuple[bool, List[str]]:
+    def validate_experiment_plugins(
+        self, experiment_config: "ExperimentConfig"
+    ) -> Tuple[bool, List[str]]:
         """Validate that all plugins required by an experiment are available.
 
         Delegates to PluginCatalog for actual validation implementation.
@@ -960,7 +962,7 @@ class PluginManager(LoggerMixin):
         cls._initialized = False
 
     @classmethod
-    def get_instance(cls, *args, **kwargs) -> "PluginManager":
+    def get_instance(cls, *args: Any, **kwargs: Any) -> "PluginManager":
         """Get the singleton instance of PluginManager.
 
         This method returns the singleton instance and allows updating

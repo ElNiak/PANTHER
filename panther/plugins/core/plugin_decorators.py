@@ -90,7 +90,7 @@ requiring explicit registration code.
 
 import importlib
 import logging
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from panther.plugins.core.structures.plugin_dependency import PluginDependency
 from panther.plugins.core.structures.plugin_manifest import PluginManifest
@@ -189,8 +189,8 @@ def register_plugin(
     tags: Optional[List[str]] = None,
     external_dependencies: Optional[List[str]] = None,
     runtime_mode: Optional[str] = None,
-    **kwargs,
-):
+    **kwargs: Any,
+) -> Callable[[type], type]:
     """Decorator for registering plugin classes in the PANTHER plugin registry.
 
     Stores plugin metadata in a global registry accessed during system initialization
@@ -218,7 +218,7 @@ def register_plugin(
         **kwargs: Additional metadata fields for future extensibility
 
     Returns:
-        Decorated class with registered plugin metadata
+        Decorator that registers a class and returns it with its plugin metadata
 
     Raises:
         TypeError: If plugin_type is not a PluginType enum value
@@ -564,7 +564,7 @@ def register_protocol(
     default_config: Optional[Dict[str, Any]] = None,
     capabilities: Optional[List[str]] = None,
     tags: Optional[List[str]] = None,
-    **kwargs,
+    **kwargs: Any,
 ):
     """Decorator to register a protocol plugin with version information.
 

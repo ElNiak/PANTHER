@@ -6,11 +6,14 @@ to facilitate event delivery to plugins in the PANTHER framework.
 
 import logging
 from collections import defaultdict
-from typing import Dict, List, Optional, Set
+from typing import TYPE_CHECKING, Dict, List, Optional, Set
 
 from panther.core.events.base.event_base import BaseEvent as Event
 from panther.core.observer.base.observer_interface import IObserver
 from panther.plugins.plugin_interface import IPlugin
+
+if TYPE_CHECKING:
+    from panther.core.observer.management.event_manager import EventManager
 
 
 class PluginObserver(IObserver):
@@ -22,7 +25,7 @@ class PluginObserver(IObserver):
     ensuring that plugins only receive events they are interested in.
     """
 
-    def __init__(self, event_manager=None):
+    def __init__(self, event_manager: Optional["EventManager"] = None):
         """Initialize the plugin observer.
 
         Args:

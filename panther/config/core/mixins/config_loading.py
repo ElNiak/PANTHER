@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 class ConfigLoadingMixin(LoggerMixin):
     """Handles configuration loading from various sources."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args: Any, **kwargs: Any):
         """Start with no timed load.
 
         Args:

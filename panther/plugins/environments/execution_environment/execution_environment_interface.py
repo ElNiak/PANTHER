@@ -52,7 +52,7 @@ class IExecutionEnvironment(IEnvironmentPlugin):
         self.services_managers = []
         self.test_config = None
 
-    def is_network_environment(self):
+    def is_network_environment(self) -> bool:
         """Execution environment classification for framework orchestration.
 
         Returns False to indicate this is an execution environment that provides

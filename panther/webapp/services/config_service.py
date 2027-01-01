@@ -25,7 +25,7 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Literal, Optional, Union
 
 import yaml
 
@@ -196,7 +196,7 @@ class ConfigService:
             logger.warning("Failed to parse YAML: %s", e)
             return None
 
-    def load_config(self, path) -> dict:
+    def load_config(self, path: Union[str, Path]) -> dict:
         """Load and parse an experiment-config YAML file from disk.
 
         The path is sanitised to prevent directory-traversal attacks and
@@ -224,7 +224,7 @@ class ConfigService:
         logger.info("Loaded config file: %s", p)
         return data
 
-    def save_config(self, path, data: dict) -> None:
+    def save_config(self, path: Union[str, Path], data: dict) -> None:
         """Write a configuration dict to a YAML file on disk.
 
         Parent directories are created automatically if they do not exist.
@@ -243,7 +243,7 @@ class ConfigService:
         p.write_text(yaml.dump(data, default_flow_style=False, sort_keys=False))
         logger.info("Saved config file: %s", p)
 
-    def list_configs(self, directory=None) -> list[dict]:
+    def list_configs(self, directory: Optional[Union[str, Path]] = None) -> list[dict]:
         """List YAML config files in a single directory (non-recursive).
 
         A file whose name starts with a dot is hidden and is left out, and so
@@ -285,7 +285,9 @@ class ConfigService:
         logger.debug("Listed %d config files in %s", len(results), d)
         return results
 
-    def list_configs_recursive(self, root=None) -> list[dict]:
+    def list_configs_recursive(
+        self, root: Optional[Union[str, Path]] = None
+    ) -> list[dict]:
         """Recursively list all YAML config files under a directory tree.
 
         Delegates to ``ConfigurationLoader.list_configs_recursive()`` which

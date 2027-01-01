@@ -179,7 +179,7 @@ class TestCase(
 
         return TestExecutionMixin.validate_assertions(self)
 
-    def run(self):
+    def run(self) -> bool:
         """Execute the full test lifecycle with error handling and cleanup.
 
         Runs: observer setup -> service orchestration -> environment deployment ->

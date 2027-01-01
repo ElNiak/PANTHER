@@ -61,7 +61,7 @@ class LoggerMixin(FeatureLoggerMixin):
             message += f" - {additional_info}"
         self.logger.debug(message)
 
-    def log_with_context(self, level: int, msg: str, **context) -> None:
+    def log_with_context(self, level: int, msg: str, **context: Any) -> None:
         """Log with additional context that can be filtered.
 
         Args:
@@ -106,7 +106,7 @@ class LoggerMixin(FeatureLoggerMixin):
         # Apply context-based filtering
         return True
 
-    def log_operation_start(self, operation: str, **kwargs) -> None:
+    def log_operation_start(self, operation: str, **kwargs: Any) -> None:
         """Log the start of an operation.
 
         Args:
@@ -127,7 +127,7 @@ class LoggerMixin(FeatureLoggerMixin):
         if kwargs and self.logger.isEnabledFor(logging.DEBUG):
             self.logger.debug(f"Full context for {operation}: {kwargs}")
 
-    def log_operation_complete(self, operation: str, **kwargs) -> None:
+    def log_operation_complete(self, operation: str, **kwargs: Any) -> None:
         """Log the completion of an operation.
 
         Args:
@@ -148,7 +148,9 @@ class LoggerMixin(FeatureLoggerMixin):
         if kwargs and self.logger.isEnabledFor(logging.DEBUG):
             self.logger.debug(f"Full context for completed {operation}: {kwargs}")
 
-    def log_operation_failed(self, operation: str, error: Exception, **kwargs) -> None:
+    def log_operation_failed(
+        self, operation: str, error: Exception, **kwargs: Any
+    ) -> None:
         """Log the failure of an operation.
 
         Args:

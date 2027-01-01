@@ -228,12 +228,12 @@ class INetworkEnvironment(IEnvironmentPlugin):
 
     def update_environment(
         self,
-        execution_environment,
+        execution_environment: List[IExecutionEnvironment],
         global_config: "GlobalConfig",
         plugin_manager: "PluginManager",
         services_managers: List[IServiceManager],
         test_config: "TestConfig",
-    ):
+    ) -> None:
         """Apply configuration updates to active network environment state.
 
         This method synchronizes the network environment with updated configuration,
@@ -312,8 +312,8 @@ class INetworkEnvironment(IEnvironmentPlugin):
         out_file,
         additional_param=None,
         structured_commands=None,
-        **kwargs,
-    ):
+        **kwargs: Any,
+    ) -> None:
         """Generate configuration files from Jinja2 templates with comprehensive variable resolution.
 
         This method transforms Jinja2 templates into environment-specific configuration files
@@ -525,7 +525,7 @@ class INetworkEnvironment(IEnvironmentPlugin):
             )
         return {key: resolved[key] for key in env_vars}
 
-    def is_network_environment(self):
+    def is_network_environment(self) -> bool:
         """Network environment classification for framework orchestration.
 
         Returns True to indicate this is a network environment that provides
@@ -548,9 +548,6 @@ class INetworkEnvironment(IEnvironmentPlugin):
         Args:
             paths (Dict[str, str]): Path mappings for container/host resolution
             timestamp (str): Unique timestamp for configuration file naming
-
-        Returns:
-            Generated service configurations specific to environment type
 
         Raises:
             NotImplementedError: Must be implemented by concrete environment classes

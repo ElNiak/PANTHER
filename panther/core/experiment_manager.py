@@ -2010,7 +2010,7 @@ class ExperimentManager(
                 error_message="No test ran", error_type="NoTestRan", summary=summary
             )
 
-    def record_failed_test(self, test_case, test_error):
+    def record_failed_test(self, test_case: ITestCase, test_error: Exception):
         """Log a failed test's status line, when progress.show_test_status is set.
 
         The line names the test and the first 50 characters of the error's

@@ -1361,7 +1361,7 @@ class DockerComposeEnvironment(
                 "Lifecycle manager initialization deferred - services not yet available"
             )
 
-    def handle_event(self, event):
+    def handle_event(self, event: BaseEvent):
         """Handle an event for the Docker Compose environment.
 
         The event's type (``event.get_type()``) decides: a deployment completed

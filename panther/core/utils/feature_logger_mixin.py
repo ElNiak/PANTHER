@@ -4,6 +4,7 @@ This module provides the FeatureLoggerMixin class that enables components
 to use feature-specific logging levels automatically.
 """
 
+import logging
 from typing import Optional
 
 from .feature_registry import feature_registry
@@ -101,7 +102,7 @@ class FeatureLoggerMixin:
         self.logger.critical(message, *args, **kwargs)
 
 
-def get_feature_logger(name: str, feature: str):
+def get_feature_logger(name: str, feature: str) -> logging.Logger:
     """Convenience function to get a feature-aware logger.
 
     Args:
