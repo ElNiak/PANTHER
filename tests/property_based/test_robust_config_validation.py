@@ -9,7 +9,11 @@ from hypothesis import strategies as st
 from pydantic import ValidationError
 
 from panther.config.core.models.environment import NetworkEnvironmentConfig
-from panther.config.core.models.experiment import ExperimentConfig, TestConfig
+from panther.config.core.models.experiment import (
+    ExperimentConfig,
+    StepsConfig,
+    TestConfig,
+)
 from panther.config.core.models.service import (
     ImplementationConfig,
     ProtocolConfig,
@@ -265,14 +269,15 @@ class TestCommandConfigurationValidation:
 
         assert service.environment == env_vars
 
+    @example([" "])  # A blank command is kept too
     @given(st.lists(st.text(min_size=1, max_size=200), min_size=0, max_size=10))
     @settings(suppress_health_check=[HealthCheck.function_scoped_fixture])
     def test_command_list_validation(self, command_list):
-        """Test validation of command lists (pre/post run commands)."""
-        for command in command_list:
-            # Commands should be non-empty strings
-            assert isinstance(command, str)
-            assert len(command.strip()) > 0
+        """A test's steps keep each command as it is written, in order."""
+        steps = StepsConfig(pre_commands=command_list, post_commands=command_list[::-1])
+
+        assert steps.pre_commands == command_list
+        assert steps.post_commands == command_list[::-1]
 
 
 # Additional strategies for experiment configurations

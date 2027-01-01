@@ -24,13 +24,14 @@ Date: 2025-06-24
 import json
 import os
 import tempfile
+import time
 
 import pytest
 import yaml
-from hypothesis import Verbosity, assume, given, settings
+from hypothesis import Verbosity, assume, example, given, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import Bundle, RuleBasedStateMachine, invariant, rule
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 from pydantic import ValidationError
 
 from panther.config.core.base import BaseConfig
@@ -122,9 +123,11 @@ execution_types = st.sampled_from(
 )
 
 # Environment variables strategy
+# Values are text: a number or a boolean is refused at load. Build arguments
+# follow the same rule.
 env_vars = st.dictionaries(
     safe_short_text,
-    st.one_of(safe_text, st.integers(), st.booleans().map(str)),
+    st.one_of(safe_text, st.integers().map(str), st.booleans().map(str)),
     min_size=0,
     max_size=10,
 )
@@ -145,6 +148,16 @@ volume_mappings = st.lists(safe_path, min_size=0, max_size=3).map(
 )
 
 string_lists = st.lists(safe_short_text, min_size=0, max_size=10)
+
+
+@st.composite
+def names_with_a_duplicate(draw):
+    """Generate 2 to 5 names, at least one of them given twice."""
+    names = draw(st.lists(safe_text, min_size=1, max_size=4))
+    repeated = draw(st.sampled_from(names))
+    names.insert(draw(st.integers(min_value=0, max_value=len(names))), repeated)
+    return names
+
 
 # ============================================================================
 # CONFIGURATION CLASS STRATEGIES
@@ -268,14 +281,14 @@ def implementation_config_strategy(draw):
 
 
 @st.composite
-def protocol_config_strategy(draw, role=None):
-    """Generate ProtocolConfig instances with valid data."""
-    actual_role = role or draw(protocol_roles)
-    target = None
+def protocol_config_strategy(draw, targets=()):
+    """Generate ProtocolConfig instances with valid data.
 
-    # Client protocols need targets
-    if actual_role == "client":
-        target = draw(safe_short_text)
+    ``targets`` names the services a client can target. A client needs a
+    target, so with none the protocol is a server's.
+    """
+    role = draw(protocol_roles) if targets else "server"
+    target = draw(st.sampled_from(targets)) if role == "client" else None
 
     return ProtocolConfig(
         name=draw(protocol_names),
@@ -284,23 +297,21 @@ def protocol_config_strategy(draw, role=None):
                 st.none(), st.text(min_size=1, max_size=10, alphabet="0123456789.")
             )
         ),
-        role=actual_role,
+        role=role,
         target=target,
     )
 
 
 @st.composite
-def service_config_strategy(draw, depends_on=()):
+def service_config_strategy(draw, earlier=()):
     """Generate ServiceConfig instances with valid data.
 
-    ``depends_on`` names the other services of the test this service depends
-    on; a service drawn alone depends on none.
+    ``earlier`` names the other services of the test this service can depend
+    on and, as a client, target; a service drawn alone depends on none.
     """
-    protocol_role = draw(protocol_roles)
-
     return ServiceConfig(
         implementation=draw(implementation_config_strategy()),
-        protocol=draw(protocol_config_strategy(role=protocol_role)),
+        protocol=draw(protocol_config_strategy(targets=earlier)),
         environment=draw(env_vars),
         timeout=draw(timeout_strategy),
         ports=draw(port_mappings),
@@ -309,7 +320,9 @@ def service_config_strategy(draw, depends_on=()):
         command_override=draw(st.one_of(st.none(), safe_text)),
         # A working directory is an absolute path in the container.
         working_directory=draw(st.one_of(st.none(), safe_path.map(lambda p: "/" + p))),
-        depends_on=list(depends_on),
+        depends_on=(
+            draw(st.lists(st.sampled_from(earlier), unique=True)) if earlier else []
+        ),
         restart_policy=draw(
             st.sampled_from(["no", "always", "unless-stopped", "on-failure"])
         ),
@@ -325,7 +338,7 @@ def service_config_strategy(draw, depends_on=()):
 
 
 @st.composite
-def test_config_strategy(draw):
+def scenario_config_strategy(draw):
     """Generate TestConfig instances with valid data."""
     # Generate 1-3 services
     num_services = draw(st.integers(min_value=1, max_value=3))
@@ -334,28 +347,23 @@ def test_config_strategy(draw):
     names = [f"service_{i}" for i in range(num_services)]
 
     for i, service_name in enumerate(names):
-        # A service depends only on services named before it, each once, so the
-        # declared graph is acyclic by construction, which is all the service
-        # graph test's no-cycle property checks. A client's target is drawn
-        # without an underscore, so it never names one of these services, and
-        # validate_services refuses any draw that includes a client.
-        depends_on = (
-            draw(st.lists(st.sampled_from(names[:i]), unique=True)) if i else []
-        )
-        services[service_name] = draw(service_config_strategy(depends_on=depends_on))
+        # A service depends on and targets only services named before it: the
+        # test must have them, and together they may form no cycle, or
+        # validate_services refuses the test.
+        services[service_name] = draw(service_config_strategy(earlier=names[:i]))
 
     return TestConfig(
         name=draw(safe_text),
         description=draw(st.one_of(st.none(), safe_text)),
         network_environment=NetworkEnvironmentConfig(type=draw(network_types)),
+        # A list, empty for none, where no two enabled entries share a type:
+        # any other is refused at load.
         execution_environment=draw(
-            st.one_of(
-                st.none(),
-                st.lists(
-                    st.builds(ExecutionEnvironmentConfig, type=execution_types),
-                    min_size=1,
-                    max_size=3,
-                ),
+            st.lists(
+                st.builds(ExecutionEnvironmentConfig, type=execution_types),
+                min_size=0,
+                max_size=3,
+                unique_by=lambda environment: environment.type,
             )
         ),
         services=services,
@@ -380,7 +388,7 @@ def experiment_config_strategy(draw):
     tests = []
 
     for i in range(num_tests):
-        test = draw(test_config_strategy())
+        test = draw(scenario_config_strategy())
         # Ensure unique test names
         test.name = f"test_{i}_{test.name}"
         tests.append(test)
@@ -435,7 +443,8 @@ def global_config_strategy(draw):
         metrics=MetricsConfig(
             enabled=draw(boolean_strategy),
             collection_interval=draw(st.integers(min_value=1, max_value=300)),
-            export_format=draw(st.sampled_from(["json", "yaml", "csv"])),
+            # The formats a metrics exporter writes: any other is refused at load
+            export_format=draw(st.sampled_from(["json", "csv"])),
         ),
         observers=draw(observer_config_strategy()),
     )
@@ -457,6 +466,7 @@ class TestBaseConfigHypothesis:
             max_size=20,
         )
     )
+    @example({"copy": "value"})
     @settings(max_examples=100, verbosity=Verbosity.verbose)
     def test_base_config_arbitrary_data_serialization(self, data):
         """Property: Any dictionary should be serializable through BaseConfig.
@@ -470,10 +480,13 @@ class TestBaseConfigHypothesis:
         # Create BaseConfig instance with arbitrary data
         config = BaseConfig(**data)
 
-        # Property 1: All input data should be accessible
+        # Property 1: All input data should be accessible. A setting named as a
+        # method, such as copy, leaves the method in place: the next property
+        # finds its value in the data.
         for key, value in data.items():
             assert hasattr(config, key)
-            assert getattr(config, key) == value
+            if not hasattr(BaseConfig, key):
+                assert getattr(config, key) == value
 
         # Property 2: Serialization should preserve data
         serialized = config.to_dict()
@@ -492,9 +505,10 @@ class TestBaseConfigHypothesis:
         assert json_data == data
 
         # Property 5: OmegaConf conversion should preserve data
-        omega = config.to_omega()
+        omega = OmegaConf.create(config.to_dict())
         for key, value in data.items():
             assert omega[key] == value
+        assert OmegaConf.to_container(omega, resolve=True) == data
 
     @given(
         st.dictionaries(
@@ -610,8 +624,10 @@ class TestGlobalConfigHypothesis:
         assert isinstance(config.version, str)
         assert len(config.version) > 0
 
-        # Property 3: Logging level is valid enum
-        assert config.logging.level in LoggingLevel
+        # Property 3: Logging level is one of the enum's values, and a level that
+        # was set, as the generator always does, is kept as its text
+        assert config.logging.level in [level.value for level in LoggingLevel]
+        assert type(config.logging.level) is str
 
         # Property 4: Paths are non-empty strings
         assert (
@@ -700,12 +716,13 @@ class TestGlobalConfigHypothesis:
         assert from_json.logging.level == config.logging.level
 
         # Property 3: OmegaConf round-trip preserves configuration
-        omega = config.to_omega()
+        omega = OmegaConf.create(config.to_dict())
         assert isinstance(omega, DictConfig)
-        from_omega = GlobalConfig.from_omega(omega)
+        from_omega = GlobalConfig(**OmegaConf.to_container(omega, resolve=True))
 
         assert from_omega.version == config.version
         assert from_omega.logging.level == config.logging.level
+        assert from_omega.to_dict() == config.to_dict()
 
         # Property 4: Multiple round-trips are idempotent
         yaml_str_2 = from_yaml.to_yaml()
@@ -759,10 +776,9 @@ class TestExperimentConfigHypothesis:
                 assert len(service.protocol.name) > 0
                 assert service.protocol.role in ["client", "server"]
 
-                # Property 7: Client protocols have targets (if any exist)
+                # Property 7: Client protocols target a service of the test
                 if service.protocol.role == "client":
-                    assert service.protocol.target is not None
-                    assert len(service.protocol.target) > 0
+                    assert service.protocol.target in test.services
 
     @given(experiment_config_strategy())
     @settings(max_examples=20)
@@ -810,7 +826,7 @@ class TestExperimentConfigHypothesis:
                 for service_name in free:
                     del remaining[service_name]
 
-    @given(test_config_strategy())
+    @given(scenario_config_strategy())
     @settings(max_examples=30)
     def test_test_config_resource_constraints(self, config):
         """Property: TestConfig should enforce resource constraints.
@@ -958,8 +974,8 @@ class ConfigurationStateMachine(RuleBasedStateMachine):
     @rule(config=configs)
     def omega_conversion_cycle(self, config):
         """Test OmegaConf conversion integrity."""
-        omega = config.to_omega()
-        from_omega = BaseConfig.from_omega(omega)
+        omega = OmegaConf.create(config.to_dict())
+        from_omega = BaseConfig(**OmegaConf.to_container(omega, resolve=True))
 
         # Invariant: OmegaConf round-trip preserves data
         assert from_omega.to_dict() == config.to_dict()
@@ -1066,7 +1082,7 @@ class TestConfigurationEdgeCases:
         with pytest.raises(ValidationError):
             ExperimentConfig(tests=empty_tests)
 
-    @given(st.lists(safe_text, min_size=2, max_size=5))
+    @given(names_with_a_duplicate())
     @settings(max_examples=20)
     def test_duplicate_test_names_rejected(self, names):
         """Property: Duplicate test names should be rejected.
@@ -1075,8 +1091,6 @@ class TestConfigurationEdgeCases:
         - ExperimentConfig enforces unique test names
         - Validation catches duplicate names
         """
-        assume(len(names) != len(set(names)))  # Ensure duplicates exist
-
         tests = []
         for name in names:
             test = TestConfig(
@@ -1091,8 +1105,32 @@ class TestConfigurationEdgeCases:
             )
             tests.append(test)
 
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError, match="Test names must be unique"):
             ExperimentConfig(tests=tests)
+
+    def test_client_with_unknown_target_rejected(self):
+        """A client whose target is no service of its test is refused."""
+        implementation = ImplementationConfig(name="test", type="iut")
+
+        with pytest.raises(
+            ValidationError, match="'client' targets unknown service 'other'"
+        ):
+            TestConfig(
+                name="test",
+                network_environment=NetworkEnvironmentConfig(type="docker_compose"),
+                services={
+                    "server": ServiceConfig(
+                        implementation=implementation,
+                        protocol=ProtocolConfig(name="test", role="server"),
+                    ),
+                    "client": ServiceConfig(
+                        implementation=implementation,
+                        protocol=ProtocolConfig(
+                            name="test", role="client", target="other"
+                        ),
+                    ),
+                },
+            )
 
 
 # ============================================================================
@@ -1133,8 +1171,6 @@ class TestConfigurationPerformance:
         experiment = ExperimentConfig(tests=[test_config])
 
         # Performance test: Serialization should complete quickly
-        import time
-
         start_time = time.time()
         yaml_str = experiment.to_yaml()
         yaml_time = time.time() - start_time
