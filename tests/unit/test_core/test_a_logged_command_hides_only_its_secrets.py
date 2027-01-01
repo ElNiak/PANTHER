@@ -463,7 +463,7 @@ def test_only_such_a_word_with_a_value_is_an_option(text, shown):
         """ 'B='"'"'a""" * 20_000,
         r"'\''A=" * 20_000,
         '{"key": "' + r"\"A=\" " * 20_000,
-        "set environment DB_PASS <REDACTED> " * 20_000,
+        "set environment DB_PASS <REDACTED> " * 40_000,
         "-u=/" * 20_000,
         "A" * 120_000 + "=b token",
     ],
@@ -496,7 +496,10 @@ def test_a_long_word_is_read_in_a_short_time(word):
     masked_output(f"--password {word} --token {word}")
     masked_output(f"API_TOKEN=X --password {word} {word}a_token=X")
 
-    assert time.process_time() - start < 5
+    # The slowest of these takes 2 to 3 seconds on a fast computer, and some 8 on one
+    # of GitHub's with the coverage measured. Were the time to grow with the square of
+    # the length, it would be far over this limit on both
+    assert time.process_time() - start < 30
 
 
 @pytest.mark.parametrize("apostrophe", [r"'\''", """'"'"'"""])

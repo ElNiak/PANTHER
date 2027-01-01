@@ -48,6 +48,7 @@ from panther.core.utils.log_statistics_display import LogStatisticsDisplay
 CLEAR_SCREEN = "\033[2J\033[H"
 FINAL_HEADER = "FINAL LOGGING STATISTICS SUMMARY"
 STILL_RUNNING = "Display loop still running after the stop: "
+LOOP_NAME = "LogStatisticsDisplay"
 
 # CPython runs a signal handler right after a call, or after a jump of these
 # kinds when the jump is taken
@@ -162,6 +163,19 @@ def _display_that_has_counted():
     assert display.update_count >= 1
     display.interval = 3600
     return display
+
+
+def _loops_besides(others):
+    """Return the displays' loops that run and are not among ``others``.
+
+    Each other thread is left out: a timer that an earlier test left can start one
+    at any time.
+    """
+    return [
+        thread
+        for thread in threading.enumerate()
+        if thread.name == LOOP_NAME and thread not in others
+    ]
 
 
 def _named(loop):
@@ -443,7 +457,7 @@ def test_two_starts_at_once_run_one_loop_and_stop_it(
             start.start()
         for start in starts:
             start.join(timeout=20)
-    loops = [thread for thread in threading.enumerate() if thread not in others]
+    loops = _loops_besides(others)
 
     display.stop_display()
     assert FINAL_HEADER in capsys.readouterr().out
@@ -623,11 +637,7 @@ def _interrupted(method, by):
             assert point > 5
             display.stop_display()
             return
-        loops = [
-            thread
-            for thread in threading.enumerate()
-            if thread not in {*others, worker}
-        ]
+        loops = _loops_besides({*others, worker})
         yield point, display, outer + inner, loops, seconds[0]
 
 

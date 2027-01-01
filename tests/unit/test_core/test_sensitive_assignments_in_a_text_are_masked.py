@@ -228,8 +228,8 @@ def test_a_quote_left_open_in_a_trace_line_ends_with_the_line():
         "'\"" * 50_000,
         "x A_TOKEN=" * 30_000,
         "x;A_TOKEN='a' " * 30_000,
-        # Without its bound this one takes some 12 seconds
-        "\n+ A_TOKEN=''\"$(" * 1_000,
+        # Without its bound this one takes some 25 seconds on a fast computer
+        "\n+ A_TOKEN=''\"$(" * 2_000,
         "+ A_TOKEN=x 1%\r" * 8_000,
     ],
     # Without them a test's name is its whole value, and a log with such a line
@@ -250,7 +250,8 @@ def test_a_value_with_many_marks_is_read_in_a_short_time(value):
     mask_assignments(f"+ API_TOKEN={value}\nTOKENS[{value}", command=False)
     mask_assignments(f"API_TOKEN={value}\nTOKENS[{value}", command=True)
 
-    assert time.process_time() - start < 5
+    # One of these took 3.5 seconds on a computer of GitHub
+    assert time.process_time() - start < 15
 
 
 @pytest.mark.parametrize(
