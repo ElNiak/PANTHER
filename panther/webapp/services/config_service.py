@@ -86,10 +86,7 @@ class ConfigService:
 
     The class follows the *Service Object* pattern: it carries no mutable
     instance state and every method is safe to call from any NiceGUI client
-    session without synchronisation.
-
-    Attributes:
-        (none -- stateless by design)
+    session without synchronisation. It has no attributes, by design.
 
     Example::
 

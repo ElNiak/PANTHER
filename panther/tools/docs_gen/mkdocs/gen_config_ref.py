@@ -3,6 +3,13 @@
 Discovers all config_schema.py files under panther/plugins/ and generates
 mkdocstrings directives for each. griffe-pydantic renders Field descriptions
 as schema tables automatically.
+
+Every model on this page also has its page in the Code Reference
+(gen_ref_pages.py), and a name can have one address only. The directives
+therefore set ``skip_local_inventory``: cross-references and the inventory
+other sites read lead to the Code Reference page. They set no ``members``
+either: ``members: true`` also renders every model that a plugin only imports,
+such as ``ServiceConfig``, in full and once for each plugin.
 """
 
 from pathlib import Path
@@ -49,7 +56,7 @@ for config_file in config_files:
     lines.append(f"::: {module}\n")
     lines.append("    options:\n")
     lines.append("      show_source: false\n")
-    lines.append("      members: true\n")
+    lines.append("      skip_local_inventory: true\n")
     lines.append("      show_root_heading: false\n\n")
 
 with mkdocs_gen_files.open("reference/config_schema.md", "w") as f:
