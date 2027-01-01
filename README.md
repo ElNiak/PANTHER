@@ -148,7 +148,7 @@ PANTHER's extensible plugin architecture enables seamless integration of new pro
 
 15. [Changelog](CHANGELOG.md)
 16. [License](LICENSE.md)
-17. [Code Reference (online)](https://elniak.github.io/PANTHER/panther/)
+17. [Code Reference (online)](https://elniak.github.io/PANTHER/panther/panther/)
 
 
 ## Documentation
