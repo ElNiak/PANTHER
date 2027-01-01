@@ -383,16 +383,19 @@ def _convert_docs_src_copies(docs_dir: Path) -> None:
         )
 
 
-# The child's code reads the .ivy path from its own argument list, so no
-# character of the path can change the code.
+# The child's code reads both paths, the converter's and the .ivy file's, from
+# its own argument list, so no character of a path can change the code. The
+# converter is run from its file and not imported from an installed ivy: it
+# needs only the standard library, while installing ivy also compiles a C
+# library, which fails on some machines.
 _IVY_TO_MD_CHILD = (
-    "import sys; from ivy.ivy_to_md import main; "
-    "sys.argv = ['ivy_to_md', sys.argv[1]]; main()"
+    "import runpy, sys; main = runpy.run_path(sys.argv[1])['main']; "
+    "sys.argv = ['ivy_to_md', sys.argv[2]]; main()"
 )
 
 
 def _publish_ivy_page(
-    ivy_file: Path, copy: Path, dest_md: Path, project_root: Path
+    converter: Path, ivy_file: Path, copy: Path, dest_md: Path, project_root: Path
 ) -> None:
     """Convert a copy of one .ivy file and publish its page.
 
@@ -409,6 +412,7 @@ def _publish_ivy_page(
     published as Windows-1252 text, with one warning that names the source.
 
     Args:
+        converter: The checkout's ``ivy_to_md.py``.
         ivy_file: The ``.ivy`` source in the checkout.
         copy: Where to copy the source, outside the checkout; its name keeps
             the ``.ivy`` suffix.
@@ -428,7 +432,8 @@ def _publish_ivy_page(
         reason = f"it could not be copied: {exc}"
     else:
         result = run_command(
-            [sys.executable, "-c", _IVY_TO_MD_CHILD, str(copy)], cwd=project_root
+            [sys.executable, "-c", _IVY_TO_MD_CHILD, str(converter), str(copy)],
+            cwd=project_root,
         )
         page = copy.with_suffix(".md")
         if result == 0 and page.is_file():
@@ -608,11 +613,6 @@ def _build_documentation(project_root: Path) -> int:
         project_root / "panther" / "plugins" / "services" / "testers" / "panther_ivy"
     )
     if ivy_setup.exists():
-        info_message("Installing ivy for documentation conversion...")
-        run_command(
-            [sys.executable, "-m", "pip", "install", "-e", str(ivy_setup)],
-            cwd=project_root,
-        )
         ivy_to_md_script = ivy_setup / "ivy" / "ivy_to_md.py"
         panther_ivy_docs = (
             panther_docs_dir / "plugins" / "services" / "testers" / "panther_ivy"
@@ -627,7 +627,11 @@ def _build_documentation(project_root: Path) -> int:
                     dest_md = panther_ivy_docs / rel.with_suffix(".md")
                     dest_md.parent.mkdir(parents=True, exist_ok=True)
                     _publish_ivy_page(
-                        ivy_file, Path(work_dir) / rel, dest_md, project_root
+                        ivy_to_md_script,
+                        ivy_file,
+                        Path(work_dir) / rel,
+                        dest_md,
+                        project_root,
                     )
 
     # Generate coverage report

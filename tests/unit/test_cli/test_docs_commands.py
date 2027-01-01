@@ -428,9 +428,8 @@ _IVY_SOURCE_TEXT = "#lang ivy1.7\n# a model\n"
 def _ivy_project(root: Path, name: str, beside: str | None = None) -> Path:
     """Write a project whose panther_ivy checkout holds one .ivy source.
 
-    The checkout also holds a stand-in for the converter, as an ``ivy``
-    package, and the project an existing coverage report, so the build skips
-    its coverage step.
+    The checkout also holds a stand-in for the converter, and the project an
+    existing coverage report, so the build skips its coverage step.
 
     Args:
         root: The empty project directory.
@@ -444,7 +443,6 @@ def _ivy_project(root: Path, name: str, beside: str | None = None) -> Path:
     (root / "pyproject.toml").write_text("[project]\nname = 'panther-net'\n")
     ivy_tree = root / _IVY_TREE
     (ivy_tree / "ivy").mkdir(parents=True)
-    (ivy_tree / "ivy" / "__init__.py").write_text("")
     (ivy_tree / "ivy" / "ivy_to_md.py").write_text(_CONVERTER_STAND_IN)
     source = ivy_tree / "proto" / name
     source.parent.mkdir()
@@ -463,17 +461,17 @@ def _is_conversion(cmd) -> bool:
         cmd: A command the build hands to ``run_command``.
 
     Returns:
-        True for a ``python -c`` command whose code imports the converter.
+        True for a ``python -c`` command whose code runs the converter.
     """
-    return len(cmd) > 2 and cmd[1] == "-c" and "ivy.ivy_to_md" in cmd[2]
+    return len(cmd) > 2 and cmd[1] == "-c" and "ivy_to_md" in cmd[2]
 
 
 def _converter_in_a_child(root: Path, calls: list):
     """Return a ``run_command`` that runs each conversion in a real child.
 
-    The child imports the stand-in converter from the project's panther_ivy
-    checkout and writes no bytecode there; every other command is skipped as
-    a success.
+    The child gets no import path to the project's panther_ivy checkout, as in
+    an environment where ivy is not installed; every other command is skipped
+    as a success.
 
     Args:
         root: The project directory.
@@ -483,8 +481,7 @@ def _converter_in_a_child(root: Path, calls: list):
         A stand-in for ``run_command``, taking ``(cmd, cwd=None)``.
     """
     env = {k: v for k, v in os.environ.items() if k != WEB_RELOAD_CHILD_ENV}
-    env["PYTHONPATH"] = str(root / _IVY_TREE)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env.pop("PYTHONPATH", None)
 
     def run_command(cmd, cwd=None):
         if not _is_conversion(cmd):
@@ -520,6 +517,39 @@ def test_docs_build_hands_the_ivy_converter_a_path_holding_a_quote(
     page = root / build_paths.GENERATED_DOCS_DIR / _IVY_TREE / "proto" / "o'clock.md"
     assert page.read_text() == "converted: " + _IVY_SOURCE_TEXT
     assert [w for w in warnings if "o'clock" in w] == []
+
+
+def test_docs_build_converts_ivy_files_without_installing_panther_ivy(
+    tmp_path, monkeypatch
+):
+    """The converter is run from the checkout, and pip is not asked for panther_ivy.
+
+    Its package compiles a C library while it is installed. Where that fails,
+    every page would otherwise stay as it was stored, or be missing.
+    """
+    root = tmp_path / "project"
+    root.mkdir()
+    _ivy_project(root, "a.ivy", beside="stored page\n")
+    conversions, others, warnings = [], [], []
+    convert = _converter_in_a_child(root, conversions)
+
+    def run_command(cmd, cwd=None):
+        if not _is_conversion(cmd):
+            others.append(" ".join(map(str, cmd)))
+        return convert(cmd, cwd=cwd)
+
+    monkeypatch.setattr(docs, "run_command", run_command)
+    monkeypatch.setattr(docs, "warning_message", warnings.append)
+    monkeypatch.chdir(root)
+
+    result = CliRunner().invoke(cli, ["docs", "build"])
+
+    assert result.exit_code == 0, result.output
+    assert len(conversions) == 1, conversions
+    assert [c for c in others if "panther_ivy" in c] == []
+    page = root / build_paths.GENERATED_DOCS_DIR / _IVY_TREE / "proto" / "a.md"
+    assert page.read_text() == "converted: " + _IVY_SOURCE_TEXT
+    assert [w for w in warnings if "a.ivy" in w] == []
 
 
 def test_docs_build_converts_a_copy_and_leaves_the_panther_ivy_checkout_as_it_was(
