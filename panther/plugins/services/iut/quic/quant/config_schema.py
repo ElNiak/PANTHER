@@ -29,7 +29,7 @@ class QuantConfig(ServiceConfig):
     Quant is a minimal, embeddable C implementation of QUIC developed by
     NTAP (NetApp Advanced Technology Group).
 
-    Language: C | Source: https://github.com/NTAP/quant
+    Language: C | Source: https://github.com/larseggert/quant
     Build time: ~5 min | Docker image: ~150MB
 
     Example YAML::

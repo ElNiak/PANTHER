@@ -223,7 +223,7 @@ class ResultsService(TestDataMixin, AnalyticsMixin):
         does not change the status.
 
         Returns:
-            A list of dicts, each with keys:
+            list[dict[str, Any]]: One dictionary per experiment, with the keys:
 
             - ``date`` -- the first ten characters of the experiment folder's
               own name, its date-shaped ``YYYY-MM-DD`` prefix (the rule checks

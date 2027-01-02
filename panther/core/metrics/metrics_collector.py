@@ -374,9 +374,9 @@ class MetricsCollector(LoggerMixin):
         makes a thread of its own, which this stop neither ends nor waits for.
 
         Returns:
-            The rest of the stop: it waits for the thread, at most the
-            collection interval plus one second, and logs that collection
-            stopped. When none was running, it only says so at DEBUG.
+            Callable[[], None]: The rest of the stop: it waits for the thread, at most
+            the collection interval plus one second, and logs that collection stopped.
+            When none was running, it only says so at DEBUG.
         """
         with self._collection_lock:
             was_running = self.collection_running

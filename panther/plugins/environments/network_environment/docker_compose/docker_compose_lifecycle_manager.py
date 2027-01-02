@@ -760,11 +760,10 @@ class DockerComposeLifecycleManager:
         """Return the shell command that removes what a failed teardown left.
 
         Returns:
-            The teardown's own two ``docker compose down``, quoted for a shell:
-            the second runs when the first fails, as it does when Docker Compose
-            cannot read the file without the services' variables. They reach
-            this project's resources only, not a container of another run that
-            has a service's name.
+            str: The teardown's own two ``docker compose down``, quoted for a shell: the
+            second runs when the first fails, as it does when Docker Compose cannot read
+            the file without the services' variables. They reach this project's
+            resources only, not a container of another run that has a service's name.
         """
         by_name = [f"{k}={v}" for k, v in self._down_by_name_variables().items()]
         return " || ".join(

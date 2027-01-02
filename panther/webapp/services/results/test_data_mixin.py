@@ -51,8 +51,8 @@ def shown_number(value: Any) -> Optional[float]:
         value: The value, of any type JSON can hold.
 
     Returns:
-        The value itself, or ``None`` for one that is not a number: a truth
-        value, NaN, an infinity and an integer too large for a float count as
+        Optional[float]: The value itself, or ``None`` for one that is not a number: a
+        truth value, NaN, an infinity and an integer too large for a float count as
         none.
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -86,10 +86,9 @@ class TestDataMixin:
             experiment_path: Filesystem path to the experiment directory.
 
         Returns:
-            A list of dicts, each with keys: ``name``, ``status``,
-            ``duration``, ``start_time``, ``end_time``,
-            ``error_message``, ``has_events`` (bool), ``has_analysis``
-            (bool), ``service_count`` (int).
+            list[dict[str, Any]]: One dictionary per test, with the keys ``name``,
+            ``status``, ``duration``, ``start_time``, ``end_time``, ``error_message``,
+            ``has_events`` (bool), ``has_analysis`` (bool) and ``service_count`` (int).
         """
         exp_dir = Path(experiment_path)
         recorded = self._recorded_tests(self._load_experiment_summary_json(exp_dir))

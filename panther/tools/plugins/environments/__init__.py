@@ -1,1 +1,1 @@
-"""PANTHER package."""
+"""Tutorials for the developers of environment plugins."""

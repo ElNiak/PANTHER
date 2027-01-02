@@ -1,4 +1,1 @@
-"""PANTHER environment plugins.
-
-This package contains environment plugins for different testing environments.
-"""
+"""Tutorials for the developers of service plugins."""

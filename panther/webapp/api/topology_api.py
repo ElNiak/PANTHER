@@ -147,7 +147,7 @@ async def list_config_files() -> dict[str, list[str]]:
     """List the config files in ``experiment-config/base``.
 
     Returns:
-        ``{"files": [...]}``, their bare file names.
+        dict[str, list[str]]: The bare file names, under ``"files"``.
     """
     return {"files": [entry["name"] for entry in ConfigService().list_configs()]}
 
@@ -160,8 +160,8 @@ async def get_config_graph(filename: str) -> dict[str, Any]:
         filename: Name of the config file to load
 
     Returns:
-        The ``parse_config_to_graph`` structure: one graph per test and the
-        aggregated view.
+        dict[str, Any]: The ``parse_config_to_graph`` structure: one graph per test and
+        the aggregated view.
     """
     return get_topology_service().parse_config_to_graph(_load_listed_config(filename))
 

@@ -183,7 +183,7 @@ def find_dangers(command: str, reading: ShellReading) -> Set[str]:
         reading: What ``read_shell`` found in it.
 
     Returns:
-        The dangers: DELETES_THE_DISK, ZEROES, MAKES_A_FILE_SYSTEM, FORMATS,
+        Set[str]: The dangers: DELETES_THE_DISK, ZEROES, MAKES_A_FILE_SYSTEM, FORMATS,
         FORK_BOMB, EVALUATES, and each of SYSTEM_FILES that it writes to.
     """
     if reading.open_quote or reading.missing_word:

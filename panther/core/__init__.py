@@ -24,23 +24,17 @@ Architecture::
     └─────────────────┘    └──────────────┘    └─────────────┘
 
 Primary Components:
-
-    ExperimentManager
-        Central facade orchestrating experiment lifecycle. Uses
-        event-driven coordination (EventManager + EmitterRegistry),
-        observer pattern for pluggable monitoring, and facade
-        pattern delegating to PluginManager.
-
-    TestCase
-        Mixin-composed test execution engine with five specialized
-        mixins, state machine transitions (PENDING -> RUNNING ->
-        COLLECTING -> DONE/ERROR), Docker orchestration, and
-        performance metrics collection.
-
-    Plugin System
-        Singleton PluginManager with thread-safe initialization,
-        multi-level caching with TTL, protocol/service/environment
-        plugin types, and Docker integration.
+    - **ExperimentManager** -- central facade orchestrating experiment
+      lifecycle. Uses event-driven coordination (EventManager +
+      EmitterRegistry), observer pattern for pluggable monitoring, and facade
+      pattern delegating to PluginManager.
+    - **TestCase** -- mixin-composed test execution engine with five
+      specialized mixins, state machine transitions (PENDING -> RUNNING ->
+      COLLECTING -> DONE/ERROR), Docker orchestration, and performance metrics
+      collection.
+    - **Plugin System** -- singleton PluginManager with thread-safe
+      initialization, multi-level caching with TTL,
+      protocol/service/environment plugin types, and Docker integration.
 
 Design Patterns:
     - Event-Driven Architecture: central event bus for subsystem communication

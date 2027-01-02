@@ -906,7 +906,7 @@ class KeyedModelEditor:
         """Return a copy of the entries as held, to load into another editor.
 
         Returns:
-            The entries by key. Unlike the dicts of :meth:`get_value`, an entry
+            Any: The entries by key. Unlike the dicts of :meth:`get_value`, an entry
             here still says in its ``model_fields_set`` which settings it gives.
         """
         if not self._entries:

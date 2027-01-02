@@ -37,7 +37,7 @@ def extract_cli_overrides(
         mapping: Override mapping (defaults to ``CLI_CONFIG_MAP``).
 
     Returns:
-        Dict of ``{config_dot_path: value}`` for CLI-provided params.
+        Dict[str, Any]: The value of each CLI-provided param, by its dotted config path.
     """
     if mapping is None:
         mapping = CLI_CONFIG_MAP

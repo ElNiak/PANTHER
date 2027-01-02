@@ -111,7 +111,7 @@ def volume_mount_target(volume: Union[str, Dict[str, Any]]) -> str:
             the container path, with or without a ':mode'.
 
     Returns:
-        The container path without its ':mode', folded as
+        str: The container path without its ``:mode``, folded as
         normalised_container_path folds it.
     """
     if isinstance(volume, dict):

@@ -63,8 +63,9 @@ class ExternalDependencyResolver:
             dependencies: List of dependency specifications
 
         Returns:
-            ``{"satisfied": [...], "missing": [...]}``: each entry is a
-            ``{"dependency": spec, "message": text}`` dict, in input order.
+            Dict[str, List[Dict[str, Any]]]: The dependencies under ``"satisfied"`` and
+            ``"missing"``: each entry is a ``{"dependency": spec, "message": text}``
+            dict, in input order.
         """
         results: Dict[str, List[Dict[str, Any]]] = {"satisfied": [], "missing": []}
 

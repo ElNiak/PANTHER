@@ -1370,7 +1370,8 @@ class ExperimentManager(
             SystemExit: When a SIGTERM or SIGHUP stops ``panther run``, with
                 128 plus the signal's number, or on any other exit request
                 (propagated)
-            Critical exceptions: On fast-fail conditions (DockerComposeException, etc.)
+            DockerComposeException: On a fast-fail condition; other critical
+                exceptions stop the run in the same way
 
         Events Emitted:
             - experiment.execution_started: Before test loop begins

@@ -396,10 +396,10 @@ class PydanticForm(ModelRenderersMixin):
         """Return what :meth:`set_value` needs to fill another form like this one.
 
         Returns:
-            What :meth:`get_value` returns, with the entries of a mapping of
-            models, such as a test's services, as their editor holds them: a
-            dict of an entry would give every setting, and the editor would no
-            longer know which of them the file gave.
+            dict: What :meth:`get_value` returns, with the entries of a mapping of
+            models, such as a test's services, as their editor holds them: a dict of an
+            entry would give every setting, and the editor would no longer know which of
+            them the file gave.
         """
         state = self.get_value()
         for name, binding in self._field_bindings.items():

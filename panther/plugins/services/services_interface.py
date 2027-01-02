@@ -1102,7 +1102,8 @@ class IServiceManager(IPlugin, CommandEventMixin):
         This method can be overridden by subclasses to provide custom patterns.
 
         Returns:
-            List of (output_type, filename_pattern) tuples where:
+            List[Tuple[str, str]]: (output_type, filename_pattern) tuples where:
+
             - output_type: Category of output (e.g., 'stdout', 'pcap', 'qlog')
             - filename_pattern: Pattern to match files (supports {service_name} placeholder and glob patterns)
         """

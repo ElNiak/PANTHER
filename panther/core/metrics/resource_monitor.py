@@ -176,10 +176,10 @@ class ResourceMonitor:
         makes a thread of its own, which this stop neither ends nor waits for.
 
         Returns:
-            The rest of the stop: it waits for the thread, at most the interval
-            plus one second, records the final snapshot under the phase of the
-            start it stops, and logs that monitoring stopped. When monitoring
-            was off, it does nothing.
+            Callable[[], None]: The rest of the stop: it waits for the thread, at most
+            the interval plus one second, records the final snapshot under the phase of
+            the start it stops, and logs that monitoring stopped. When monitoring was
+            off, it does nothing.
         """
         with self._monitoring_lock:
             was_active = self.monitoring

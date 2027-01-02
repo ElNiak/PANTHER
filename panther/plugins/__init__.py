@@ -82,8 +82,7 @@ Per-Type Directory Structures:
 
         plugins/protocols/client_server/your_protocol/  # or peer_to_peer/
         +-- __init__.py
-        +-- your_protocol.py    # Inherits from ProtocolInterface
-        +-- config_schema.py
+        +-- your_protocol.py    # Inherits from IProtocolManager
 
     **IUT Service**::
 

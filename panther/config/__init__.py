@@ -29,16 +29,13 @@ Architecture::
     Validated Configuration
 
 Core Components:
-    ConfigurationManager
-        Central orchestrator using 2 mixins + ErrorHandlerMixin:
-        ConfigLoadingMixin, ValidationOperationsMixin.
-
-    BaseConfig (``core/base.py``)
-        Pure Pydantic v2 base providing type-safe validation and serialization.
-
-    Type-Safe Models (``core/models/``)
-        ExperimentConfig, ServiceConfig, GlobalConfig,
-        EnvironmentConfig, and plugin-specific schemas.
+    - **ConfigurationManager** -- central orchestrator using 2 mixins +
+      ErrorHandlerMixin: ConfigLoadingMixin, ValidationOperationsMixin.
+    - **BaseConfig** (``core/base.py``) -- pure Pydantic v2 base providing
+      type-safe validation and serialization.
+    - **Type-Safe Models** (``core/models/``) -- ExperimentConfig,
+      ServiceConfig, GlobalConfig, EnvironmentConfig, and plugin-specific
+      schemas.
 
 Configuration Structure (YAML)::
 

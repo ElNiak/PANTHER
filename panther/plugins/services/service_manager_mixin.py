@@ -578,8 +578,8 @@ class ServiceManagerMixin(LoggerMixin):
         placeholder, which starts nothing.
 
         Returns:
-            The run command dict: working_dir, command_binary, command_args,
-            timeout and environment.
+            Dict[str, Any]: The run command, with the keys working_dir, command_binary,
+            command_args, timeout and environment.
         """
         binary_path = getattr(self, "_get_binary_path", None)
         if callable(binary_path):

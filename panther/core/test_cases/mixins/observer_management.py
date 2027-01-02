@@ -1,6 +1,6 @@
 """Observer management functionality for test cases."""
 
-from typing import List
+from typing import List, Optional
 
 from panther.core.observer.factory import (
     create_logger,
@@ -250,11 +250,12 @@ class ObserverManagementMixin:
         except Exception as e:
             self.logger.warning(f"Failed to flush the test's storage observer: {e}")
 
-    def get_experiment_observer(self) -> ExperimentObserver:
+    def get_experiment_observer(self) -> Optional[ExperimentObserver]:
         """Get the ExperimentObserver instance from the event manager.
 
         Returns:
-            ExperimentObserver or None: The experiment observer instance if found
+            Optional[ExperimentObserver]: The experiment observer instance, or None if
+            there is none
         """
         if not hasattr(self, "event_manager") or self.event_manager is None:
             self.logger.warning(
