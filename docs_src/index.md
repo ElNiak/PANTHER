@@ -32,7 +32,7 @@ Docker environments, and get structured results with formal verification support
 
     Run Ivy-based conformance checks in deterministic network simulation with Shadow.
 
-    [:octicons-arrow-right-24: How it works](explanation/plugin_system.md)
+    [:octicons-arrow-right-24: The Ivy tester](panther/plugins/services/testers/panther_ivy/README.md)
 
 -   :material-puzzle:{ .lg .middle } __Plugin System__
 
@@ -55,15 +55,19 @@ Docker environments, and get structured results with formal verification support
 ## Quick Start
 
 The example configurations and the sources of the Ivy tester's image are in the repository, not in the installed
-package, so clone it and install from it in editable mode:
+package, so clone it and install from it in editable mode. The run needs Docker, whose first build of the images takes
+about 10 minutes:
 
 ```bash
 git clone --recurse-submodules https://github.com/ElNiak/PANTHER.git
 cd PANTHER
 python -m venv .venv && source .venv/bin/activate
 pip install -e .
-panther run --config experiment-config/base/experiment_config_example_minimal.yaml
+panther run --config experiment-config/protocols/quic/quic_demo_quickstart.yaml --test "QUIC Connection (PicoQUIC)"
 ```
+
+The [Quick Start](QUICK_START.md) explains this experiment and what to expect: without a tester, a test ends as failed
+also when the connection worked. The [Installation Guide](INSTALL.md) has the requirements and the other ways to install.
 
 ## Documentation Structure
 
@@ -75,7 +79,7 @@ panther run --config experiment-config/base/experiment_config_example_minimal.ya
 
     Step-by-step guides to get started with PANTHER.
 
-    [:octicons-arrow-right-24: Start learning](tutorials/first_experiment.md)
+    [:octicons-arrow-right-24: Start learning](QUICK_START.md)
 
 -   :material-directions:{ .lg .middle } __How-To Guides__
 
@@ -91,7 +95,7 @@ panther run --config experiment-config/base/experiment_config_example_minimal.ya
 
     Understand PANTHER's architecture and design decisions.
 
-    [:octicons-arrow-right-24: Read more](explanation/plugin_system.md)
+    [:octicons-arrow-right-24: Read more](workflow.md)
 
 -   :material-book-open-variant:{ .lg .middle } __Reference__
 

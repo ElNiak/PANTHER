@@ -114,29 +114,42 @@ PANTHER uses a typed event system where each component emits structured events p
 ```mermaid
 sequenceDiagram
     participant EM as Experiment Manager
+    participant TC as Test Case
     participant SM as Service Manager
     participant ENV as Environment
     participant OBS as Observers
 
-    EM->>OBS: ExperimentStartEvent
-    EM->>SM: Initialize Services
-    SM->>OBS: ServiceInitializationEvent
-    EM->>ENV: Setup Environment
-    ENV->>OBS: EnvironmentSetupEvent
-
-    SM->>OBS: CommandGenerationEvent
-    ENV->>OBS: ContainerBuildEvent
-    SM->>OBS: ServiceStartEvent
+    EM->>OBS: ExperimentInitializedEvent
+    EM->>OBS: ExperimentExecutionStartedEvent
+    EM->>TC: Run test
+    TC->>OBS: TestExecutionStartedEvent
+    TC->>SM: Prepare services
+    SM->>OBS: ServicePreparationStartedEvent
+    SM->>OBS: ServicePreparationCompletedEvent
+    TC->>ENV: Set up environment
+    ENV->>OBS: EnvironmentSetupStartedEvent
+    ENV->>OBS: EnvironmentSetupCompletedEvent
+    TC->>OBS: EnvironmentDeploymentStartedEvent
+    TC->>OBS: EnvironmentDeploymentCompletedEvent
 
     loop Test Execution
-        SM->>OBS: ServiceStatusChangeEvent
-        ENV->>OBS: MetricsUpdateEvent
+        TC->>OBS: StepProgressEvent
     end
 
-    SM->>OBS: ServiceStopEvent
-    ENV->>OBS: EnvironmentTeardownEvent
-    EM->>OBS: ExperimentCompleteEvent
+    TC->>OBS: OutputCollectionStartedEvent
+    TC->>OBS: OutputCollectionCompletedEvent
+    opt The test passes
+        TC->>OBS: EnvironmentDestroyedEvent
+        TC->>OBS: TestCompletedEvent
+    end
+    opt The test fails
+        TC->>OBS: TestFailedEvent
+        TC->>OBS: EnvironmentDestroyedEvent
+    end
+    EM->>OBS: ExperimentCompletedEvent or ExperimentFailedEvent
 ```
+
+The diagram leaves out the events that only some runs have, such as those of an image build. A test that passes is reported only after its environment was torn down, a test that fails before that. An error ends a test at once: `TestFailedEvent` follows, without the events that the rest of the test would have sent. If the teardown itself fails, there is no `EnvironmentDestroyedEvent`.
 
 ### Observer Types
 
@@ -146,16 +159,21 @@ sequenceDiagram
 | **Experiment** | Lifecycle tracking, timing, state management |
 | **Metrics** | System/application metrics, resource monitoring |
 | **Storage** | Event persistence, result collection |
-| **GUI** | Real-time visualization and dashboards |
+| **State** | Workflow states and their history |
+| **Plugin** | Delivery of events to the plugins that ask for them |
+| **Command audit** | Record of each generated command and configuration file |
 
 ### Event Categories
 
-- **Experiment**: Start, Complete, Error, StateChange
-- **Service**: Initialization, Start, StatusChange, Error, Stop
-- **Environment**: Setup, ContainerBuild, NetworkConfig, Teardown
-- **Test**: Start, Step, Complete, Failure
-- **Plugin**: Load, Initialization, Error
-- **Command**: Generation, Execution, Completion
+Each category has its module `events.py` below `panther/core/events/`; most of its event classes are of these kinds:
+
+- **Experiment**: Initialized, ExecutionStarted, Completed, Failed, FinishedEarly
+- **Service**: Created, Preparation, Deployment, Started, Ready, Stopped, Error, Destroyed; also the CommandGeneration and DockerBuild events
+- **Environment**: Created, Initialization, Setup, Deployment, Ready, Teardown, Error, Destroyed; also the OutputCollection events
+- **Test**: Created, Setup, Deployment, Execution, Teardown, Completed, Failed
+- **Step** and **Assertion**: started, progress, completed or result
+- **Plugin**: Loading, Initialized, Started, Stopped, Error
+- **Metrics**: Collected, Resource, Timing, Counter, Summary
 
 ## Service Management
 
@@ -181,6 +199,7 @@ Docker Compose handles service coordination (Ivy tester synchronization), volume
 ## Result Collection
 
 Experiments produce:
+
 - Service execution logs
 - Packet captures (`.pcap`)
 - Performance metrics
@@ -197,7 +216,7 @@ PANTHER uses hierarchical configuration with OmegaConf:
 3. **Service**: Implementation and protocol settings
 4. **Runtime**: Dynamic parameters resolved at execution
 
-See the `panther.config` module docstring for architecture details.
+See the [configuration system](panther/config/__init__.py) for architecture details.
 
 ## Troubleshooting
 

@@ -1,7 +1,3 @@
----
-status: new
----
-
 # Your First Experiment
 
 This tutorial walks you through running your first PANTHER experiment using Docker Compose.
@@ -48,4 +44,4 @@ Results are stored in one folder per run, `outputs/<date>_<time>/`.
 
 - [Configuration Guide](../how-to/configuration.md) -- Customize your experiments
 - [Write a Plugin](writing_a_plugin.md) -- Extend PANTHER
-- [Architecture](../explanation/plugin_system.md) -- Understand the internals
+- [Architecture](../workflow.md) -- Understand the internals

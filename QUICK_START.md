@@ -1,4 +1,4 @@
-# QUIC(k) Start — Your First Experiment 🚀
+# Quick Start 🚀
 
 This guide shows how to run a simple **client ↔ server experiment** with **PANTHER** and
 inspect the results. First install PANTHER from a clone, in editable mode (Option B of the
@@ -13,6 +13,7 @@ MiniP, BGP, a custom protocol plugin, or any future protocol you add**.
 > [!NOTE]
 > "System Requirements"
 > **Target platform:** Linux (x86-64) or Mac with Docker >= 27 (and Docker Buildx >= 0.17.0 for Buildx builds)
+>
 > **Estimated time (the first time):** about 10 minutes without the Ivy tester and about 30 minutes with it, depending on your computer. Most of it is the building of the container images; the Ivy tester's takes the longest.
 
 ---
