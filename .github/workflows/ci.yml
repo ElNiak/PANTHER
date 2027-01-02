@@ -157,61 +157,50 @@ jobs:
     needs: [fast-validation, comprehensive-testing]
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write  # to upload the results of the scan
 
     steps:
     - uses: actions/checkout@v4
-      with:
-        fetch-depth: 0  # Full history for quality analysis
 
     - name: Set up Python
       uses: actions/setup-python@v5
       with:
         python-version: ${{ env.PYTHON_VERSION }}
 
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install -e .
-
-    - name: Download Codacy CLI
-      run: |
-        curl -L https://github.com/codacy/codacy-analysis-cli/releases/latest/download/codacy-analysis-cli-linux -o codacy-analysis-cli
-        chmod +x codacy-analysis-cli
-
-    - name: Run Codacy Analysis
-      run: |
-        ./codacy-analysis-cli analyze \
-          --directory tests/ \
-          --format json \
-          --output codacy-results.json \
-          --tool pylint \
-          --tool semgrep
-
+    # The whole repository, as in the security check of a pull request: tests/ holds
+    # no list of dependencies, so a scan of it alone could find no known weakness.
     - name: Security Scan with Trivy
       uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
       with:
         scan-type: 'fs'
-        scan-ref: 'tests/'
+        scan-ref: '.'
         format: 'sarif'
         output: 'trivy-results.sarif'
+        trivyignores: '.trivyignore'
 
     - name: Upload security results
       uses: github/codeql-action/upload-sarif@v3
       with:
         sarif_file: 'trivy-results.sarif'
 
+    # The gate reads that scan: known flaws in the lists of dependencies, which are
+    # those of two tested programs, and secrets. Of secrets it misses private keys,
+    # which .trivyignore accepts everywhere, and all that lies in a path with "/test"
+    # or "example", or in a .md file, which Trivy skips. It does not judge PANTHER's
+    # own code or its Python packages. Codacy is not run here; its own app checks
+    # pull requests, without tests/ and scripts/.
     - name: Quality Gate Validation
       run: |
-        python scripts/validate_quality_gates.py codacy-results.json
+        python scripts/validate_quality_gates.py trivy-results.sarif
 
     - name: Upload quality results
       uses: actions/upload-artifact@v4
       if: always()
       with:
         name: quality-results
-        path: |
-          codacy-results.json
-          trivy-results.sarif
+        path: trivy-results.sarif
 
   # Stage 4: Performance Analysis (only on main branches)
   performance-analysis:

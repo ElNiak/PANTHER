@@ -798,8 +798,8 @@ class EnvironmentManagementMixin:
         """Get service names and metadata for deployment.
 
         Returns:
-            Dict mapping service names to metadata: the service type, the
-            implementation, its feature flags (``"features"``, from
+            Dict[str, Dict[str, Any]]: The metadata of each service, by its name: the
+            service type, the implementation, its feature flags (``"features"``, from
             ``get_supported_features()``) and its config
         """
         service_metadata = {}

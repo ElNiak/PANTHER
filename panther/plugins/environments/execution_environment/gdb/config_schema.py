@@ -1,7 +1,7 @@
 """GDB execution environment configuration schema."""
 
 import string
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from pydantic import Field, ValidationInfo, field_validator
 
@@ -348,7 +348,7 @@ class GdbConfig(ExecutionEnvironmentConfig):
 
     @field_validator("execution_timeout", mode="before")
     @classmethod
-    def validate_execution_timeout(cls, v):
+    def validate_execution_timeout(cls, v: Any) -> int:
         """Convert string/float to integer for execution timeout.
 
         Args:
@@ -390,7 +390,7 @@ class GdbConfig(ExecutionEnvironmentConfig):
 
     @field_validator("debug_env_vars")
     @classmethod
-    def validate_debug_env_vars(cls, v):
+    def validate_debug_env_vars(cls, v: dict) -> dict:
         """Refuse a name GDB cannot set, and a line break in a name or value.
 
         Each variable is one 'set environment <name>=<value>' line of the GDB
@@ -436,7 +436,7 @@ class GdbConfig(ExecutionEnvironmentConfig):
         "asan_options", "break_on_signals", "init_commands", "post_crash_commands"
     )
     @classmethod
-    def validate_one_line_entries(cls, v: List[str], info: ValidationInfo):
+    def validate_one_line_entries(cls, v: List[str], info: ValidationInfo) -> List[str]:
         """Refuse a list entry that would not stay one line of the GDB script.
 
         Each entry is written into one line of the GDB script (the asan_options
@@ -472,7 +472,7 @@ class GdbConfig(ExecutionEnvironmentConfig):
 
     @field_validator("run_command")
     @classmethod
-    def validate_run_command(cls, v: str):
+    def validate_run_command(cls, v: str) -> str:
         """Refuse a run command that would not stay one line of the GDB script.
 
         It is a whole line of the script, which is written through a shell

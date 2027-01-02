@@ -1,10 +1,13 @@
 """Shared initialization and state tracking for environment plugins."""
 
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Optional
 
 from panther.core.utils.logging_mixin import LoggerMixin
 from panther.plugins.environments.environment_utils import EnvironmentUtilities
+
+if TYPE_CHECKING:
+    from panther.core.observer.management.event_manager import EventManager
 
 
 class EnvironmentPluginMixin(LoggerMixin):
@@ -22,7 +25,7 @@ class EnvironmentPluginMixin(LoggerMixin):
         output_dir: str,
         env_type: str,
         env_sub_type: str,
-        event_manager=None,
+        event_manager: Optional["EventManager"] = None,
     ) -> None:
         """Perform standardized environment plugin initialization.
 

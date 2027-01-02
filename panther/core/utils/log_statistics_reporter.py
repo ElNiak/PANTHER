@@ -7,7 +7,7 @@ including real-time console output and comprehensive report generation.
 import json
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 from .file_utils import FileUtils
 from .log_statistics_collector import LogStatisticsCollector
@@ -418,7 +418,12 @@ class LogStatisticsReporter:
         except Exception as e:
             return f"error,Failed to generate CSV report: {e},error"
 
-    def export_to_file(self, filepath: Path, format: str = "json", **kwargs) -> bool:
+    def export_to_file(
+        self,
+        filepath: Path,
+        format: str = "json",
+        **kwargs: Union[bool, List[str], None],
+    ) -> bool:
         """Export statistics to file.
 
         Args:

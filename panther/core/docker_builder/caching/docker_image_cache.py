@@ -471,7 +471,7 @@ class DockerImageCache(LoggerMixin):
         )
         return None
 
-    def get_images_by_filter(self, **filters) -> List[CachedImage]:
+    def get_images_by_filter(self, **filters: Union[bool, str]) -> List[CachedImage]:
         """Get cached images matching filters.
 
         Supported filters:
@@ -590,7 +590,9 @@ class DockerImageCache(LoggerMixin):
             self.logger.error("Error checking if image exists '%s': %s", image_tag, e)
             return False
 
-    def remove_dangling_images(self, docker_client=None):
+    def remove_dangling_images(
+        self, docker_client: Optional[docker.DockerClient] = None
+    ) -> bool:
         """Remove the dangling images PANTHER built.
 
         A dangling image (``<none>:<none>``) is what a build leaves behind when

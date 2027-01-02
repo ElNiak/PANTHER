@@ -22,6 +22,7 @@ from panther.config.core.utils.sensitive_keys import (
     mask_assignments,
     mask_json_strings,
     mask_sensitive,
+    names_cut_from_secrets,
     secret_bearing_names,
 )
 
@@ -44,6 +45,8 @@ SECRET = "pa55-hidden"
         (f'"API_TOKEN={SECRET} b" c', '"API_TOKEN=<TOKEN>" c'),
         (f"$'API_TOKEN={SECRET}\\' b' c", "$'API_TOKEN=<TOKEN>' c"),
         (f"'API_TOKEN={SECRET}'\\''b' c", "'API_TOKEN=<TOKEN>' c"),
+        (f"""'API_TOKEN=a'"'"'{SECRET} b' c""", "'API_TOKEN=<TOKEN>' c"),
+        (f"""'API_TOKEN=a'\\"'\\"'{SECRET} b' c""", "'API_TOKEN=<TOKEN>' c"),
         (f"https://h/?password={SECRET}", "https://h/?password=<REDACTED>"),
         (f"A_TOKEN={SECRET} B_TOKEN={SECRET}", "A_TOKEN=<TOKEN> B_TOKEN=<TOKEN>"),
         (f"API_TOKEN='a B_TOKEN={SECRET} b' c", "API_TOKEN=<TOKEN> c"),
@@ -225,9 +228,21 @@ def test_a_quote_left_open_in_a_trace_line_ends_with_the_line():
         "'\"" * 50_000,
         "x A_TOKEN=" * 30_000,
         "x;A_TOKEN='a' " * 30_000,
-        # Without its bound this one takes some 12 seconds
-        "\n+ A_TOKEN=''\"$(" * 1_000,
+        # Without its bound this one takes some 25 seconds on a fast computer
+        "\n+ A_TOKEN=''\"$(" * 2_000,
         "+ A_TOKEN=x 1%\r" * 8_000,
+    ],
+    # Without them a test's name is its whole value, and a log with such a line
+    # is cut off there by some tools
+    ids=[
+        "open-substitutions",
+        "backquotes-and-substitutions",
+        "open-indexes",
+        "alternating-quotes",
+        "names-after-a-blank",
+        "names-after-a-semicolon",
+        "trace-lines-with-open-quotes",
+        "progress-lines",
     ],
 )
 def test_a_value_with_many_marks_is_read_in_a_short_time(value):
@@ -235,7 +250,8 @@ def test_a_value_with_many_marks_is_read_in_a_short_time(value):
     mask_assignments(f"+ API_TOKEN={value}\nTOKENS[{value}", command=False)
     mask_assignments(f"API_TOKEN={value}\nTOKENS[{value}", command=True)
 
-    assert time.process_time() - start < 5
+    # One of these took 3.5 seconds on a computer of GitHub
+    assert time.process_time() - start < 15
 
 
 @pytest.mark.parametrize(
@@ -325,6 +341,25 @@ def test_env_prints_a_placeholder_for_each_sensitive_variable_that_is_set(shell)
     assert not [line for line in printed if line.startswith("UNSET_SECRET")]
     # The shell's own variable keeps the value
     assert printed[-1] == f"end {SECRET} b"
+
+
+@pytest.mark.parametrize(
+    ("variables", "names"),
+    [
+        ({"DB_PASSWORD": "hunt$er2"}, {"er2"}),
+        ({"DB_PASS": "hunt${er2-x}y$z"}, {"er2", "z"}),
+        ({"URL": "pg://bob:hunt$er2@$HOST/x"}, {"er2"}),
+        # Two dollars are one, which opens no name
+        ({"DB_PASSWORD": "hunt$$er2"}, set()),
+        # A value that names another variable, a sensitive name, one that is given
+        ({"DB_PASSWORD": "${FROM_OUTSIDE}"}, set()),
+        ({"DB_PASSWORD": "a$API_TOKEN"}, set()),
+        ({"DB_PASSWORD": "a$SALT", "SALT": "b"}, set()),
+        ({"PLAIN": "a$HOST", "N": 1}, set()),
+    ],
+)
+def test_the_names_that_are_a_part_of_a_secrets_own_text(variables, names):
+    assert names_cut_from_secrets(variables.items()) == names
 
 
 def test_only_the_addresses_are_read_when_no_name_is_sensitive():

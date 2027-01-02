@@ -520,6 +520,15 @@ def test_only_a_needed_variable_moves_before_the_one_that_needs_it(tmp_path):
     assert exports == ["B", "A", "M", "Y", "Z", "K"]
 
 
+def test_the_executor_knows_the_names_that_are_a_part_of_a_secret(tmp_path):
+    # Docker Compose warns that no variable er2 is set
+    run = run_of(
+        tmp_path, {"DB_PASSWORD": "hunt$er2", "A": "$HOST"}, {"API_TOKEN": "a$b"}
+    )
+
+    assert run.env.cut_from_secrets == {"er2", "b"}
+
+
 @needs_bash
 def test_a_secret_in_a_worked_out_value_stays_masked(tmp_path):
     run = run_of(

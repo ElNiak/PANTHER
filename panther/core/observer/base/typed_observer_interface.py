@@ -325,7 +325,7 @@ class ITypedObserver(IObserver):
             PluginServiceStoppedEvent: self.on_plugin_service_stopped,
         }
 
-    def on_event(self, event: BaseEvent):
+    def on_event(self, event: BaseEvent) -> bool:
         """Route an event to its specific typed handler method.
 
         Looks up ``type(event)`` in ``_event_handlers`` to find the matching

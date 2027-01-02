@@ -48,3 +48,32 @@ def test_the_html_in_inline_code_is_escaped(span, expected):
 def test_html_outside_inline_code_is_left_alone():
     """Only a span that becomes a ``<code>`` element is escaped."""
     assert escape_autorefs("a <b>c</b> & d") == "a <b>c</b> & d"
+
+
+def test_code_marked_by_indentation_is_left_alone():
+    """Four spaces after an empty line are code, also after an empty line in it."""
+    code = f"    {_CODE.splitlines()[0]}\n\n    `b`"
+
+    assert escape_autorefs(f"a[i]:\n\n{code}\n\na[i]\n") == (
+        f"a\\[i\\]:\n\n{code}\n\na\\[i\\]\n"
+    )
+
+
+@pytest.mark.parametrize("opener", ["- item", "1. item", "!!! note"])
+def test_indented_text_of_an_item_or_a_note_is_escaped(opener):
+    """Below a list item or an admonition the same four spaces are text."""
+    assert escape_autorefs(f"{opener}\n\n    a[i]") == f"{opener}\n\n    a\\[i\\]"
+
+
+def test_inline_code_can_end_on_the_next_line_of_its_paragraph():
+    """Pairing the backticks line by line would take the text between for code."""
+    assert escape_autorefs("is `a *\nb` and `c`") == (
+        "is <code>a *\nb</code> and <code>c</code>"
+    )
+    assert escape_autorefs("a ` b\n\nc ` d") == "a ` b\n\nc ` d"
+
+
+def test_a_term_with_brackets_and_parentheses_is_no_link():
+    """Ivy's ``repr[m0](A1)`` would become a link to a page A1; a link stays one."""
+    assert escape_autorefs("repr[m0](A1)") == "repr\\[m0\\](A1)"
+    assert escape_autorefs("[m0](a.md)") == "[m0](a.md)"

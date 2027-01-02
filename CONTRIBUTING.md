@@ -2,12 +2,12 @@
 
 > [!NOTE]
 > "Quick Navigation"
-> - [Project Structure](#open_file_folder-project-structure)
+> - [Project Structure](#project-structure)
 > - [Documentation Guidelines](#contributing-to-panther-documentation)
 > - [Admonitions Guide](#admonitions-usage-guide)
 > - [Review Process](#documentation-review-process)
 
-## :open_file_folder: Project Structure
+## Project Structure
 
 The PANTHER project is organized into the following key directories:
 

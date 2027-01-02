@@ -17,19 +17,23 @@ displays:
 * Collapsible extra fields (raw JSON).
 """
 
-from typing import Callable
+from typing import TYPE_CHECKING, Callable, Optional
 
 from nicegui import ui
 
 from panther.core.utils.format_utils import format_json
 from panther.webapp.components.display.plugin_card import PLUGIN_STATUS_COLORS
 
+if TYPE_CHECKING:
+    from panther.plugins.core.structures.plugin_manifest import PluginManifest
+    from panther.plugins.core.structures.plugin_metadata import PluginMetadata
+
 
 def render_plugin_detail(
     container: ui.element,
-    plugin,
+    plugin: "PluginMetadata",
     on_close: Callable,
-    manifest=None,
+    manifest: Optional["PluginManifest"] = None,
 ) -> None:
     """Render full plugin details into the given container.
 

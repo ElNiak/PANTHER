@@ -6,8 +6,10 @@ import logging
 from pathlib import Path
 
 import mkdocs_gen_files
+from mkdocs.structure.files import InclusionLevel
 
 from panther.tools.docs_gen.link_rewriting import read_md_as_utf8
+from panther.tools.docs_gen.page_sources import TOP_PAGES
 
 # mkdocs shows what is logged under its own name, and counts the warnings
 log = logging.getLogger("mkdocs.plugins.gen_ref_pages")
@@ -55,11 +57,17 @@ for src in srcs:
 
         with mkdocs_gen_files.open(full_doc_path, "w") as fd:
             ident = ".".join(parts)
-            fd.write(f"::: {ident}")
-
-        # Use the original file path for edit links
-        mkdocs_gen_files.set_edit_path(full_doc_path, Path("../../") / path)
-        print(f"  Edit path set to: {Path('../../') / path}")
+            # The whole name tells the many config_schema and events pages apart
+            # in browser tabs; without one, a package's page is called "Index"
+            fd.write(f"---\ntitle: {ident}\n")
+            # The guides come first in a search for a word that both have
+            fd.write("search:\n  boost: 0.5\n---\n\n")
+            fd.write(f"::: {ident}\n")
+            if path.name == "__init__.py":
+                # A package shows again what its modules hold. Without the
+                # inherited members, which each module's page has, the page of
+                # the events package is half as large.
+                fd.write("    options:\n      inherited_members: false\n")
 
 # Then give each Markdown file in the source directories a page and a nav entry.
 # `panther docs build` has already copied these files, links rewritten, to the
@@ -70,7 +78,7 @@ for src in srcs:
 docs_dir = Path(mkdocs_gen_files.config.docs_dir)
 
 
-def warn_of_fallback(path):
+def warn_of_fallback(path: Path):
     """Name a Markdown file that was not read as UTF-8.
 
     Args:
@@ -93,6 +101,8 @@ for src in srcs:
         if {"submodules", "template"} & set(relative_path.parts):
             continue  # Jinja templates and vendored trees, as the build skips them
         page = Path(src.name, relative_path)
+        if page.as_posix() in TOP_PAGES:
+            continue  # mkdocs.yml's nav lists its page, at the top of the site
         nav[(src.name, *relative_path.parts)] = relative_path.as_posix()
         print(f"  Markdown: {relative_path.as_posix()} -> {page.as_posix()}")
 
@@ -100,10 +110,15 @@ for src in srcs:
             with mkdocs_gen_files.open(page, "w") as fd:
                 fd.write(read_md_as_utf8(path, warn_of_fallback))
 
-        mkdocs_gen_files.set_edit_path(page, Path("../../") / path)
-
 with mkdocs_gen_files.open("panther/SUMMARY.md", "w") as nav_file:
     nav_lit = nav.build_literate_nav()
     print(nav_lit)
     nav_file.writelines(nav_lit)
     print("Navigation file written to panther/SUMMARY.md")
+
+# The menu is made from this list; as a page it would turn up in the search.
+# exclude_docs in mkdocs.yml comes too late, after literate-nav has read it.
+nav_page = mkdocs_gen_files.FilesEditor.current().files.get_file_from_path(
+    "panther/SUMMARY.md"
+)
+nav_page.inclusion = InclusionLevel.EXCLUDED

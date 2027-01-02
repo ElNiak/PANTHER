@@ -174,7 +174,7 @@ class LoggingConfig(BaseConfig):
 
     @field_validator("feature_levels", mode="before")
     @classmethod
-    def load_a_null_feature_levels_as_empty(cls, v):
+    def load_a_null_feature_levels_as_empty(cls, v: Any) -> Any:
         """Read a null ``feature_levels`` as an empty one.
 
         A null and an omitted ``feature_levels`` then load alike, so either

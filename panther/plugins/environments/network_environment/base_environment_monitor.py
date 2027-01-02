@@ -11,11 +11,17 @@ Key Features:
 - Abstract interface for environment-specific health checks
 """
 
+import logging
 import threading
 import time
 from abc import ABC, abstractmethod
 from enum import Enum
-from typing import Any, Dict, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Tuple
+
+if TYPE_CHECKING:
+    from panther.config.core.models.environment import EnvironmentConfig
+
+    from .base_network_environment import BaseNetworkEnvironment
 
 
 class ServiceHealthState(Enum):
@@ -51,7 +57,12 @@ class BaseEnvironmentMonitor(ABC):
 
     STATUS_LOCK_TIMEOUT_SECONDS = 1.0
 
-    def __init__(self, environment, config, logger):
+    def __init__(
+        self,
+        environment: "BaseNetworkEnvironment",
+        config: "EnvironmentConfig",
+        logger: logging.Logger,
+    ):
         """Initialize base monitor with common attributes.
 
         Args:

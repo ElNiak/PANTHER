@@ -5,8 +5,8 @@ A file of ``panther/`` that is not UTF-8 is read as Windows-1252, a copy of a
 put wrong characters on the page. The guess depends on chardet's version, so a
 test that needs one guess replaces ``chardet.detect``.
 
-``gen_ref_pages.py`` runs inside mkdocs; here it runs with a stand-in for the
-``mkdocs_gen_files`` module, which only the doc extra installs.
+``gen_ref_pages.py`` runs inside mkdocs; here it runs with a stand-in for each
+module it imports that only the doc extra installs.
 """
 
 import logging
@@ -109,13 +109,20 @@ def _generate(root: Path, monkeypatch) -> dict[str, str]:
         def build_literate_nav(self):
             return []
 
+    files = SimpleNamespace(get_file_from_path=lambda page: SimpleNamespace())
     stand_in = SimpleNamespace(
+        FilesEditor=SimpleNamespace(current=lambda: SimpleNamespace(files=files)),
         Nav=Nav,
         config=SimpleNamespace(docs_dir=str(root / GENERATED_DOCS_DIR)),
         open=open_page,
         set_edit_path=lambda page, path: None,
     )
     monkeypatch.setitem(sys.modules, "mkdocs_gen_files", stand_in)
+    monkeypatch.setitem(
+        sys.modules,
+        "mkdocs.structure.files",
+        SimpleNamespace(InclusionLevel=SimpleNamespace(EXCLUDED="excluded")),
+    )
     monkeypatch.chdir(root)
     runpy.run_path(str(_GEN_REF_PAGES))
     return {
@@ -194,15 +201,20 @@ def test_the_build_names_a_file_read_through_the_fallback(
     )
 
 
-def test_the_build_names_a_file_with_two_copies_once(tmp_path, build):
-    """The plugin inventory has a flat copy and one in the hierarchy."""
+def test_the_plugin_inventory_has_one_page_and_one_warning(
+    tmp_path, build, monkeypatch
+):
+    """It lies below panther/, but its page is the one at the top of the site."""
     _write(tmp_path, "panther/plugins/plugins_inventory.md", _DAMAGED_UTF8)
 
     warnings = build()
+    pages = _generate(tmp_path, monkeypatch)
 
     docs_dir = tmp_path / GENERATED_DOCS_DIR
-    assert (docs_dir / "plugins_inventory.md").exists()
-    assert (docs_dir / "panther" / "plugins" / "plugins_inventory.md").exists()
+    assert [p.relative_to(docs_dir).as_posix() for p in docs_dir.rglob("*.md")] == [
+        "plugins_inventory.md"
+    ]
+    assert "panther/plugins/plugins_inventory.md" not in pages
     assert len(warnings) == 1, warnings
     assert str(Path("panther/plugins/plugins_inventory.md")) in warnings[0]
 
@@ -213,7 +225,7 @@ def test_the_build_names_the_ivy_source_of_a_page_that_is_not_utf8(
     """The warning names the .ivy file, not the converter's temporary page."""
     ivy_tree = "panther/plugins/services/testers/panther_ivy"
     _write(tmp_path, f"{ivy_tree}/ivy/ivy_to_md.py", b"")
-    _write(tmp_path, f"{ivy_tree}/a.ivy", b"#lang ivy1.7\n")
+    _write(tmp_path, f"{ivy_tree}/a.ivy", b"#lang ivy1.7\ntype t\n")
 
     def convert(cmd, cwd=None):
         if cmd[-1].endswith(".ivy"):

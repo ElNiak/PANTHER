@@ -24,7 +24,7 @@ class IUTServiceManagerMixin(
     -> FeatureLoggerMixin -> ABC -> CommandEventMixin -> object
     """
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args: Any, **kwargs: Any):
         """Keep the configured role and start the protocol version at None.
 
         ``IServiceManager.__init__``, reached through ``super().__init__``,

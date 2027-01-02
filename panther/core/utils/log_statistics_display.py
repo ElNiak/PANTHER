@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 from datetime import datetime
-from typing import Any, Dict, FrozenSet, List, Optional
+from typing import Any, Dict, FrozenSet, List, Optional, Union
 
 from .log_statistics_collector import LogStatisticsCollector
 from .log_statistics_reporter import LogStatisticsReporter
@@ -686,7 +686,10 @@ class StatisticsDisplayManager:
         self.default_display: Optional[LogStatisticsDisplay] = None
 
     def create_display(
-        self, name: str, collector: LogStatisticsCollector, **kwargs
+        self,
+        name: str,
+        collector: LogStatisticsCollector,
+        **kwargs: Union[int, str, bool],
     ) -> LogStatisticsDisplay:
         """Create a new display instance.
 

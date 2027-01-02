@@ -13,6 +13,8 @@ service's wrapper file, split as a shell would:
   passed when include_kernel_stack or stack_traces is set and the platform is
   x86. Without a platform the image is read as linux/amd64.
 
+The lines that show the wrapper at DEBUG hide the secrets among its words.
+
 buffer_size and output_file are not fields: an entry that sets one loads with
 an unknown-field line that names it, as ``panther run`` loads it.
 """
@@ -364,3 +366,28 @@ def test_a_removed_key_loads_with_an_unknown_field_line(
     # The log path stays the service's own registered one.
     argv = _wrapper_argv(entry, tmp_path / "setup")
     assert argv[:3] == ["/usr/bin/strace", "-o", LOG_FILE]
+
+
+def test_the_logged_wrapper_hides_a_secret_and_the_written_one_keeps_it(
+    tmp_path, monkeypatch
+):
+    collector = _LineCollector()
+    logger = logging.Logger("strace-wrapper-lines")
+    logger.addHandler(collector)
+    monkeypatch.setattr(StraceEnvironment, "logger", logger, raising=False)
+    words = ["-E", "API_TOKEN=pa55-hidden", "-E", "DB_PASS=pa55-hidden"]
+    words += ["-E", "MY_PASS=it's pa55-hidden"]
+    # The wrapper takes the words as they are, so its user quotes them for a shell
+    quoted = [shlex.quote(word) for word in words]
+
+    argv = _wrapper_argv(StraceConfig(additional_parameters=quoted), tmp_path)
+
+    assert [word for word in argv if "pa55-hidden" in word] == words[1::2]
+    assert [line for line in collector.lines if "pa55-hidden" in line] == []
+    for start in ("Built strace command for", "Main wrapper for"):
+        [line] = [line for line in collector.lines if line.startswith(start)]
+        assert "-e trace=all" in line
+        assert "-E DB_PASS=<REDACTED>" in line
+        assert "-E 'MY_PASS=<REDACTED>'" in line
+    for start in ("Processing commands for", "Applying commands for"):
+        assert [line for line in collector.lines if line.startswith(start)]

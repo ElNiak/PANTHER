@@ -2,11 +2,15 @@
 
 import logging
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from panther.core.utils.string_representation_mixin import StringRepresentationMixin
 from panther.plugins.services.base.rust_quic_host_checks import is_target_host
 from panther.plugins.services.iut.implementation_interface import IImplementationManager
+
+if TYPE_CHECKING:
+    from panther.config.core.models import GlobalConfig
+    from panther.core.test_cases.test_interface_impl import ITestCase
 
 # The client's network.destination that the version files held while nothing read
 # it, and a configuration may hold a copy of. Under Shadow it is also the server's
@@ -28,9 +32,11 @@ class BaseQUICServiceManager(IImplementationManager, StringRepresentationMixin, 
         implementation_name: str,
         event_manager: Any = None,
         emitter_registry: Any = None,
-        global_config=None,
-        test_case=None,  # Reference to parent test case for execution environment access
-        **kwargs,
+        global_config: Optional["GlobalConfig"] = None,
+        test_case: Optional[
+            "ITestCase"
+        ] = None,  # Reference to parent test case for execution environment access
+        **kwargs: Any,
     ):
         """Initialize the base QUIC service manager.
 

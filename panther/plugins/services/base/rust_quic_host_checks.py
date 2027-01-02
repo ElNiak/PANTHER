@@ -103,13 +103,12 @@ def is_listen_host(value: Any) -> bool:
         value: The ``network.host`` read from the server's block.
 
     Returns:
-        True for text that :func:`is_path_text` accepts and that is an IPv4
-        address, or an IPv6 address without a zone id, bare or in brackets
-        (as ``ipaddress.ip_address`` reads each); False for anything else,
-        such as a name (``localhost`` or a service name), a host given with
-        its port (``0.0.0.0:4443``), a network (``0.0.0.0/8``), an IPv4
-        address in brackets or an IPv6 address with a zone id, named or
-        numeric (``fe80::1%eth0``, ``fe80::1%2``).
+        bool: True for text that :func:`is_path_text` accepts and that is an IPv4
+        address, or an IPv6 address without a zone id, bare or in brackets (as
+        ``ipaddress.ip_address`` reads each); False for anything else, such as a name
+        (``localhost`` or a service name), a host given with its port
+        (``0.0.0.0:4443``), a network (``0.0.0.0/8``), an IPv4 address in brackets or an
+        IPv6 address with a zone id, named or numeric (``fe80::1%eth0``, ``fe80::1%2``).
     """
     if not is_path_text(value):
         return False
@@ -161,9 +160,9 @@ def usable_target(
         default: The host requested when the target is not usable.
 
     Returns:
-        The target when it holds no dollar sign (see :func:`is_passable`) and
-        :func:`is_target_host` accepts it; otherwise the default, after one
-        warning that names the target and says which of the two it fails.
+        str: The target when it holds no dollar sign (see :func:`is_passable`) and
+        :func:`is_target_host` accepts it; otherwise the default, after one warning that
+        names the target and says which of the two it fails.
     """
     if not is_passable(
         logger,
@@ -200,9 +199,9 @@ def host_and_port(host: str, port: int) -> str:
         port: The port.
 
     Returns:
-        ``<host>:<port>``, with a host that holds a colon and does not start
-        with ``[`` (a bare IPv6 address) put in brackets; a host that starts
-        with ``[`` is written as it stands.
+        str: ``<host>:<port>``, with a host that holds a colon and does not start with
+        ``[`` (a bare IPv6 address) put in brackets; a host that starts with ``[`` is
+        written as it stands.
     """
     if ":" in host and not host.startswith("["):
         return f"[{host}]:{port}"

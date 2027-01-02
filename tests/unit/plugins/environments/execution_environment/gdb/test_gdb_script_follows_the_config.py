@@ -28,6 +28,9 @@ from panther.plugins.environments.execution_environment.gdb.config_schema import
     GdbConfig,
 )
 from panther.plugins.environments.execution_environment.gdb.gdb import GdbEnvironment
+from panther.plugins.environments.network_environment.docker_compose import (
+    docker_compose_command_adapter,
+)
 
 SERVICE = "server"
 TIMESTAMP = "ts1"
@@ -149,6 +152,46 @@ class TestTheDebugEnvironmentIsSetInTheScript:
         assert [line for line in lines if line.startswith("set environment ")] == [
             "set environment GREETING=it's"
         ]
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {"debug_env_vars": {"DB_PASS": "two hunter2"}},
+            {"debug_env_vars": {"DB_PASSWORD": "it's a #1 > hunter2"}},
+            {
+                "init_commands": [
+                    "set environment MODE a",
+                    "set environment DB_PASS hunter2",
+                ]
+            },
+        ],
+        ids=["two words", "signs of a shell", "after a harmless one"],
+    )
+    def test_no_log_line_shows_a_sensitive_value(self, tmp_path, monkeypatch, fields):
+        lines = []
+        monkeypatch.setattr(logging.Logger, "isEnabledFor", lambda *_: True)
+        monkeypatch.setattr(
+            logging.Logger,
+            "handle",
+            lambda _, record: lines.append(record.getMessage()),
+        )
+
+        _, service = _set_up(tmp_path, GdbConfig(**fields))
+        # As the Docker Compose environment passes them on
+        commands = CommandProcessor().process_commands(service.run_cmd)
+        adapter = docker_compose_command_adapter.DockerComposeCommandAdapter()
+        adapted = adapter.adapt_commands(commands)
+        adapter.adapt_commands({"pre_run_cmds": service.run_cmd["pre_run_cmds"]})
+
+        assert "hunter2" in "\n".join(_script_lines(service))
+        assert "hunter2" in str(adapted["pre_run_cmds"])
+        for start in (
+            "Parsed command: cat",
+            "Applied modifications",
+            "Processing phase",
+        ):
+            assert [line for line in lines if line.startswith(start)]
+        assert [line for line in lines if "hunter2" in line] == []
 
     def test_no_variables_write_no_environment_section(self, tmp_path):
         config = GdbConfig(enable_core_dumps=False, debug_env_vars={})

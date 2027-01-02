@@ -44,9 +44,12 @@ import itertools
 import logging
 import re
 import shlex
-from typing import List, Tuple
+from typing import TYPE_CHECKING, List, Tuple, Union
 
 from panther.core.command_processor.utils.summarizer import masked_command_text
+
+if TYPE_CHECKING:
+    from panther.core.command_processor.models.shell_command import ShellCommand
 
 # A text that is one quoted word: the quote that opens it closes at its end.
 _QUOTED_WORD = re.compile(r"""'[^']*'|"(?:[^"\\]|\\.)*\"""", re.DOTALL)
@@ -1007,7 +1010,9 @@ def _is_critical(template) -> bool:
     return bool(is_critical)
 
 
-def combine_shell_constructs(command_list):
+def combine_shell_constructs(
+    command_list: List[Union[str, "ShellCommand"]],
+) -> List[Union[str, "ShellCommand"]]:
     r"""Combine consecutive list elements that form a single shell construct.
 
     This function detects shell constructs like loops, functions, and conditional blocks

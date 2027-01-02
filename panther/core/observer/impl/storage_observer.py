@@ -674,7 +674,7 @@ class StorageObserver(ITypedObserver):
             event: The failed set-up.
 
         Returns:
-            True: the event is handled.
+            bool: True, as the event is handled.
         """
         self._store_error_event(event, "environment.setup_failed")
         return True

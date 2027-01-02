@@ -2,6 +2,7 @@
 
 import errno
 import os
+import re
 import shlex
 import subprocess
 import threading
@@ -9,9 +10,13 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import AbstractSet, Dict, FrozenSet, List, Optional
+from typing import AbstractSet, Dict, FrozenSet, List, Optional, Tuple, Union
 
-from panther.config.core.utils.sensitive_keys import mask_json_strings
+from panther.config.core.utils.sensitive_keys import (
+    TAKEN_IN_PLACEHOLDER,
+    is_sensitive_key,
+    mask_json_strings,
+)
 from panther.core.command_processor import masked_output
 from panther.core.exceptions.fast_fail import DockerComposeException
 from panther.plugins.environments.network_environment.link_safe_copy import (
@@ -40,6 +45,68 @@ DOCKER_PROGRAMS = ("docker", "docker-compose")
 def _runs_docker(command: List[str]) -> bool:
     """Tell whether a command's program is docker or docker-compose."""
     return os.path.basename(command[0]) in DOCKER_PROGRAMS
+
+
+# The place of a value in Docker Compose's file, with a limit: a text that opens
+# these messages over and over on one line would take a long time without one
+_PLACE = r"[^\n]{1,500}?"
+
+# What Docker Compose says of a value in its file that it cannot read. With a
+# compose-go older than 1.3 the value stands in quotes before the advice. With any
+# other it follows, whole or its ${NAME?text}'s text, up to the next message or the
+# end.
+_REFUSED_VALUE = re.compile(
+    rf"(?P<quoted_said>invalid interpolation format for (?P<quoted_path>{_PLACE}): )"
+    r"""(?:"(?:\\.|[^"\\\n])*")(?=\. You may need to escape any \$)"""
+    rf"|(?P<said>invalid interpolation format for (?P<format_path>{_PLACE})\.\s+"
+    r"You may need to escape any \$ with another \$\.\s+"
+    rf"|error while interpolating (?P<other_path>{_PLACE}): )"
+    r"(?P<value>.+?)"
+    r"(?=\n(?:invalid interpolation format for |error while interpolating |time=)|\Z)",
+    re.DOTALL,
+)
+_UNSET_VARIABLE = re.compile(
+    r"""(?P<said>The \\?")(?P<name>\w+)(?=\\?" variable is not set)"""
+)
+
+
+def masked_compose_output(
+    text: str,
+    secret_bearing: AbstractSet[str] = frozenset(),
+    cut_from_secrets: AbstractSet[str] = frozenset(),
+) -> str:
+    """Mask what Docker Compose prints, in which it quotes values of its file.
+
+    Compose names the place of a value it refuses, such as
+    ``services.client.environment.DB_PASSWORD``, and prints the value alone, so
+    the place tells whether to hide it. ``masked_output`` reads all the rest.
+
+    Args:
+        text: What Compose printed.
+        secret_bearing: The variables that take in a secret from another one.
+        cut_from_secrets: The names that are a part of a secret's own text, as
+            ``names_cut_from_secrets`` finds them; Compose warns that no variable
+            of that name is set.
+
+    Returns:
+        The masked text.
+    """
+
+    def without_value(match: re.Match) -> str:
+        said = match["quoted_said"] or match["said"]
+        path = match["quoted_path"] or match["format_path"] or match["other_path"]
+        name = path.partition(".environment.")[2] or path.rpartition(".")[2]
+        if is_sensitive_key(name) or name in secret_bearing:
+            return said + TAKEN_IN_PLACEHOLDER
+        return match[0]
+
+    def without_name(match: re.Match) -> str:
+        cut = match["name"] in cut_from_secrets
+        return match["said"] + TAKEN_IN_PLACEHOLDER if cut else match[0]
+
+    text = _REFUSED_VALUE.sub(without_value, text)
+    text = _UNSET_VARIABLE.sub(without_name, text)
+    return masked_output(text, secret_bearing=secret_bearing)
 
 
 def _decoded(output) -> Optional[str]:
@@ -72,6 +139,10 @@ class SubprocessExecutorMixin:
     # The variables of the services that take in a secret from another variable,
     # for an environment that finds them; the logs of docker commands hide them
     secret_bearing: AbstractSet[str] = frozenset()
+
+    # The names that a secret's own text seems to expand, which Docker Compose
+    # prints when it reads a dollar in the secret as the start of a variable
+    cut_from_secrets: AbstractSet[str] = frozenset()
 
     def execute_command(
         self,
@@ -190,8 +261,11 @@ class SubprocessExecutorMixin:
                 f"Command failed with return code {result.returncode}: "
                 f"{' '.join(command)}"
             )
-            if result.stderr:
-                self.logger.error(f"Error output: {result.stderr}")
+            shown_stdout, shown_stderr = self._shown_streams(
+                command, result.stdout, result.stderr
+            )
+            if shown_stderr:
+                self.logger.error(f"Error output: {shown_stderr}")
 
             # A docker or docker-compose failure triggers fast-fail
             if _runs_docker(command):
@@ -199,8 +273,8 @@ class SubprocessExecutorMixin:
                     f"Docker command failed with return code {result.returncode}",
                     " ".join(command),
                     result.returncode,
-                    result.stdout,
-                    result.stderr,
+                    shown_stdout,
+                    shown_stderr,
                 )
             # Raise CalledProcessError for non-docker commands
             raise subprocess.CalledProcessError(
@@ -249,7 +323,7 @@ class SubprocessExecutorMixin:
         stderr_file: str,
         timeout: Optional[int] = None,
         check: bool = True,
-        **kwargs,
+        **kwargs: Union[bool, str, Dict[str, str], None],
     ) -> CommandResult:
         """Execute command and write output to specified log files.
 
@@ -264,8 +338,9 @@ class SubprocessExecutorMixin:
         so and the whole stderr is logged at DEBUG, which reaches the run's
         log file while ``debug_file_logging`` is on. A call that times out writes
         the output it gave before the timeout, then raises. The files are
-        written as UTF-8, as the command logs are; a file that cannot be
-        written is reported at WARNING, and the command's own result stands.
+        written as UTF-8, as the command logs are, and masked as they are; a
+        file that cannot be written is reported at WARNING, and the command's own
+        result stands.
 
         Args:
             command: Command to execute
@@ -296,17 +371,23 @@ class SubprocessExecutorMixin:
         except subprocess.TimeoutExpired as e:
             # A timed-out call's partial output is kept, then the error stands
             self._write_output_files(
-                stdout_file, stderr_file, _decoded(e.stdout), _decoded(e.stderr)
+                stdout_file,
+                stderr_file,
+                *self._shown_streams(command, _decoded(e.stdout), _decoded(e.stderr)),
             )
             raise
 
+        # Masked before it is cut to its last lines: a secret may run over several
+        shown_stdout, shown_stderr = self._shown_streams(
+            command, result.stdout, result.stderr
+        )
         written = self._write_output_files(
-            stdout_file, stderr_file, result.stdout, result.stderr
+            stdout_file, stderr_file, shown_stdout, shown_stderr
         )
 
         # Check return code if requested
         if check and result.returncode != 0:
-            stderr_lines = (result.stderr or "").rstrip().splitlines()
+            stderr_lines = (shown_stderr or "").rstrip().splitlines()
             tail = "\n".join(stderr_lines[-STDERR_TAIL_LINES:])
             if tail:
                 cut = ""
@@ -325,7 +406,7 @@ class SubprocessExecutorMixin:
                     self.logger.debug(
                         "Stderr of the failed command %s, all of it:\n%s",
                         " ".join(command),
-                        result.stderr.rstrip(),
+                        shown_stderr.rstrip(),
                     )
                 self.logger.error(
                     "Command failed with return code %s: %s\n"
@@ -342,8 +423,8 @@ class SubprocessExecutorMixin:
                     f"Docker command failed with return code {result.returncode}",
                     " ".join(command),
                     result.returncode,
-                    result.stdout,
-                    result.stderr,
+                    shown_stdout,
+                    shown_stderr,
                 )
             else:
                 raise subprocess.CalledProcessError(
@@ -434,6 +515,43 @@ class SubprocessExecutorMixin:
             self.logger.debug(f"Command output written to: {path}")
         return written
 
+    def _shown_streams(
+        self, command: List[str], *streams: Optional[str]
+    ) -> Tuple[Optional[str], ...]:
+        """Return a command's output as a log shows it.
+
+        What ``docker logs`` and ``docker inspect`` print holds a container's
+        own output and environment, and ``docker compose`` quotes values of the
+        file it reads, so these three are masked. The output of any other command
+        is shown as it is.
+
+        Args:
+            command: Command the output came from.
+            *streams: Its standard output, its standard error, or both; None for
+                one that was not captured.
+
+        Returns:
+            The streams, masked where the command calls for it.
+        """
+        if not _runs_docker(command):
+            return streams
+        subcommand = command[1:2]
+        program = os.path.basename(command[0])
+        if program == "docker-compose" or subcommand == ["compose"]:
+            return tuple(
+                text
+                and masked_compose_output(
+                    text, self.secret_bearing, self.cut_from_secrets
+                )
+                for text in streams
+            )
+        if subcommand not in (["logs"], ["inspect"]):
+            return streams
+        mask = mask_json_strings if subcommand == ["inspect"] else masked_output
+        return tuple(
+            text and mask(text, secret_bearing=self.secret_bearing) for text in streams
+        )
+
     def _write_command_logs(
         self,
         prefix: str,
@@ -468,11 +586,10 @@ class SubprocessExecutorMixin:
         The same goes for an error that only a place swapped during its opening
         gives. The other stream's log is written all the same.
 
-        What ``docker logs`` and ``docker inspect`` print holds a container's
-        own output and environment, so the file shows placeholders for the
-        secrets that ``masked_output`` or ``mask_json_strings`` finds in it, the
-        values of the variables in ``secret_bearing`` among them. The
-        output of any other command is written as it is.
+        The file shows placeholders for the secrets that ``_shown_streams``
+        finds in the output of ``docker logs``, ``docker inspect`` and
+        ``docker compose``, the values of the variables in ``secret_bearing``
+        among them. The output of any other command is written as it is.
 
         Args:
             prefix: Name of the log files, without the stream's suffix.
@@ -484,12 +601,7 @@ class SubprocessExecutorMixin:
         if not hasattr(self, "output_dir"):
             return
 
-        if _runs_docker(command) and command[1:2] in (["logs"], ["inspect"]):
-            mask = mask_json_strings if command[1] == "inspect" else masked_output
-            stdout, stderr = (
-                text and mask(text, secret_bearing=self.secret_bearing)
-                for text in (stdout, stderr)
-            )
+        stdout, stderr = self._shown_streams(command, stdout, stderr)
 
         log_dir = os.path.join(self.output_dir, "logs")
         shown = shlex.join(command).replace("\r", "\\r").replace("\n", "\\n")

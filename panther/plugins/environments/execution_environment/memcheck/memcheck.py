@@ -8,7 +8,7 @@ memory leak detection, invalid memory access detection, and uninitialized value 
 
 import logging
 import shlex
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional
 
 from panther.core.command_processor import masked_command_text
 from panther.core.observer.management.event_manager import EventManager
@@ -38,6 +38,14 @@ from panther.plugins.environments.execution_environment.valgrind_report import (
     xml_report_reader,
 )
 from panther.plugins.services.services_interface import IServiceManager
+
+if TYPE_CHECKING:
+    from panther.config.core.models.experiment import TestConfig
+    from panther.config.core.models.global_config import GlobalConfig
+    from panther.plugins.environments.execution_environment.execution_environment_interface import (
+        IExecutionEnvironment,
+    )
+    from panther.plugins.plugin_manager import PluginManager
 
 # The line both XML steps write when the report of a process is not complete.
 _INCOMPLETE_XML_REPORT = (
@@ -1010,11 +1018,11 @@ fi
 
     def update_environment(
         self,
-        execution_environment,
-        global_config,
-        plugin_manager,
-        services_managers,
-        test_config,
+        execution_environment: List["IExecutionEnvironment"],
+        global_config: "GlobalConfig",
+        plugin_manager: Optional["PluginManager"],
+        services_managers: List[IServiceManager],
+        test_config: "TestConfig",
     ) -> None:
         """Update environment for memcheck execution.
 

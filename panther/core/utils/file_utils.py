@@ -289,7 +289,8 @@ class ConfigurationLoader:
             root: Root directory to scan
 
         Returns:
-            List of dicts with keys: name, path, modified, category, summary
+            List[Dict[str, Any]]: One dictionary per file, with the keys name, path,
+            modified, category and summary
         """
         from datetime import datetime
 
@@ -324,7 +325,8 @@ class ConfigurationLoader:
             path: Path to the YAML config file
 
         Returns:
-            Dict with keys: test_count, test_names, services, protocols, environment
+            Dict[str, Any]: The keys test_count, test_names, services, protocols and
+            environment
         """
         empty = {
             "test_count": 0,

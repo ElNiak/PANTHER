@@ -194,7 +194,7 @@ def register_commands():
             )
 
 
-def main():
+def main() -> int:
     """Main entry point for PANTHER CLI.
 
     This function is called when the CLI is invoked and handles

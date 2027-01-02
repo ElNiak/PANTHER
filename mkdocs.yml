@@ -4,6 +4,9 @@ site_author: PANTHER Project Team
 site_url: https://elniak.github.io/PANTHER
 repo_name: elniak/PANTHER
 repo_url: https://github.com/elniak/PANTHER
+# The root of the repository: gen_edit_paths.py gives each page's source from
+# there.
+edit_uri: edit/production/
 
 # The documentation build assembles its tree in docs_build/; docs/ holds plan,
 # spec and review files and is not an input to mkdocs. Both names are defined
@@ -15,6 +18,7 @@ site_dir: site
 
 theme:
   name: material
+  custom_dir: panther/tools/docs_gen/mkdocs/overrides
   icon:
     admonition:
       note: octicons/tag-16
@@ -54,7 +58,9 @@ theme:
     - navigation.sections
     - navigation.prune
     - toc.follow
-    - toc.integrate
+    # Shows a package's own page at its name in the menu. It excludes
+    # toc.integrate and the section-index plugin: with either, the menu of the
+    # code reference and its pages' lists of contents stay empty.
     - navigation.indexes
     - navigation.top
     - search.highlight
@@ -87,9 +93,17 @@ nav:
       - Config Schema: reference/config_schema.md
       # defer to gen-files + literate-nav
       - Code Reference: panther/
+  # Pages of the panther_ivy submodule, which gen_ref_pages.py leaves out
+  - Ivy Tester:
+      - Overview: panther/plugins/services/testers/panther_ivy/README.md
+      - Ivy Manual: panther/plugins/services/testers/panther_ivy/doc/index.md
+      - Ivy Language: panther/plugins/services/testers/panther_ivy/doc/language.md
+      - Install Ivy: panther/plugins/services/testers/panther_ivy/doc/install.md
+      - Models and Libraries: reference/ivy_models.md
   - Project:
       - Contributing: contributing.md
       - Changelog: changelog.md
+      - Test Coverage: coverage.md
       - License: license.md
 
 markdown_extensions:
@@ -102,8 +116,10 @@ markdown_extensions:
   - footnotes
   - pymdownx.details
   - pymdownx.emoji:
-      emoji_index: !!python/name:pymdownx.emoji.twemoji
-      emoji_generator: !!python/name:pymdownx.emoji.to_svg
+      # The theme's own index: it also holds the icons, such as
+      # :material-school:, that the home page names.
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
   - pymdownx.superfences:
       custom_fences:
         - name: mermaid
@@ -113,7 +129,8 @@ markdown_extensions:
       pygments_lang_class: true
       anchor_linenums: true
       use_pygments: true
-      auto_title: true
+      # A title would name the language, or say "Text Only" on every Ivy model
+      auto_title: false
   - pymdownx.smartsymbols
   - pymdownx.inlinehilite:
       style_plain_text: python
@@ -143,10 +160,10 @@ use_directory_urls: false
 plugins:
   - mermaid2:
       javascript: https://unpkg.com/mermaid@10.4.0/dist/mermaid.esm.min.mjs
-  - optimize
   - search:
-      separator: '[\s\-,:!=\[\]()"/]+|(?!\b)(?=[A-Z][a-z])|\.(?!\d)|&[lg]t;'
-  - git-revision-date-localized
+      # Words end at "_" and ".", not inside a CamelCase name: a class's name
+      # then finds the class, not every page that holds one of its parts.
+      separator: '[\s\-_,:!=\[\]()"/]+|\.(?!\d)|&[lg]t;'
   - same-dir
   # mermaid handled via extra_javascript + Material theme built-in support
   - gen-files:
@@ -154,9 +171,11 @@ plugins:
         - panther/tools/docs_gen/mkdocs/gen_ref_pages.py
         - panther/tools/docs_gen/mkdocs/gen_diataxis_pages.py
         - panther/tools/docs_gen/mkdocs/gen_config_ref.py
+        - panther/tools/docs_gen/mkdocs/gen_ivy_models.py
+        - panther/tools/docs_gen/mkdocs/gen_redirects.py
+        - panther/tools/docs_gen/mkdocs/gen_edit_paths.py  # last: reads every page
   - literate-nav:
       nav_file: SUMMARY.md  # Path to the generated navigation file
-  - section-index
   - coverage
   - mkdocstrings:
       default_handler: python
@@ -172,12 +191,18 @@ plugins:
             allow_inspection: false
             extensions:
               - panther/tools/docs_gen/mkdocs/griffe_exclude_ivy.py:ExcludeIvyExtension
-              - panther/tools/docs_gen/mkdocs/griffe_click_markers.py:ClickMarkerLinesExtension
               - griffe_pydantic:
                 schema: true
+              # after griffe_pydantic, which writes the fields' docstrings
+              - panther/tools/docs_gen/mkdocs/griffe_docstring_markdown.py:DocstringMarkdownExtension
             docstring_style: google
             docstring_options:
               ignore_init_summary: false
+              # A Returns section is one value, whose text can take several
+              # lines. The default makes each line a returned value of its own.
+              returns_multiple_items: false
+              # The word before its colon is the value's type, not its name.
+              returns_named_value: false
             filters: ["!^_"]
             heading_level: 2
             show_docstring_attributes: true

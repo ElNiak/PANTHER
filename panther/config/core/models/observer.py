@@ -196,7 +196,7 @@ class LoggerObserverConfig(BaseObserverConfig):
 
     @field_validator("importance_threshold", mode="before")
     @classmethod
-    def validate_importance_threshold(cls, value):
+    def validate_importance_threshold(cls, value: Any) -> Any:
         """Convert the configured threshold to an EventImportanceThreshold.
 
         Args:
@@ -230,7 +230,7 @@ class LoggerObserverConfig(BaseObserverConfig):
 
     @field_validator("max_file_size", mode="before")
     @classmethod
-    def validate_max_file_size(cls, value):
+    def validate_max_file_size(cls, value: Any) -> Union[int, str]:
         """Refuse a max_file_size that is not a size, before a bool could pass as 1.
 
         Args:
@@ -309,7 +309,7 @@ class MetricsObserverConfig(BaseObserverConfig):
 
     @field_validator("percentiles", mode="before")
     @classmethod
-    def refuse_boolean_percentiles(cls, value):
+    def refuse_boolean_percentiles(cls, value: Any) -> Any:
         """Refuse true or false as a percentile, before it could be read as 1 or 0.
 
         Any collection of percentiles the list field accepts is checked: a list,
@@ -340,7 +340,9 @@ class MetricsObserverConfig(BaseObserverConfig):
 
     @field_validator("percentiles")
     @classmethod
-    def validate_percentiles(cls, value):
+    def validate_percentiles(
+        cls, value: List[Union[int, float]]
+    ) -> List[Union[int, float]]:
         """Refuse a percentile outside 0 to 100.
 
         Args:

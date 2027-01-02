@@ -29,7 +29,7 @@ import logging
 import re
 import shlex
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 # Lazy import to avoid circular dependency - moved inside function
 from panther.core.command_processor.models.constants import (
@@ -157,7 +157,7 @@ class ShellCommand(LoggerMixin):
         command: str,
         metadata: Optional[CommandMetadata] = None,
         validate: bool = True,
-        **kwargs,
+        **kwargs: Union[bool, int, str, List[str], Dict[str, str], None],
     ):
         """Initialize a ShellCommand.
 
@@ -564,7 +564,10 @@ class ShellCommand(LoggerMixin):
 
     @classmethod
     def from_string(
-        cls, command_str: str, is_critical: bool = True, **kwargs
+        cls,
+        command_str: str,
+        is_critical: bool = True,
+        **kwargs: Union[bool, int, str, List[str], Dict[str, str], None],
     ) -> "ShellCommand":
         """Create ShellCommand from a simple string.
 

@@ -1,6 +1,6 @@
-"""PANTHER plugins package.
+"""Tools that create and migrate plugins.
 
-This package contains all plugins for the PANTHER framework.
+The plugins themselves are in ``panther.plugins``.
 """
 
 # Define the public API - but use lazy imports to avoid circular dependencies

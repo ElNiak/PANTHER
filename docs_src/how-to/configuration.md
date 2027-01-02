@@ -40,5 +40,5 @@ Each test defines a network environment and services:
 
 ## See Also
 
-- [Config Schema Reference](../reference/config_schema.md) -- All Pydantic field definitions
+- [Config Schema Reference](../reference/config_schema.md) -- The fields of each section and of each plugin
 - [Run an Experiment](run_experiment.md) -- Execute your configuration

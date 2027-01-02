@@ -89,7 +89,7 @@ def unreadable_file_text(experiment_dir: Path, error: Exception) -> str:
         error: What reading the file raised.
 
     Returns:
-        One sentence without a full stop: the file's path and the reason.
+        str: One sentence without a full stop: the file's path and the reason.
     """
     shown = printable_path(experiment_dir / "metrics" / "metrics.json")
     return f"{shown} could not be read: {read_error_text(error)}"
@@ -154,10 +154,10 @@ def read_metric_number(
         missing: What a missing key reads as at the caller.
 
     Returns:
-        The value when it is a finite number, as :func:`is_finite_number` tells,
-        and not negative; ``missing`` when ``section`` has no such key;
-        ``UNREADABLE`` for any other value, null included, and for every figure
-        of a section that is None.
+        Any: The value when it is a finite number, as :func:`is_finite_number` tells,
+        and not negative; ``missing`` when ``section`` has no such key; ``UNREADABLE``
+        for any other value, null included, and for every figure of a section that is
+        None.
     """
     if section is None:
         return UNREADABLE
@@ -394,9 +394,9 @@ class MetricsDataLoader:
             data: Loaded metrics JSON data.
 
         Returns:
-            List of dicts with keys: name, category, count. The count of a
-            phase, of the errors or of the resource samples that is unreadable
-            is "n/a".
+            List[Dict[str, Any]]: One dictionary per metric, with the keys name,
+            category and count. The count of a phase, of the errors or of the resource
+            samples that is unreadable is "n/a".
         """
         results: List[Dict[str, Any]] = []
         results.extend(self._extract_timing_metrics(data))
@@ -486,7 +486,8 @@ class MetricsDataLoader:
             limit: Max number of values to return.
 
         Returns:
-            List of dicts with keys: timestamp, value (and optionally others).
+            List[Dict[str, Any]]: One dictionary per value, with the keys name, value
+            and type, and for some metrics also timestamp.
         """
         results: List[Dict[str, Any]] = []
         results.extend(self._search_timing(data, name))

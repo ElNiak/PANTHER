@@ -1,4 +1,4 @@
-"""Command Summarizer.
+r"""Command Summarizer.
 
 Provides ``CommandSummarizer`` for compact, high-entropy log output instead of
 dumping full command text.  Features include:
@@ -17,10 +17,55 @@ for a log line, and ``masked_output`` a text such as a container's log.
 
 A mask is a help against a slip, not a wall. The patterns read ``--name value``,
 ``name value`` and ``NAME=value`` where the name ends in password, token, key or
-secret. They do not read ``--passwd X``, ``Authorization: Bearer X`` or
-``password: X``, and of a quoted value or a ``$(...)`` with spaces they hide the
-first word only. Before them, ``mask_addresses`` hides the ``user:X`` of
-``https://user:X@host``.
+secret, and ``--name value`` where it ends in passwd, pass, passphrase, pwd,
+credential, credentials or tokens, but for ``--pwd``, which names a folder, and names
+such as ``--bypass``, ``--single-pass`` and ``--build-pwd``. A quoted value is hidden
+with its blanks.
+Before them, ``mask_addresses`` hides the ``user:X`` of ``https://user:X@host``,
+and the ``NAME=value`` of any other name that
+``panther.config.core.utils.sensitive_keys`` calls sensitive, such as ``DB_PASS``,
+the ``X`` of ``-u user:X`` and that of ``Authorization: Bearer X`` are hidden.
+So is all that gdb's ``set environment NAME X`` gives a sensitive name, to the
+end of the line or of the quotes around it.
+
+Their limits:
+
+- ``-p X``, ``password: X``, and curl's ``-uuser:X``, ``-u user:'X'``,
+  ``-su user:X``, ``-U user:X`` and ``--proxy-user user:X`` are not read.
+- Of an unquoted value or a ``$(...)`` with spaces, only the first word is hidden.
+  This holds for an item with spaces in a list of words too, which has no quotes.
+  Only a processed command's own list is left out when its text hides a secret.
+- Of a value whose quotes are escaped twice, as in a ``sh -c`` inside another, only
+  the first word may be hidden.
+- A blank written with a backslash ends a value, and ``setenv NAME X``,
+  ``set\ environment\ NAME\ X`` and an unquoted ``OPTS=NAME=X`` are not read.
+- After a line end that is written as a backslash and an n, gdb's ``X`` runs to the
+  next one or to the end of the line, so the quote that closes the text is hidden too.
+- Of quoted values one inside another, a few are read and the next is hidden whole.
+- The quote after an empty value is read as the end of ``"NAME="`` only. Where the
+  name or the option is that of a secret, after ``"-e NAME="``, ``"--token="`` and
+  gdb's ``"set environment NAME="`` it is taken to open a value, and so is the one in
+  ``"NAME="X``. That value runs to the next such
+  quote and takes in the option or the name before a later secret, which then shows:
+  ``docker run -e "DB_PASSWORD="$PW -e "OPTS=--token hunter2" image`` and
+  ``docker run "--token=" -e "OPTS=--token hunter2" image`` show hunter2. In
+  ``"a "NAME=" X"`` the value is taken to be empty. In ``"NAME=",X`` the comma is
+  read as the end of the word, so ``X`` may show.
+- In ``masked_output`` and ``shown_command``, a value at the end of a quoted text, be it
+  unquoted, in quotes of its own or empty, can take the closing quote with it, and a
+  later word stays readable:
+  ``docker run "--env=DB_PASS=$P" -e "OPTS=--token hunter2" image`` shows hunter2.
+  Of ``NAME=\"a b\"``, whose quotes are written with a backslash, a log hides only
+  the first word.
+- After ``-c``, a bundle such as ``-lc``, or ``eval``, a quote is taken to open a
+  whole command, whose other words stay. ``masked_output`` hides these too when the
+  command starts with a sensitive ``NAME=value``.
+- ``-u`` is read as a user and a password in any command, so the group in
+  ``docker run -u root:root`` is hidden; two numbers stay, and so does what
+  follows a name that starts with ``+%``, as the format of a date does, or one that
+  starts with ``+`` and holds a ``%``, when a ``%`` and a letter follow the colon.
+- A name that may mean a secret or something else counts as a secret, so ``PASS=5``
+  and ``ROOT_PWD=/app`` are hidden.
 
 This is part of the high-entropy logging strategy described in the command
 processor architecture: log *what kind* of commands were generated rather
@@ -32,9 +77,12 @@ from collections import Counter
 from typing import Any, Collection, Dict, List, Optional, Sequence, Set, Tuple
 
 from panther.config.core.utils.sensitive_keys import (
+    HARMLESS_WORDS_BEFORE,
     PLACEHOLDER,
+    SENSITIVE_ENDINGS,
     SENSITIVE_LAST_SEGMENTS,
     SENSITIVE_WORDS,
+    TAKEN_IN_PLACEHOLDER,
     WHOLE_PLACEHOLDER,
     expands_a_secret,
     is_sensitive_key,
@@ -56,6 +104,8 @@ _NAMING_WORDS = tuple(
             *_SECRET_WORDS,
             *(word for word, _ in SENSITIVE_WORDS),
             *SENSITIVE_LAST_SEGMENTS,
+            *SENSITIVE_ENDINGS,
+            "authorization",
         )
     )
 )
@@ -66,19 +116,79 @@ ANY_SECRET_WORD = re.compile(
     re.IGNORECASE,
 )
 
+# The names that the rule for keys takes for a count or a folder, as in
+# --single-pass and --build-pwd
+_HARMLESS_OPTION = "|".join(
+    rf"(?:(?:{'|'.join(words)})[_.-])+{last}(?![\w.-])"
+    for last, words in HARMLESS_WORDS_BEFORE.items()
+)
+
+# An option with two dashes that ends in another word for a secret. --pwd names a
+# folder, and pass is a word of its own, as it is not in --bypass.
+_SECRET_OPTION = (
+    rf"(?<![\w.-])--(?!{_HARMLESS_OPTION})"
+    r"(?:[\w.-]*(?:passwd|passphrase|credentials?|tokens)"
+    r"|(?:[\w.-]*[_.-])?pass|[\w.-]*[_.-]pwd)"
+)
+
 # A word that no other word takes as its value: an option with two dashes, or a
 # variable in capitals, whose name ends in a secret word and that has a value of
 # its own, and an option such as -key that is one dash and a secret word. Any other
 # word may be a secret that only looks so, such as S3key=abc or -S3key, and so may
 # a word that an earlier pattern masked with the word after it.
 _NAMED_WORD = (
-    rf"(?:(?:--[\w.-]*|-){_SECRET_WORD}[=\s]+[^\s]"
+    rf"(?:(?:(?:--[\w.-]*|-){_SECRET_WORD}|{_SECRET_OPTION})[=\s]+[^\s]"
     r"|(?-i:(?!\d)[A-Z\d_]*(?:PASSWORD|TOKEN|KEY|SECRET)=(?!<MASKED>)[^=\s]))"
 )
 
-# A value: any word but one that is a placeholder already, such as the '<KEY>', of
-# a model's text.
-_WORD = rf"""(?!(?-i:['"]?{PLACEHOLDER.pattern}['"]?[,)\]}}]*(?:\s|\Z)))[^\s]+"""
+# One character of a quoted text of one line, by the quotes around it. Double
+# quotes may be written with a backslash, as in a text that is quoted itself, and
+# a ' in single quotes is written '\'' or '"'"', in such a text '\"'\"'.
+_IN_ESCAPED = r"""(?:[^"\\\n]|\\(?!"))"""
+_IN_DOUBLE = r"""(?:\\.|[^"\\\n])"""
+_APOSTROPHE = r"""(?:'\\''|'\\?"'\\?"')"""
+_IN_SINGLE = rf"""(?:[^'\n]|{_APOSTROPHE})"""
+
+# In a text in single quotes, two such ' hold a quoted text of their own, in which
+# a ' is written in one of these ways again.
+_IN_NESTED = (
+    rf"""(?:[^'\n]|{_APOSTROPHE}"{_APOSTROPHE}"{_APOSTROPHE}"""
+    rf"""|{_APOSTROPHE}\\{_APOSTROPHE}{_APOSTROPHE})"""
+)
+_QUOTED = (
+    rf"""(?:\\"{_IN_ESCAPED}*\\"|"{_IN_DOUBLE}*"|"""
+    rf"""{_APOSTROPHE}{_IN_NESTED}*{_APOSTROPHE}|'{_IN_SINGLE}*')"""
+)
+
+# The quote that opens a longer text, and that text up to where the quote closes.
+# In the last two patterns the group that took part picks the branch. A " after a
+# backslash is tried as an escaped one only, which keeps the time in step with the
+# length of a text full of them.
+_OPENS = (
+    rf"""(?:(?P<nested>{_APOSTROPHE})|(?P<escaped>\\"|(?<=\\)")"""
+    r"""|(?P<double>(?<!\\)")|(?P<single>'))"""
+)
+_CLOSES = r"""(?(nested)(?P=nested)|(?(escaped)\\"|(?(double)"|')))"""
+
+
+def _up_to_the_quote(unquoted: str) -> str:
+    """Return the pattern of the text after ``_OPENS``, up to where that closes.
+
+    Args:
+        unquoted: The pattern of the text when no quote opened one.
+    """
+    return (
+        rf"(?(nested){_IN_NESTED}+|(?(escaped){_IN_ESCAPED}+|(?(double){_IN_DOUBLE}+"
+        rf"|(?(single){_IN_SINGLE}+|{unquoted}))))"
+    )
+
+
+# A value: a quoted text and what follows it up to a blank, or a word
+_VALUE = rf"(?:{_QUOTED}[^\s]*|[^\s]+)"
+
+# Any value but one that is a placeholder already, such as the '<KEY>', of a
+# model's text.
+_WORD = rf"""(?!(?-i:['"]?{PLACEHOLDER.pattern}['"]?[,)\]}}]*(?:\s|\Z))){_VALUE}"""
 
 
 def _secret_patterns(word: str, configuration: bool = False) -> List[Tuple[str, str]]:
@@ -112,6 +222,8 @@ def _secret_patterns(word: str, configuration: bool = False) -> List[Tuple[str, 
         (rf"(?<![\w./-])(-[\w.-]*\.)key{value}", r"\1key=<MASKED>"),
         *keys,
         (rf"secret{value}", "secret=<MASKED>"),
+        # With a dash after it, it is a flag, as in --single-pass -v
+        (rf"({_SECRET_OPTION})(?:[=\s]*\s(?!-)|[=\s]*=){word}", r"\1=<MASKED>"),
     ]
 
 
@@ -411,14 +523,18 @@ class CommandSummarizer:
         """Mask sensitive information in commands.
 
         The patterns are tried after the ``'NAME': 'value'`` pairs of a dict's
-        or a JSON object's text, whose names are read by the rule of
+        or a JSON object's text and the ``NAME=value`` that they do not read
+        whole, whose names are read by the rule of
         ``panther.config.core.utils.sensitive_keys``. Most texts hold no word
-        of either, and are given back at once, but for their addresses.
+        of any, and are given back at once, but for their addresses and the
+        password of a ``-u user:password``.
         """
-        command = mask_addresses(command)
+        command = _mask_user_options(mask_addresses(command))
         if not ANY_SECRET_WORD.search(command):
             return command
-        masked = _mask_quoted_pairs(command)
+        command = _mask_gdb_environment(command)
+        masked = _mask_named_values(_mask_quoted_pairs(command))
+        masked = _BEARER.sub(r"\g<said><MASKED>", masked)
 
         for pattern, replacement in patterns:
             masked = re.sub(pattern, replacement, masked, flags=re.IGNORECASE)
@@ -452,6 +568,170 @@ def _mask_quoted_pairs(text: str) -> str:
     return "".join(shown) + text[end:]
 
 
+# A NAME=value or NAME+=value. With a quote before the name, the value ends where
+# that quote closes, unless it opens the whole command of an eval, a sh -c or a
+# bash -lc: the first branch reads over such a quote. An empty value is read only
+# where a word ends, as the quote may also close the text before the name, as in
+# "a "NAME="b c", or the value may follow it, as in "NAME="b.
+_WORD_ENDS = r"""["'\\]*(?:[\s;&|,)\]}]|\Z)"""
+_NAMED_VALUE = re.compile(
+    r"""(?<![\w.$-])(?:(?P<command>(?:-[A-Za-z]{0,6}c|eval)\s+\\?["'])"""
+    rf"""|{_OPENS}(?P<quoted_name>[A-Za-z_][\w.-]*)\+?="""
+    rf"""(?:(?P<inside>{_up_to_the_quote("")})(?={_CLOSES})"""
+    rf"""|(?={_CLOSES}{_WORD_ENDS}))"""
+    rf"""|(?P<name>[A-Za-z_][\w.-]*)\+?=(?P<value>{_VALUE}))"""
+)
+# A quoted value: what opens it and the text in it
+_IN_A_VALUE = re.compile(rf"{_OPENS}(?P<inside>{_up_to_the_quote('')})(?={_CLOSES})")
+_READ_BY_THE_PATTERNS = re.compile(rf"{_SECRET_WORD}\Z", re.IGNORECASE)
+
+# So many values are read one inside another. Commands nest less deep, and a text
+# full of quotes that do not pair up could go on without an end.
+_DEEPEST_VALUE = 6
+
+
+def _mask_named_values(text: str, levels: int = _DEEPEST_VALUE) -> str:
+    """Mask each sensitive ``NAME=value`` that the patterns do not read whole.
+
+    They read a name that ends in one of their words, and one word after it. The
+    quoted value of any other name is read in its turn, as it may hold options or
+    a whole command.
+
+    Args:
+        text: The text.
+        levels: How many more values may be read one inside another. With none
+            left, the value of every name is hidden.
+    """
+
+    def masked(match: re.Match) -> str:
+        if match["command"]:
+            return match[0]
+        name = match["name"] or match["quoted_name"]
+        value = match["value"] or match["inside"]
+        if not value:
+            # After a name that they read, the patterns would read on over the quote
+            by_pattern = _READ_BY_THE_PATTERNS.search(name)
+            return match[0] + ("<MASKED>" if by_pattern else "")
+        placeholder = sensitive_placeholder(name)
+        if placeholder is None:
+            if not levels:
+                return match[0][: -len(value)] + "<MASKED>"
+            if match["inside"]:
+                return match[0][: -len(value)] + _mask_named_values(value, levels - 1)
+            quoted = _IN_A_VALUE.match(value)
+            if not quoted:
+                return match[0]
+            start, end = quoted.span("inside")
+            inside = _mask_named_values(quoted["inside"], levels - 1)
+            return match[0][: -len(value)] + value[:start] + inside + value[end:]
+        if WHOLE_PLACEHOLDER.match(value):
+            return match[0]
+        if _READ_BY_THE_PATTERNS.search(name):
+            if not re.search(r"\s", value):
+                return match[0]
+            placeholder = "<MASKED>"
+        return match[0][: -len(value)] + placeholder
+
+    return _NAMED_VALUE.sub(masked, text)
+
+
+# gdb's "set environment NAME VALUE" or "NAME = VALUE", whose first two words may
+# be cut short, up to its value. Before it may stand a line end that is written as
+# a backslash and an n, as in the text of a Python string.
+_GDB_ENVIRONMENT = re.compile(
+    rf"""(?P<said>(?:(?<![\w-])|(?P<written>(?<=\\n))){_OPENS}?"""
+    r"""set[ \t]+env\w*[ \t]+(?P<name>[A-Za-z_][\w.-]*))"""
+    r"""(?:[ \t]*(?P<equals>=)[ \t]*|[ \t]+)"""
+)
+# The value runs to the end of the line, or of the quotes that hold the gdb
+# command. A written line end ends it only after another one: in a plain line the
+# two characters are a part of the value.
+_GDB_VALUES = {
+    "nested": re.compile(rf"{_IN_NESTED}+"),
+    "escaped": re.compile(rf"{_IN_ESCAPED}+"),
+    "double": re.compile(rf"{_IN_DOUBLE}+"),
+    "single": re.compile(rf"{_IN_SINGLE}+"),
+    "written": re.compile(r"(?:(?!(?<!\\)\\n)[^\n])+"),
+}
+_GDB_LINE = re.compile(r"[^\n]+")
+
+
+def _mask_gdb_environment(text: str, secret_bearing: Collection[str] = ()) -> str:
+    """Mask the value of each sensitive name that a gdb command sets.
+
+    Args:
+        text: The text, such as a command or a gdb script.
+        secret_bearing: The names whose value is masked as a sensitive one's is.
+
+    Returns:
+        The text with each such value replaced. One that starts with a
+        placeholder stays: a mask has read it, and the words after it may be the
+        next ones of a list. After any other name the text is read on, since a
+        line may hold the next setting.
+    """
+    shown, end = [], 0
+    for match in _GDB_ENVIRONMENT.finditer(text):
+        name, start = match["name"], match.start()
+        taken_in = TAKEN_IN_PLACEHOLDER if name in secret_bearing else None
+        placeholder = sensitive_placeholder(name) or taken_in
+        if start < end or placeholder is None:
+            continue
+        # Before the value is matched, which may take the whole line each time
+        if WHOLE_PLACEHOLDER.match(text, match.end()):
+            continue
+        opened = next((how for how in _GDB_VALUES if match[how] is not None), None)
+        value = _GDB_VALUES.get(opened, _GDB_LINE).match(text, match.end())
+        if value is None:
+            continue
+        # No blank before the equals sign, where the patterns would read on
+        shown += [text[end:start], match["said"], match["equals"] or " "]
+        shown.append(placeholder)
+        end = value.end()
+    return "".join(shown) + text[end:]
+
+
+# The scheme and the word after it in an HTTP header or a dict of headers
+_BEARER = re.compile(
+    r"""(?P<said>authorization["']?\s*[:=]\s*["']?(?:bearer|basic)\s+)[^\s"']+""",
+    re.IGNORECASE,
+)
+
+# curl's -u or --user with a user name and a password. A // after the colon is an
+# address. The second branch reads over a word without a password, so that it is
+# read only once, and stops at an option that ends it.
+_USER_NAMED = r"(?<![\w-])(?:-u|--user)(?:=|\s+)"
+_PASSWORD = _up_to_the_quote(r"""[^\s"']+""")
+_USER_OPTION = re.compile(
+    rf"""(?P<said>{_USER_NAMED}{_OPENS}?(?P<user>[^\s:"']+):)(?!//)"""
+    rf"""(?P<password>{_PASSWORD})"""
+    rf"""|{_USER_NAMED}(?:(?!(?:-u|--user)(?:\s|=\\?["']))[^\s:"'])+"""
+)
+_DATE_FIELD = re.compile(r"%[A-Za-z]")
+_VARIABLE = re.compile(r"\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\})", re.ASCII)
+
+
+def _mask_user_options(text: str) -> str:
+    """Mask the password of each ``-u user:password``.
+
+    The numbers of a user and a group, as in ``-u 1000:1000``, stay, and so do
+    the format of a date, as in ``date -u +%H:%M`` or ``date -u +T%H:%M``, and a
+    password that is a variable, which shows by its name.
+    """
+
+    def masked(match: re.Match) -> str:
+        user, password = match["user"], match["password"]
+        if password is None or user.startswith("+%"):
+            return match[0]
+        if user.startswith("+") and "%" in user and _DATE_FIELD.search(password):
+            return match[0]
+        numbers = user.isdigit() and password.isdigit()
+        literal = match["single"] or match["nested"]
+        by_name = not literal and _VARIABLE.fullmatch(password)
+        return match[0] if numbers or by_name else match["said"] + "<MASKED>"
+
+    return _USER_OPTION.sub(masked, text)
+
+
 # The patterns for the text of a configuration.
 CONFIGURATION_PATTERNS = _secret_patterns(_WORD, configuration=True)
 
@@ -460,6 +740,9 @@ _PROGRAM_AND_ARGUMENTS = (
     ("executable", "arguments"),
     ("command_binary", "command_args"),
 )
+
+# What a processed command holds of its own text in parts, beside its program
+_PARTS_OF_A_COMMAND = ("arguments", "redirections", "comment_text")
 
 
 def masked_command_text(value: Any, *, configuration: bool = False) -> str:
@@ -489,9 +772,12 @@ def masked_commands(value: Any, *, configuration: bool = False) -> Any:
     dict, list or tuple is also read joined by spaces, and is shown that way
     when only the joined text matches a pattern. The arguments of a program are
     read after its name in the same way, so the argument of ``set-password`` is
-    masked. Sets and models are not read joined. The patterns also mask the
-    word after a bare word that ends in key, token, password or secret, even
-    when it is no secret; only a name that ends in ``.key`` is a file's.
+    masked. The parts that a processed command holds beside its text, such as its
+    arguments, are not shown when the mask changes that text: a value with blanks
+    has no quotes there that tell its end. Sets and models are not read joined.
+    The patterns also mask the word after a bare word that ends in key, token,
+    password or secret, even when it is no secret; only a name that ends in
+    ``.key`` is a file's.
     In a configuration, whose descriptions and lists of words are ordinary text,
     the word ``key`` alone names a value only in ``key=X`` and ``key: X``.
 
@@ -528,6 +814,9 @@ def _mask_texts(value: Any, patterns: Sequence[Tuple[str, str]]) -> Any:
                 masked[arguments] = _mask_arguments(
                     value[program], masked[arguments], patterns
                 )
+        command = value.get("command")
+        if isinstance(command, str) and masked["command"] != command:
+            _hide_the_parts(value, masked)
         return masked
     if isinstance(value, (list, tuple)):
         items = [_mask_texts(item, patterns) for item in value]
@@ -540,6 +829,23 @@ def _mask_texts(value: Any, patterns: Sequence[Tuple[str, str]]) -> Any:
     text = value if isinstance(value, str) else repr(value)
     masked_text = CommandSummarizer._mask_sensitive(text, patterns)
     return value if masked_text == text else masked_text
+
+
+def _hide_the_parts(command: Dict[Any, Any], masked: Dict[Any, Any]) -> None:
+    """Replace the parts of a command whose text hides a secret.
+
+    Args:
+        command: The command, a dict with its text and the parts of it.
+        masked: The masked copy of that dict, which is changed.
+    """
+    for holder in (masked, masked.get("metadata")):
+        if isinstance(holder, dict):
+            holder.update(
+                {part: "<MASKED>" for part in _PARTS_OF_A_COMMAND if holder.get(part)}
+            )
+    # The program itself may be a variable with its value
+    if masked.get("executable") != command.get("executable"):
+        masked["executable"] = "<MASKED>"
 
 
 def _mask_arguments(
@@ -571,7 +877,7 @@ _PLACED = re.compile(rf"((?<![\w.-])[\w.-]+={WHOLE_PLACEHOLDER.pattern})")
 # The patterns for a line that holds one. They leave a value that is a
 # placeholder, and hide one that holds it further on, as in --password a_token=X.
 AROUND_PLACEHOLDERS = _secret_patterns(
-    rf"""(?!(?-i:['"]?{WHOLE_PLACEHOLDER.pattern}))[^\s]+"""
+    rf"""(?!(?-i:['"]?{WHOLE_PLACEHOLDER.pattern})){_VALUE}"""
 )
 
 # The variable that a printf -v writes
@@ -601,7 +907,10 @@ def masked_output(
     """
     lines = []
     assignments_masked = mask_assignments(
-        text, command=command, secret_bearing=secret_bearing
+        # Before the assignments: gdb takes a value with blanks without quotes
+        _mask_gdb_environment(text, secret_bearing),
+        command=command,
+        secret_bearing=secret_bearing,
     )
     for line in assignments_masked.split("\n"):
         if "=<" in line:

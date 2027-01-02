@@ -89,7 +89,7 @@ def declared_build_args(build_file: str) -> Set[str]:
             lines, and one ``ARG`` can declare several names.
 
     Returns:
-        The names, as written: Docker tells upper from lower case in them.
+        Set[str]: The names, as written: Docker tells upper from lower case in them.
     """
     text = re.sub(r"^[ \t]*#.*\n?", "", build_file, flags=re.MULTILINE)
     text = re.sub(r"\\[ \t]*\r?\n", " ", text)

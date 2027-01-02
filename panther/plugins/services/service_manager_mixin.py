@@ -3,7 +3,7 @@
 import copy
 import logging
 import os
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
 
 from panther.config.core.utils.sensitive_keys import (
     environment_dump_command,
@@ -17,6 +17,9 @@ from panther.core.command_processor.utils.shell_utils import combine_shell_const
 from panther.core.utils.config_summarizer import log_omega_config_summary
 from panther.core.utils.logging_mixin import LoggerMixin
 from panther.plugins.services.service_manager_utils import ServiceManagerUtilities
+
+if TYPE_CHECKING:
+    from panther.core.observer.management.event_manager import EventManager
 
 RUN_CMD_SCHEMA = {
     "pre_compile_cmds": list,
@@ -34,7 +37,11 @@ RUN_CMD_SCHEMA = {
 }
 
 
-def validate_structure(data, schema, path="root"):
+def validate_structure(
+    data: Any,
+    schema: Union[type, Tuple[type, ...], list, Dict[str, Any]],
+    path: str = "root",
+):
     """Recursively validates a dictionary or list structure against a schema.
 
     Args:
@@ -71,7 +78,9 @@ def validate_structure(data, schema, path="root"):
         )
 
 
-def validate_cmd(func):
+def validate_cmd(
+    func: Callable[..., Dict[str, Any]],
+) -> Callable[..., Dict[str, Any]]:
     """Decorator to validate command structure against the RUN_CMD_SCHEMA.
 
     The check and each command key are logged at DEBUG, the commands masked by
@@ -198,7 +207,7 @@ class ServiceManagerMixin(LoggerMixin):
         service_type: str,
         protocol: Any,
         implementation_name: str,
-        event_manager=None,
+        event_manager: Optional["EventManager"] = None,
     ) -> None:
         """Perform standardized service manager initialization.
 
@@ -569,8 +578,8 @@ class ServiceManagerMixin(LoggerMixin):
         placeholder, which starts nothing.
 
         Returns:
-            The run command dict: working_dir, command_binary, command_args,
-            timeout and environment.
+            Dict[str, Any]: The run command, with the keys working_dir, command_binary,
+            command_args, timeout and environment.
         """
         binary_path = getattr(self, "_get_binary_path", None)
         if callable(binary_path):

@@ -1,9 +1,14 @@
 """Background health monitoring of the services of a Docker Compose environment."""
 
 import time
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional
 
 from ..base_environment_monitor import BaseEnvironmentMonitor, ServiceHealthState
+
+if TYPE_CHECKING:
+    from panther.config.core.models.environment import EnvironmentConfig
+
+    from .docker_compose import DockerComposeEnvironment
 
 
 class BackgroundServiceMonitor(BaseEnvironmentMonitor):
@@ -29,7 +34,13 @@ class BackgroundServiceMonitor(BaseEnvironmentMonitor):
     HEALTH_LOCK_TIMEOUT_SECONDS = 5.0
     PLANNED_EXIT_CODES = (0, 124)
 
-    def __init__(self, docker_compose_env, services, config, testers=()):
+    def __init__(
+        self,
+        docker_compose_env: "DockerComposeEnvironment",
+        services: List[str],
+        config: "EnvironmentConfig",
+        testers: Iterable[str] = (),
+    ):
         """Set up the monitor; monitoring starts with ``start_monitoring``.
 
         Args:

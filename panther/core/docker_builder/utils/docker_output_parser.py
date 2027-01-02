@@ -4,7 +4,8 @@
 import re
 from collections import deque
 from datetime import datetime
-from typing import Deque, Dict, List, Optional, Set, Tuple
+from pathlib import Path
+from typing import Deque, Dict, List, Optional, Set, TextIO, Tuple
 
 from panther.core.exceptions.fast_fail import DockerBuildException
 from panther.core.utils.logging_mixin import LoggerMixin
@@ -557,7 +558,12 @@ class DockerOutputParser(LoggerMixin):
             self.logger.trace("%s: %s", task_name, message)
 
     def log_and_raise_build_exception(
-        self, impl_name, dockerfile_path, image_tag, e, log_f
+        self,
+        impl_name: str,
+        dockerfile_path: Path,
+        image_tag: str,
+        e: Exception,
+        log_f: Optional[TextIO],
     ):
         """Relay a failed build's output, then raise DockerBuildException.
 

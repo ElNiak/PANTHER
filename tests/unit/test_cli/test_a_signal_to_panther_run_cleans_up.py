@@ -516,7 +516,7 @@ def test_a_kill_during_the_commands_last_line_changes_nothing(panther_run):
 
 
 @pytest.mark.parametrize(
-    "signum, status", [(TERM, 143), (HUP, 129)], ids=["TERM", "HUP"]
+    "signum, status", [(INT, 130), (TERM, 143), (HUP, 129)], ids=["INT", "TERM", "HUP"]
 )
 def test_a_signal_during_an_image_build_kills_the_build(
     panther_run, tmp_path, signum, status

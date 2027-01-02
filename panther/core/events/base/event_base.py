@@ -217,8 +217,8 @@ class BaseEvent(ABC):
         """Convert event to dictionary representation.
 
         Returns:
-            Dict with keys: ``id``, ``name``, ``type``, ``entity_type``,
-            ``entity_id``, ``timestamp`` (ISO format), ``data``.
+            Dict[str, Any]: The event's ``id``, ``name``, ``type``, ``entity_type``,
+            ``entity_id``, ``timestamp`` (ISO format) and ``data``.
         """
         return {
             "id": self.id,

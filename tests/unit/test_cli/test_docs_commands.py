@@ -423,14 +423,16 @@ _CONVERTER_STAND_IN = (
 )
 
 _IVY_SOURCE_TEXT = "#lang ivy1.7\n# a model\n"
+# The page of that source: what the stand-in makes of the prepared copy, kept
+# out of the search.
+_IVY_PAGE_TEXT = "---\nsearch:\n  exclude: true\n---\n\nconverted: #lang\n# a model\n"
 
 
 def _ivy_project(root: Path, name: str, beside: str | None = None) -> Path:
     """Write a project whose panther_ivy checkout holds one .ivy source.
 
-    The checkout also holds a stand-in for the converter, as an ``ivy``
-    package, and the project an existing coverage report, so the build skips
-    its coverage step.
+    The checkout also holds a stand-in for the converter, and the project an
+    existing coverage report, so the build skips its coverage step.
 
     Args:
         root: The empty project directory.
@@ -444,7 +446,6 @@ def _ivy_project(root: Path, name: str, beside: str | None = None) -> Path:
     (root / "pyproject.toml").write_text("[project]\nname = 'panther-net'\n")
     ivy_tree = root / _IVY_TREE
     (ivy_tree / "ivy").mkdir(parents=True)
-    (ivy_tree / "ivy" / "__init__.py").write_text("")
     (ivy_tree / "ivy" / "ivy_to_md.py").write_text(_CONVERTER_STAND_IN)
     source = ivy_tree / "proto" / name
     source.parent.mkdir()
@@ -463,17 +464,17 @@ def _is_conversion(cmd) -> bool:
         cmd: A command the build hands to ``run_command``.
 
     Returns:
-        True for a ``python -c`` command whose code imports the converter.
+        True for a ``python -c`` command whose code runs the converter.
     """
-    return len(cmd) > 2 and cmd[1] == "-c" and "ivy.ivy_to_md" in cmd[2]
+    return len(cmd) > 2 and cmd[1] == "-c" and "ivy_to_md" in cmd[2]
 
 
 def _converter_in_a_child(root: Path, calls: list):
     """Return a ``run_command`` that runs each conversion in a real child.
 
-    The child imports the stand-in converter from the project's panther_ivy
-    checkout and writes no bytecode there; every other command is skipped as
-    a success.
+    The child gets no import path to the project's panther_ivy checkout, as in
+    an environment where ivy is not installed; every other command is skipped
+    as a success.
 
     Args:
         root: The project directory.
@@ -483,8 +484,7 @@ def _converter_in_a_child(root: Path, calls: list):
         A stand-in for ``run_command``, taking ``(cmd, cwd=None)``.
     """
     env = {k: v for k, v in os.environ.items() if k != WEB_RELOAD_CHILD_ENV}
-    env["PYTHONPATH"] = str(root / _IVY_TREE)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env.pop("PYTHONPATH", None)
 
     def run_command(cmd, cwd=None):
         if not _is_conversion(cmd):
@@ -518,8 +518,41 @@ def test_docs_build_hands_the_ivy_converter_a_path_holding_a_quote(
     assert "o'clock" not in calls[0][2]
     assert Path(calls[0][-1]).name == "o'clock.ivy"
     page = root / build_paths.GENERATED_DOCS_DIR / _IVY_TREE / "proto" / "o'clock.md"
-    assert page.read_text() == "converted: " + _IVY_SOURCE_TEXT
+    assert page.read_text() == _IVY_PAGE_TEXT
     assert [w for w in warnings if "o'clock" in w] == []
+
+
+def test_docs_build_converts_ivy_files_without_installing_panther_ivy(
+    tmp_path, monkeypatch
+):
+    """The converter is run from the checkout, and pip is not asked for panther_ivy.
+
+    Its package compiles a C library while it is installed. Where that fails,
+    every page would otherwise stay as it was stored, or be missing.
+    """
+    root = tmp_path / "project"
+    root.mkdir()
+    _ivy_project(root, "a.ivy", beside="stored page\n")
+    conversions, others, warnings = [], [], []
+    convert = _converter_in_a_child(root, conversions)
+
+    def run_command(cmd, cwd=None):
+        if not _is_conversion(cmd):
+            others.append(" ".join(map(str, cmd)))
+        return convert(cmd, cwd=cwd)
+
+    monkeypatch.setattr(docs, "run_command", run_command)
+    monkeypatch.setattr(docs, "warning_message", warnings.append)
+    monkeypatch.chdir(root)
+
+    result = CliRunner().invoke(cli, ["docs", "build"])
+
+    assert result.exit_code == 0, result.output
+    assert len(conversions) == 1, conversions
+    assert [c for c in others if "panther_ivy" in c] == []
+    page = root / build_paths.GENERATED_DOCS_DIR / _IVY_TREE / "proto" / "a.md"
+    assert page.read_text() == _IVY_PAGE_TEXT
+    assert [w for w in warnings if "a.ivy" in w] == []
 
 
 def test_docs_build_converts_a_copy_and_leaves_the_panther_ivy_checkout_as_it_was(
@@ -551,7 +584,7 @@ def test_docs_build_converts_a_copy_and_leaves_the_panther_ivy_checkout_as_it_wa
     assert copy.name == "quic.ivy"
     assert not copy.is_relative_to(root.resolve())
     page = root / build_paths.GENERATED_DOCS_DIR / _IVY_TREE / "proto" / "quic.md"
-    assert page.read_text() == "converted: " + _IVY_SOURCE_TEXT
+    assert page.read_text() == _IVY_PAGE_TEXT
     assert [w for w in warnings if "quic" in w] == []
 
 
@@ -646,7 +679,169 @@ def test_docs_build_names_an_ivy_path_it_could_not_copy(tmp_path, monkeypatch):
     )
     assert named[0].endswith("; it has no page in the documentation")
     page = root / build_paths.GENERATED_DOCS_DIR / _IVY_TREE / "proto" / "a.md"
-    assert page.read_text() == "converted: " + _IVY_SOURCE_TEXT
+    assert page.read_text() == _IVY_PAGE_TEXT
+
+
+def test_docs_build_publishes_no_page_for_an_ivy_file_without_content(
+    tmp_path, monkeypatch
+):
+    """A source with its first line only has no page, not even one stored beside it."""
+    root = tmp_path / "project"
+    root.mkdir()
+    source = _ivy_project(root, "a.ivy", beside="stored page\n")
+    source.write_text("#lang ivy1.7\n")
+    calls, warnings = [], []
+    monkeypatch.setattr(docs, "run_command", _converter_in_a_child(root, calls))
+    monkeypatch.setattr(docs, "warning_message", warnings.append)
+    monkeypatch.chdir(root)
+
+    result = CliRunner().invoke(cli, ["docs", "build"])
+
+    page = root / build_paths.GENERATED_DOCS_DIR / _IVY_TREE / "proto" / "a.md"
+    assert result.exit_code == 0, result.output
+    assert calls == []
+    assert not page.exists()
+    assert [w for w in warnings if "a.ivy" in w] == []
+
+
+def test_docs_build_publishes_no_file_for_a_coding_agent(tmp_path, monkeypatch):
+    """CLAUDE.md and PROJECT.md of the Ivy tester are no pages; its README is one."""
+    root = tmp_path / "project"
+    root.mkdir()
+    source = _ivy_project(root, "a.ivy")
+    for name in ("CLAUDE.md", "PROJECT.md", "README.md"):
+        (source.parent / name).write_text("# Text\n")
+    monkeypatch.setattr(docs, "run_command", lambda cmd, cwd=None: 0)
+    monkeypatch.chdir(root)
+
+    result = CliRunner().invoke(cli, ["docs", "build"])
+
+    pages = root / build_paths.GENERATED_DOCS_DIR / _IVY_TREE / "proto"
+    assert result.exit_code == 0, result.output
+    assert (pages / "README.md").exists()
+    assert not (pages / "CLAUDE.md").exists()
+    assert not (pages / "PROJECT.md").exists()
+
+
+def test_docs_build_leaves_out_the_stored_page_of_a_deleted_ivy_model(
+    tmp_path, monkeypatch
+):
+    """Only a page that opens with code goes, only without a source, and by name."""
+    root = tmp_path / "project"
+    root.mkdir()
+    source = _ivy_project(root, "a.ivy")
+    models = root / _IVY_TREE / "protocol-testing" / "quic_tests"
+    models.mkdir(parents=True)
+    source.rename(models / "a.ivy")
+    code = "\n```\ninclude order\n```\n"
+    (models / "a.md").write_text(code)
+    (models / "gone_test.md").write_text(code)
+    (models / "hand_test.md").write_text(f"How to run it:\n{code}")
+    (source.parent / "hand.md").write_text(code)
+    monkeypatch.setattr(docs, "run_command", lambda cmd, cwd=None: 0)
+    monkeypatch.chdir(root)
+
+    result = CliRunner().invoke(cli, ["docs", "build"])
+
+    pages = root / build_paths.GENERATED_DOCS_DIR / _IVY_TREE
+    assert result.exit_code == 0, result.output
+    assert sorted(p.relative_to(pages).as_posix() for p in pages.rglob("*.md")) == [
+        "proto/hand.md",
+        "protocol-testing/quic_tests/a.md",
+        "protocol-testing/quic_tests/hand_test.md",
+    ]
+    named = [x for x in result.output.splitlines() if x.startswith("Leaving out ")]
+    assert len(named) == 1, named
+    assert (
+        str(_IVY_TREE / "protocol-testing" / "quic_tests" / "gone_test.md") in named[0]
+    )
+
+
+def test_docs_build_raises_only_the_copy_of_the_installation_guide_in_the_search(
+    tmp_path, monkeypatch
+):
+    """GitHub would show the setting above the guide, so the source has none."""
+    (tmp_path / "pyproject.toml").write_text("[project]\nname = 'panther-net'\n")
+    (tmp_path / "htmlcov").mkdir()
+    (tmp_path / "htmlcov" / "index.html").write_text("<html>report</html>\n")
+    for name in ("INSTALL.md", "QUICK_START.md"):
+        (tmp_path / name).write_text("# Guide\n")
+    monkeypatch.setattr(docs, "run_command", lambda cmd, cwd=None: 0)
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(cli, ["docs", "build"])
+
+    pages = tmp_path / build_paths.GENERATED_DOCS_DIR
+    assert result.exit_code == 0, result.output
+    assert (pages / "INSTALL.md").read_text() == (
+        "---\nsearch:\n  boost: 2\n---\n\n# Guide\n"
+    )
+    assert (pages / "QUICK_START.md").read_text() == "# Guide\n"
+    assert (tmp_path / "INSTALL.md").read_text() == "# Guide\n"
+
+
+def test_docs_build_names_only_the_copy_of_the_ivy_manual(tmp_path, monkeypatch):
+    """Its source is called "Home", as the first page of the whole site is."""
+    (tmp_path / "pyproject.toml").write_text("[project]\nname = 'panther-net'\n")
+    (tmp_path / "htmlcov").mkdir()
+    (tmp_path / "htmlcov" / "index.html").write_text("<html>report</html>\n")
+    text = "---\nlayout: page\ntitle: Home\n---\nText\n\ntitle: Home\n"
+    manual, other = (_IVY_TREE / "doc" / name for name in ("index.md", "other.md"))
+    (tmp_path / manual).parent.mkdir(parents=True)
+    for page in (manual, other):
+        (tmp_path / page).write_text(text)
+    monkeypatch.setattr(docs, "run_command", lambda cmd, cwd=None: 0)
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(cli, ["docs", "build"])
+
+    pages = tmp_path / build_paths.GENERATED_DOCS_DIR
+    assert result.exit_code == 0, result.output
+    assert (pages / manual).read_text() == text.replace("Home", "Ivy Manual", 1)
+    assert (pages / other).read_text() == text
+    assert (tmp_path / manual).read_text() == text
+
+
+def test_docs_build_keeps_the_links_and_pictures_of_the_ivy_manual(
+    tmp_path, monkeypatch
+):
+    """Pictures are copied, and links lead to the pages the site really has.
+
+    The manual is written for a website where each page is .html. A page that
+    offers its own .ivy source gets that file, not a link to itself.
+    """
+    root = tmp_path / "project"
+    root.mkdir()
+    source = _ivy_project(root, "a.ivy")
+    source.write_text("#lang ivy1.7\n# The source is [here](a.ivy), see [b](b.html)\n")
+    (source.parent / "pics").mkdir()
+    for name in ("one.png", "two.png", "unused.png"):
+        (source.parent / "pics" / name).write_bytes(b"\x89PNG")
+    (source.parent / "b.md").write_text(
+        "![one](pics/one.png) ![gone](pics/gone.png)\n\n"
+        '<p><img src="pics/two.png" alt="two" /></p>\n\n'
+        "[a](a.html#top) [a](a.ivy) [lost](lost.html) [web](https://x.org/y.html)\n"
+    )
+    monkeypatch.setattr(docs, "run_command", _converter_in_a_child(root, []))
+    monkeypatch.chdir(root)
+
+    result = CliRunner().invoke(cli, ["docs", "build"])
+
+    published = root / build_paths.GENERATED_DOCS_DIR / _IVY_TREE / "proto"
+    assert result.exit_code == 0, result.output
+    assert sorted(p.name for p in (published / "pics").iterdir()) == [
+        "one.png",
+        "two.png",
+    ]
+    assert (published / "b.md").read_text().splitlines() == [
+        "![one](pics/one.png) gone",
+        "",
+        '<p><img src="pics/two.png" alt="two" /></p>',
+        "",
+        "[a](a.md#top) [a](a.md) lost [web](https://x.org/y.html)",
+    ]
+    assert "[here](a.ivy), see [b](b.md)" in (published / "a.md").read_text()
+    assert (published / "a.ivy").read_bytes() == source.read_bytes()
 
 
 def test_read_md_as_utf8_reads_utf8_before_cp1252(tmp_path):

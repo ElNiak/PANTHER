@@ -374,9 +374,9 @@ class MetricsCollector(LoggerMixin):
         makes a thread of its own, which this stop neither ends nor waits for.
 
         Returns:
-            The rest of the stop: it waits for the thread, at most the
-            collection interval plus one second, and logs that collection
-            stopped. When none was running, it only says so at DEBUG.
+            Callable[[], None]: The rest of the stop: it waits for the thread, at most
+            the collection interval plus one second, and logs that collection stopped.
+            When none was running, it only says so at DEBUG.
         """
         with self._collection_lock:
             was_running = self.collection_running
@@ -1176,7 +1176,7 @@ class MetricsCollector(LoggerMixin):
         test_case: Optional[str] = None,
         component: Optional[str] = None,
         labels: Optional[Dict[str, str]] = None,
-    ):
+    ) -> "TimingContextManager":
         """Start a timing operation. Alias for start_timer for backward compatibility.
 
         Args:

@@ -231,8 +231,11 @@ class DockerComposeLifecycleManager:
         return all_env_vars
 
     def collect_service_environment_variables(
-        self, raw_env_vars, service, service_name
-    ):
+        self,
+        raw_env_vars: Dict[str, str],
+        service: IServiceManager,
+        service_name: str,
+    ) -> Dict[str, str]:
         """Add one service's environment variables to ``raw_env_vars``.
 
         The variables are those of the service's ``environments``. A service
@@ -531,7 +534,7 @@ class DockerComposeLifecycleManager:
             self.logger.error(f"Error launching Docker Compose services: {e}")
             raise
 
-    def launch_docker_compose(self, compose_args, env_vars):
+    def launch_docker_compose(self, compose_args: List[str], env_vars: Dict[str, str]):
         """Run the Docker Compose command, logging to the output directory.
 
         Args:
@@ -757,11 +760,10 @@ class DockerComposeLifecycleManager:
         """Return the shell command that removes what a failed teardown left.
 
         Returns:
-            The teardown's own two ``docker compose down``, quoted for a shell:
-            the second runs when the first fails, as it does when Docker Compose
-            cannot read the file without the services' variables. They reach
-            this project's resources only, not a container of another run that
-            has a service's name.
+            str: The teardown's own two ``docker compose down``, quoted for a shell: the
+            second runs when the first fails, as it does when Docker Compose cannot read
+            the file without the services' variables. They reach this project's
+            resources only, not a container of another run that has a service's name.
         """
         by_name = [f"{k}={v}" for k, v in self._down_by_name_variables().items()]
         return " || ".join(

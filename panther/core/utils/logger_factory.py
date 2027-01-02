@@ -2217,7 +2217,7 @@ def level_number(name: str, default: Optional[int] = None) -> int:
             is None, such a name raises.
 
     Returns:
-        The level's number: 5 for TRACE, 10 for DEBUG, 20 for INFO and so on.
+        int: The level's number: 5 for TRACE, 10 for DEBUG, 20 for INFO and so on.
 
     Raises:
         ValueError: If ``name`` is not a level name and ``default`` is None.

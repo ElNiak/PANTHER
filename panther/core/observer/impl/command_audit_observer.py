@@ -8,7 +8,9 @@ each configuration file rendered.
 
 import json
 import logging
+import os
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -241,7 +243,8 @@ class CommandAuditObserver(ITypedObserver):
             }
             text = json.dumps(audit_data, indent=2, default=str)
 
-            with open(self.audit_file, "w") as f:
+            # The commands are in clear text, so the file is the user's alone
+            with open(self.audit_file, "w", opener=partial(os.open, mode=0o600)) as f:
                 f.write(text)
 
             self.logger.debug("Audit trail saved to %s", self.audit_file)

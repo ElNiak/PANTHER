@@ -23,9 +23,11 @@ its kill sends no group kill. A build that fails before its first line is read
 (a thread that cannot be made or started, an interrupt while the threads
 start, the parser's start), or whose relay stops early, is killed (on the main
 thread its process group with it, by SIGKILL), and fails with its own error
-or interrupt; once the command was waited for, its group is not signalled
-while another process holds its process id, one PANTHER may not signal
-included. A build that cannot start leaves the previous build log as it was.
+or interrupt. A build whose kill is refused at the timeout ends with the
+timeout once its command has ended. Once the command was waited for, its group
+is not signalled while another process holds its process id, one PANTHER may
+not signal included. A build that cannot start leaves the previous build log
+as it was.
 A build log that cannot be opened, written or closed, or a context restore
 after the build that times out or fails, is logged at WARNING and leaves the
 build's outcome and its console output as they were. Output the build or the
@@ -68,6 +70,10 @@ OS_KILLPG = "panther.core.docker_builder.docker_builder.os.killpg"
 # hands any process id but a fake build's to the real one.
 OS_KILL = "panther.core.docker_builder.docker_builder.os.kill"
 REAL_OS_KILL = os.kill
+REAL_POPEN = subprocess.Popen
+BUILD_TIMEOUT = (
+    "panther.core.docker_builder.docker_builder.BUILDX_BUILD_TIMEOUT_SECONDS"
+)
 # How long a fake build's pipe or process waits for the test or the build, at
 # most, so a wrong build cannot hang the suite.
 FAKE_WAIT_SECONDS = 5
@@ -391,13 +397,16 @@ class FakeDockerCli:
     def kill(self, pid, sig):
         """Answer ``os.kill`` for a fake build's process id; pass any other on.
 
-        A fake build's id is held until the build was waited for, and after
-        that only when another process got it; when that process is another
-        user's, the signal is refused, as ``os.kill`` refuses it.
+        SIGKILL ends a fake build that was not yet waited for. A fake build's
+        id is held until the build was waited for, and after that only when
+        another process got it; when that process is another user's, the
+        signal is refused, as ``os.kill`` refuses it.
         """
         for process in self.processes:
             if process.pid == pid:
                 if process.returncode is None:
+                    if sig == signal.SIGKILL:
+                        process.kill()
                     return
                 if process.id_reused == ANOTHER_USER:
                     raise PermissionError(1, "Operation not permitted")
@@ -1398,18 +1407,20 @@ def _output_lines_in(value, lines, depth=1):
     return 0
 
 
-def _holds_a_queue(value):
-    """Return whether an object has a queue among its attributes.
+def _queues_of(value):
+    """Return the queues among an object's attributes.
 
     Args:
         value: A frame's local.
 
     Returns:
-        True for an object with an attribute that is a ``queue.Queue``.
+        Each attribute that is a ``queue.SimpleQueue``.
     """
-    return hasattr(value, "__dict__") and any(
-        isinstance(attribute, queue.Queue) for attribute in vars(value).values()
-    )
+    return [
+        attribute
+        for attribute in getattr(value, "__dict__", {}).values()
+        if isinstance(attribute, queue.SimpleQueue)
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1458,8 +1469,11 @@ def test_a_failed_builds_exception_keeps_no_parsed_output_list(
 
     values = list(_traceback_locals(raised.value))
     if outcome in ("early stop", "killed before its first line"):
-        # The walk reaches the build, which reads its output through a queue
-        assert any(_holds_a_queue(value) for value in values)
+        # The walk reaches the build, which reads its output through a queue;
+        # that queue does not show its items, so it has to be empty
+        queues = [found for value in values for found in _queues_of(value)]
+        assert queues
+        assert all(found.empty() for found in queues)
     else:
         # The walk reaches the build's own frame: it keeps the build's result
         assert any(
@@ -1467,7 +1481,7 @@ def test_a_failed_builds_exception_keeps_no_parsed_output_list(
             and lines[-1] in (value.stdout or "")
             for value in values
         )
-    # Two levels down: an object's queue keeps its items in an attribute
+    # Two levels down: an object's attribute can keep the lines in one of its own
     kept = max(_output_lines_in(value, lines, depth=2) for value in values)
     if outcome == "killed before its first line":
         # The readers read every line before the build was given up
@@ -1913,6 +1927,74 @@ def test_a_refused_group_kill_still_kills_the_build(build_with, tmp_path, monkey
     [process] = cli.processes
     assert process.killed.is_set()
     assert str(_first_cause(raised.value)) == message
+
+
+class _CliWhoseKillsAreRefused(FakeDockerCli):
+    """A command line whose Buildx build is a real command that no kill reaches.
+
+    The kill of a command that runs as another user is refused so.
+
+    Args:
+        buildx_version: What ``docker buildx version`` prints.
+        script: The shell script that runs as the build.
+    """
+
+    def __init__(self, buildx_version, script):
+        """Store the script."""
+        super().__init__(buildx_version)
+        self.script = script
+
+    def popen(self, cmd, *args, **kwargs):
+        """Start the script in the build's place."""
+        self.calls.append((list(cmd), kwargs))
+        return REAL_POPEN(["sh", "-c", self.script], *args, **kwargs)
+
+    def killpg(self, pgid, sig):
+        """Refuse the group kill."""
+        raise PermissionError(1, "Operation not permitted")
+
+    def kill(self, pid, sig):
+        """Refuse every signal; signal 0 only asks for the process."""
+        if sig == 0:
+            return REAL_OS_KILL(pid, sig)
+        raise PermissionError(1, "Operation not permitted")
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+@pytest.mark.parametrize(
+    "script",
+    ["echo started; sleep 1", "sleep 30 & echo $! > sleeper; echo started; sleep 1"],
+    ids=["its pipes end with it", "another process holds its pipes"],
+)
+def test_a_build_whose_kill_is_refused_at_the_timeout_still_times_out(
+    build_with, tmp_path, monkeypatch, script
+):
+    """A refused kill ends the watchdog, and the build ends with the timeout.
+
+    The build then ends once the command has ended by itself, also when a
+    process it started still holds its pipes. It runs on another thread, so a
+    wait without an end fails the test in place of hanging it.
+    """
+    monkeypatch.setattr(BUILD_TIMEOUT, 0.2)
+    cli = _CliWhoseKillsAreRefused(NEW_BUILDX, script)
+    raised = []
+
+    def build():
+        try:
+            build_with(cli)
+        except BaseException as error:
+            raised.append(error)
+
+    building = threading.Thread(target=build, daemon=True)
+    building.start()
+    building.join(3 * FAKE_WAIT_SECONDS)
+    if "sleeper" in script:
+        REAL_OS_KILL(int((tmp_path / "sleeper").read_text()), signal.SIGKILL)
+
+    assert not building.is_alive()
+    [error] = raised
+    assert "Buildx build timeout" in str(error)
+    assert any("started" in message for _, message in build_with.records())
 
 
 def test_an_early_stopped_build_kills_its_process_group_once(

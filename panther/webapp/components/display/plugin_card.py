@@ -10,9 +10,12 @@ callback that typically opens a ``plugin_detail_panel`` with exhaustive
 information about the selected plugin.
 """
 
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from nicegui import ui
+
+if TYPE_CHECKING:
+    from panther.plugins.core.structures.plugin_metadata import PluginMetadata
 
 PLUGIN_STATUS_COLORS: dict[str, str] = {
     "discovered": "blue-grey",
@@ -24,7 +27,7 @@ PLUGIN_STATUS_COLORS: dict[str, str] = {
 }
 
 
-def plugin_card(plugin, on_click: Callable) -> ui.card:
+def plugin_card(plugin: "PluginMetadata", on_click: Callable) -> ui.card:
     """Render a compact plugin card with key metadata.
 
     The card layout contains four rows:

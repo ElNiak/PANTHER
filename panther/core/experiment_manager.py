@@ -1370,7 +1370,8 @@ class ExperimentManager(
             SystemExit: When a SIGTERM or SIGHUP stops ``panther run``, with
                 128 plus the signal's number, or on any other exit request
                 (propagated)
-            Critical exceptions: On fast-fail conditions (DockerComposeException, etc.)
+            DockerComposeException: On a fast-fail condition; other critical
+                exceptions stop the run in the same way
 
         Events Emitted:
             - experiment.execution_started: Before test loop begins
@@ -2010,7 +2011,7 @@ class ExperimentManager(
                 error_message="No test ran", error_type="NoTestRan", summary=summary
             )
 
-    def record_failed_test(self, test_case, test_error):
+    def record_failed_test(self, test_case: ITestCase, test_error: Exception):
         """Log a failed test's status line, when progress.show_test_status is set.
 
         The line names the test and the first 50 characters of the error's

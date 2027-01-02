@@ -33,6 +33,7 @@ writes such an integer.  No page calls these routes.
 
 import logging
 import math
+from typing import Any
 
 from fastapi import APIRouter, HTTPException
 
@@ -139,32 +140,34 @@ def _load_listed_config(filename: str) -> dict:
     return config
 
 
-@router.get("/configs")
-async def list_config_files():
+# response_model=None: FastAPI would otherwise check and convert each answer
+# against the return annotation.
+@router.get("/configs", response_model=None)
+async def list_config_files() -> dict[str, list[str]]:
     """List the config files in ``experiment-config/base``.
 
     Returns:
-        ``{"files": [...]}``, their bare file names.
+        dict[str, list[str]]: The bare file names, under ``"files"``.
     """
     return {"files": [entry["name"] for entry in ConfigService().list_configs()]}
 
 
-@router.get("/config/{filename}")
-async def get_config_graph(filename: str):
+@router.get("/config/{filename}", response_model=None)
+async def get_config_graph(filename: str) -> dict[str, Any]:
     """Get the topology graph of a listed config file.
 
     Args:
         filename: Name of the config file to load
 
     Returns:
-        The ``parse_config_to_graph`` structure: one graph per test and the
-        aggregated view.
+        dict[str, Any]: The ``parse_config_to_graph`` structure: one graph per test and
+        the aggregated view.
     """
     return get_topology_service().parse_config_to_graph(_load_listed_config(filename))
 
 
-@router.get("/config/{filename}/raw")
-async def get_raw_config(filename: str):
+@router.get("/config/{filename}/raw", response_model=None)
+async def get_raw_config(filename: str) -> dict:
     """Get raw configuration data.
 
     Args:

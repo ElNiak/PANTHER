@@ -29,7 +29,7 @@ def command_template_folder(
         implementation_name: The name of the service's implementation.
 
     Returns:
-        The folder's path, with a closing slash. The folder need not exist: a name
+        str: The folder's path, with a closing slash. The folder need not exist: a name
         that is not one of the plugin's, in any letter case, stays as it is.
     """
     protocol_name = protocol_folder_name(

@@ -1,5 +1,7 @@
 """Iterations execution environment configuration schema."""
 
+from typing import Any
+
 from pydantic import Field, field_validator
 
 from panther.config.core.components.field_coercion import validate_integer_field
@@ -149,7 +151,7 @@ class IterationsConfig(ExecutionEnvironmentConfig):
     # Universal validators for flexible type conversion
     @field_validator("iterations", mode="before")
     @classmethod
-    def validate_iterations(cls, v):
+    def validate_iterations(cls, v: Any) -> int:
         """Convert string/float to integer for iterations; refuse one below 1.
 
         Args:
@@ -172,7 +174,7 @@ class IterationsConfig(ExecutionEnvironmentConfig):
 
     @field_validator("delay_between_iterations", mode="before")
     @classmethod
-    def validate_delay(cls, v):
+    def validate_delay(cls, v: Any) -> int:
         """Convert string/float to integer for delay; refuse one below 0.
 
         Args:

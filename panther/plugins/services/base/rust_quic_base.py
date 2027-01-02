@@ -12,7 +12,7 @@ class RustQUICServiceManager(BaseQUICServiceManager):
     They share similar command patterns and capabilities.
     """
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args: Any, **kwargs: Any):
         """Initialize the manager and give its container the Rust runtime defaults.
 
         After the base initialization, each variable that

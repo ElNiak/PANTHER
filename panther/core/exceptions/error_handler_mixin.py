@@ -267,7 +267,7 @@ class ErrorHandlerMixin:
         return results, errors
 
     def create_error_context(
-        self, operation: str, phase: Optional[str] = None, **additional_fields
+        self, operation: str, phase: Optional[str] = None, **additional_fields: Any
     ) -> Dict[str, Any]:
         """Create a standardized error context dictionary.
 

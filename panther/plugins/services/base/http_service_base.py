@@ -53,7 +53,7 @@ class BaseHTTPServiceManager(IServiceManager, StringRepresentationMixin, ABC):
         implementation_name: str,
         event_manager: Any = None,
         emitter_registry: Any = None,
-        **kwargs,
+        **kwargs: Any,
     ):
         """Initialize the base HTTP service manager.
 

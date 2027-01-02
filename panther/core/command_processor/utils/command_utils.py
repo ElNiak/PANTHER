@@ -76,7 +76,7 @@ class CommandUtils:
 
     @staticmethod
     def log_structured_command_generation(
-        logger_instance,
+        logger_instance: logging.Logger,
         phase: str,
         commands: List["ShellCommand"],
         level: int = logging.INFO,
@@ -134,7 +134,10 @@ class CommandUtils:
 
     @staticmethod
     def log_command_generation(
-        logger_instance, phase: str, commands: List[str], level: int = logging.INFO
+        logger_instance: logging.Logger,
+        phase: str,
+        commands: List[str],
+        level: int = logging.INFO,
     ) -> None:
         """Log command generation with smart summarization.
 

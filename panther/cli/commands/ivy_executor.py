@@ -604,8 +604,8 @@ class IvyExecutor:
         """Build or find existing panther_ivy Docker image.
 
         Returns:
-            Docker image name:tag string: the one asked for when it is there, else
-            the name that the builder gave the image it built.
+            str: The image's name and tag: the ones asked for when it is there, else the
+            name that the builder gave the image it built.
         """
         tag = build_mode if build_mode else "latest"
         image = f"{DOCKER_IMAGE_BASE}:{tag}"

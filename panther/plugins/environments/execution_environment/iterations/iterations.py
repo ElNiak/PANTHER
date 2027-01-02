@@ -7,7 +7,7 @@ They share the service's container. The ``iterations`` line of a test is another
 setting: it replays the whole test, each time with new services.
 """
 
-from typing import List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
 from panther.core.observer.management.event_manager import EventManager
 from panther.plugins.core.plugin_decorators import register_plugin
@@ -22,6 +22,14 @@ from panther.plugins.environments.execution_environment.iterations.config_schema
     IterationsConfig,
 )
 from panther.plugins.services.services_interface import IServiceManager
+
+if TYPE_CHECKING:
+    from panther.config.core.models.experiment import TestConfig
+    from panther.config.core.models.global_config import GlobalConfig
+    from panther.plugins.environments.execution_environment.execution_environment_interface import (
+        IExecutionEnvironment,
+    )
+    from panther.plugins.plugin_manager import PluginManager
 
 # The awk program that summarises the iteration log. A completed line reads:
 # "Completed iteration 2 of 3 (exit code: 0, duration: 4s)", so field 8 is the
@@ -594,11 +602,11 @@ exit $last_failure
 
     def update_environment(
         self,
-        execution_environment,
-        global_config,
-        plugin_manager,
-        services_managers,
-        test_config,
+        execution_environment: List["IExecutionEnvironment"],
+        global_config: "GlobalConfig",
+        plugin_manager: Optional["PluginManager"],
+        services_managers: List[IServiceManager],
+        test_config: "TestConfig",
     ) -> None:
         """Update environment for iterations execution.
 
@@ -614,7 +622,7 @@ exit $last_failure
         """
         self.logger.debug("Updated environment for iterations execution")
 
-    def to_command(self, *args, **kwargs) -> str:
+    def to_command(self, *args: Any, **kwargs: Any) -> str:
         """Generate the iterations wrapper: the path of the iterations script.
 
         The setup step writes the script at this path, and the path is the

@@ -28,7 +28,12 @@ from panther.plugins.environments.execution_environment.gperf_cpu.config_schema 
 from panther.plugins.services.services_interface import IServiceManager
 
 if TYPE_CHECKING:
-    pass
+    from panther.config.core.models.experiment import TestConfig
+    from panther.config.core.models.global_config import GlobalConfig
+    from panther.plugins.environments.execution_environment.execution_environment_interface import (
+        IExecutionEnvironment,
+    )
+    from panther.plugins.plugin_manager import PluginManager
 
 
 @register_plugin(
@@ -232,11 +237,11 @@ class GperfCpuEnvironment(BaseExecutionEnvironment):
 
     def update_environment(
         self,
-        execution_environment,
-        global_config,
-        plugin_manager,
-        services_managers,
-        test_config,
+        execution_environment: List["IExecutionEnvironment"],
+        global_config: "GlobalConfig",
+        plugin_manager: Optional["PluginManager"],
+        services_managers: List[IServiceManager],
+        test_config: "TestConfig",
     ) -> None:
         """Update environment for gperf CPU profiling execution.
 

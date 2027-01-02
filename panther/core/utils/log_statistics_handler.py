@@ -7,7 +7,7 @@ statistics collector for real-time analysis and reporting.
 import logging
 import threading
 import time
-from typing import Optional
+from typing import Optional, Union
 
 from .feature_registry import feature_registry
 from .log_statistics_collector import LogStatisticsCollector, detect_feature_from_path
@@ -239,7 +239,9 @@ class BufferedLogStatisticsHandler(LogStatisticsHandler):
 
 
 def create_statistics_handler(
-    collector: LogStatisticsCollector, handler_type: str = "standard", **kwargs
+    collector: LogStatisticsCollector,
+    handler_type: str = "standard",
+    **kwargs: Union[int, float],
 ) -> LogStatisticsHandler:
     """Factory function to create appropriate statistics handler.
 

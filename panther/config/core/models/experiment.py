@@ -4,7 +4,7 @@ import functools
 import os
 import subprocess
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Union
 
 from pydantic import Field, PrivateAttr, ValidationInfo, field_validator
 
@@ -316,7 +316,7 @@ class TestConfig(BaseConfig):
 
     @field_validator("services")
     @classmethod
-    def validate_services(cls, v):
+    def validate_services(cls, v: Dict[str, ServiceConfig]) -> Dict[str, ServiceConfig]:
         """Check the services' names, protocol targets and ``depends_on``; name each.
 
         No service's key or ``name`` may be one the run keeps for its own
@@ -522,7 +522,11 @@ class TestConfig(BaseConfig):
 
     @field_validator("execution_environment", "services")
     @classmethod
-    def validate_execution_environment_services(cls, value, info: ValidationInfo):
+    def validate_execution_environment_services(
+        cls,
+        value: Union[List[ExecutionEnvironmentConfig], Dict[str, ServiceConfig]],
+        info: ValidationInfo,
+    ) -> Union[List[ExecutionEnvironmentConfig], Dict[str, ServiceConfig]]:
         """Check the execution environments against the services they wrap.
 
         It reads the other field from the fields already validated. When a

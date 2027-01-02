@@ -80,7 +80,7 @@ GLOBAL_SECTION_META: dict[str, tuple[str, str]] = {
 # ── Public API ───────────────────────────────────────────────────────
 
 
-def classify_complex_field(annotation) -> str | None:
+def classify_complex_field(annotation: Any) -> str | None:
     """Classify a type annotation into a custom-widget category.
 
     Recursively unwraps ``Optional[T]`` before inspecting the core type.

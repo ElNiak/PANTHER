@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from statistics import mean, median, stdev
-from typing import Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 try:
     import psutil
@@ -51,6 +51,9 @@ if PSUTIL_AVAILABLE:
     from panther.core.metrics.resource_monitor import ResourceMonitor
 else:
     ResourceMonitor = None  # type: ignore[assignment]
+
+if TYPE_CHECKING:
+    from panther.core.metrics.metrics_collector import MetricsCollector
 
 DEFAULT_PERCENTILES = (50, 90, 95, 99)
 HISTOGRAM_BUCKETS = 10
@@ -402,7 +405,7 @@ class MetricsObserver(ITypedObserver):
         resource_collection_interval: int = 10,
         metric_collection_interval: int = 10,
         output_dir: str = None,
-        metrics_collector=None,
+        metrics_collector: Optional["MetricsCollector"] = None,
         include_histograms: bool = True,
         include_percentiles: bool = True,
         percentiles: Optional[List[float]] = None,
@@ -1379,7 +1382,7 @@ class MetricsObserver(ITypedObserver):
         # whether the thread stopped within its wait, and a line logged here
         # could reach a later observer's file through the shared logger
 
-    def initialize_resource_monitor(self):
+    def initialize_resource_monitor(self) -> Optional["ResourceMonitor"]:
         """Initialize the ResourceMonitor if metrics_collector is available.
 
         This method creates and configures a ResourceMonitor instance that will

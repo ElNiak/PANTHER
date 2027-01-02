@@ -13,7 +13,7 @@ import hashlib
 import logging
 import shlex
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from panther.config.core.models import ProtocolRole
 from panther.core.command_processor.builders import ServiceCommandBuilder
@@ -40,7 +40,9 @@ class OutputFileManager:
     """Manages output file path generation and registration for execution environments."""
 
     def __init__(
-        self, register_output_callback, logger: Optional[logging.Logger] = None
+        self,
+        register_output_callback: Callable[..., None],
+        logger: Optional[logging.Logger] = None,
     ):
         """Initialize the output file manager.
 
@@ -534,7 +536,12 @@ ls -la {wrapper_file} >> /app/logs/{self.service_name}_exec_env_setup.log 2>/dev
 
         return file_path
 
-    def build_and_apply(self, command_modifier_callback) -> Dict[str, Any]:
+    def build_and_apply(
+        self,
+        command_modifier_callback: Callable[
+            [IServiceManager, str, Dict[str, Any]], Dict[str, Any]
+        ],
+    ) -> Dict[str, Any]:
         """Build all commands and apply them to the service.
 
         When an environment set up earlier on the same service already writes
@@ -681,7 +688,7 @@ class CommandGenerationUtilsFactory:
         service: IServiceManager,
         environment_name: str,
         timestamp: str,
-        register_output_callback,
+        register_output_callback: Callable[..., None],
         logger: Optional[logging.Logger] = None,
     ) -> ExecutionEnvironmentCommandBuilder:
         """Create a complete ExecutionEnvironmentCommandBuilder with all utilities.
@@ -718,7 +725,7 @@ def create_execution_environment_builder(
     service: IServiceManager,
     environment_name: str,
     timestamp: str,
-    register_output_callback,
+    register_output_callback: Callable[..., None],
     logger: Optional[logging.Logger] = None,
 ) -> ExecutionEnvironmentCommandBuilder:
     """Convenience function to create an ExecutionEnvironmentCommandBuilder.

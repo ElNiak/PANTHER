@@ -53,7 +53,7 @@ class ITesterManager(IServiceManager, ABC):
         """
         return True
 
-    def run_tests(self):
+    def run_tests(self) -> Dict[str, Any]:
         """Run tests with proper event notifications.
 
         Returns:

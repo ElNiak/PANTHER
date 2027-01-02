@@ -64,6 +64,11 @@ Caching strategy:
 """
 
 import logging
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    from panther.plugins.core.structures.plugin_manifest import PluginManifest
+    from panther.plugins.core.structures.plugin_metadata import PluginMetadata
 
 logger = logging.getLogger(__name__)
 
@@ -103,7 +108,7 @@ class PluginService:
     def __init__(self):  # noqa: D107
         self._plugins_cache = None
 
-    def list_plugins(self):
+    def list_plugins(self) -> list["PluginMetadata"]:
         """Discover and return all registered plugins as ``PluginMetadata`` instances.
 
         While nothing is cached (the first call, or every call after a
@@ -157,7 +162,7 @@ class PluginService:
 
         return self._plugins_cache
 
-    def get_plugin_detail(self, name: str):
+    def get_plugin_detail(self, name: str) -> Optional["PluginMetadata"]:
         """Look up a single plugin by name and return its ``PluginMetadata``.
 
         Matches by name alone, whatever the plugin's type.  Discovery keys
@@ -177,7 +182,7 @@ class PluginService:
         logger.debug("Plugin not found: %s", name)
         return None
 
-    def get_plugin_manifest(self, name: str):
+    def get_plugin_manifest(self, name: str) -> Optional["PluginManifest"]:
         """Retrieve the full ``PluginManifest`` for a plugin by name.
 
         Unlike ``get_plugin_detail`` (which returns the lightweight

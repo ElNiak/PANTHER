@@ -6,10 +6,11 @@ MiniP protocol functionality within the PANTHER framework.
 
 import copy
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 from panther.config.core.models import ProtocolConfig
 from panther.core.command_processor.builders import ServiceCommandBuilder
+from panther.core.command_processor.models import ShellCommand
 from panther.core.docker_builder.plugin_mixin.service_manager_docker_mixin import (
     ServiceManagerDockerMixin,
 )
@@ -79,7 +80,7 @@ class PingPongServiceManager(
             plugin_dir=Path(__file__).parent,
         )
 
-    def generate_pre_compile_commands(self):
+    def generate_pre_compile_commands(self) -> List[Union[str, ShellCommand]]:
         """Add the address lookup to the pre-compile commands every service has.
 
         The lookup is one multi-line command that starts with an assignment, so
@@ -94,7 +95,7 @@ class PingPongServiceManager(
         -i.
 
         Returns:
-            List[ShellCommand]: The parent's commands, then the lookup.
+            The parent's commands, then the lookup.
         """
         # Get base commands from parent
         base_commands = super().generate_pre_compile_commands()

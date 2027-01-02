@@ -175,10 +175,10 @@ class ExperimentAnalysisMixin:
         """Return the failed teardowns of the experiment's tests, in test order.
 
         Returns:
-            One dictionary per environment whose teardown failed: ``test``, the
-            test's name; ``folder``, its output folder's name; ``environment``,
-            the environment's class; ``error``; and ``command``, the shell
-            command that removes what is left, or None.
+            List[Dict[str, Any]]: One dictionary per environment whose teardown failed:
+            ``test``, the test's name; ``folder``, its output folder's name;
+            ``environment``, the environment's class; ``error``; and ``command``, the
+            shell command that removes what is left, or None.
         """
         return [
             {

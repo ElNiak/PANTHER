@@ -111,9 +111,9 @@ class RunTimeoutReading:
         """Return the value as the entrypoint writes it on ``timeout``'s command line.
 
         Returns:
-            ``text`` as one shell word: bare when it holds no character the
-            shell reads, such as ``60`` or ``1m``, and quoted otherwise, such
-            as ``'-k 5 60'``.
+            str: ``text`` as one shell word: bare when it holds no character the shell
+            reads, such as ``60`` or ``1m``, and quoted otherwise, such as
+            ``'-k 5 60'``.
         """
         return shlex.quote(self.text)
 
@@ -152,8 +152,8 @@ def read_run_timeout(value: object) -> RunTimeoutReading:
             text as one word.
 
     Returns:
-        The reading: its state and, for an armed run timeout, the threshold in
-        milliseconds.
+        RunTimeoutReading: The reading: its state and, for an armed run timeout, the
+        threshold in milliseconds.
     """
     text = str(value).strip(_SHELL_BLANKS)
     refused = RunTimeoutReading(text=text, state="refused", threshold_ms=None)

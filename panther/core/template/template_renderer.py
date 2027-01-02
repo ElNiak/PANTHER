@@ -263,7 +263,7 @@ class ServiceTemplateRenderer(TemplateRenderer):
         self,
         service_dir: Union[str, Path],
         protocol_dir: Optional[Union[str, Path]] = None,
-        **kwargs,
+        **kwargs: Union[bool, Dict[str, Callable], None],
     ):
         """Initialize service template renderer.
 
