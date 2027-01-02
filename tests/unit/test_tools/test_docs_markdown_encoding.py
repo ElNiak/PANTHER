@@ -5,8 +5,8 @@ A file of ``panther/`` that is not UTF-8 is read as Windows-1252, a copy of a
 put wrong characters on the page. The guess depends on chardet's version, so a
 test that needs one guess replaces ``chardet.detect``.
 
-``gen_ref_pages.py`` runs inside mkdocs; here it runs with a stand-in for the
-``mkdocs_gen_files`` module, which only the doc extra installs.
+``gen_ref_pages.py`` runs inside mkdocs; here it runs with a stand-in for each
+module it imports that only the doc extra installs.
 """
 
 import logging
@@ -118,6 +118,11 @@ def _generate(root: Path, monkeypatch) -> dict[str, str]:
         set_edit_path=lambda page, path: None,
     )
     monkeypatch.setitem(sys.modules, "mkdocs_gen_files", stand_in)
+    monkeypatch.setitem(
+        sys.modules,
+        "mkdocs.structure.files",
+        SimpleNamespace(InclusionLevel=SimpleNamespace(EXCLUDED="excluded")),
+    )
     monkeypatch.chdir(root)
     runpy.run_path(str(_GEN_REF_PAGES))
     return {
