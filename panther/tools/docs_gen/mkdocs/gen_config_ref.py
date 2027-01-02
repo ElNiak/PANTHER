@@ -1,6 +1,7 @@
 """Generate Config Schema reference page from Pydantic models.
 
-Discovers all config_schema.py files under panther/plugins/ and generates
+Lists the models of the general sections, which every configuration uses, then
+discovers all config_schema.py files under panther/plugins/, and generates
 mkdocstrings directives for each. griffe-pydantic renders Field descriptions
 as schema tables automatically.
 
@@ -9,7 +10,9 @@ Every model on this page also has its page in the Code Reference
 therefore set ``skip_local_inventory``: cross-references and the inventory
 other sites read lead to the Code Reference page. They set no ``members``
 either: ``members: true`` also renders every model that a plugin only imports,
-such as ``ServiceConfig``, in full and once for each plugin.
+such as ``ServiceConfig``, in full and once for each plugin. The fields that a
+plugin's model inherits are left out for the same reason: the general sections
+have them.
 """
 
 from pathlib import Path
@@ -20,13 +23,52 @@ root = Path.cwd()
 plugins_dir = root / "panther" / "plugins"
 config_files = sorted(plugins_dir.rglob("config_schema.py"))
 
+# The module of each general section, in the order of a configuration file
+GENERAL_SECTIONS = {
+    "Global Settings: logging, paths, docker, metrics": "global_config",
+    "Observers": "observer",
+    "Tests and Steps": "experiment",
+    "Services": "service",
+    "Environments": "environment",
+}
+
+
+def directive(module: str) -> list[str]:
+    """Write the directive that renders the models of a module.
+
+    Args:
+        module: The module's dotted name.
+
+    Returns:
+        The directive's lines.
+    """
+    return [
+        f"::: {module}\n",
+        "    options:\n",
+        "      show_source: false\n",
+        "      skip_local_inventory: true\n",
+        "      inherited_members: false\n",
+        "      show_root_heading: false\n\n",
+    ]
+
+
 lines = [
     "# Configuration Schema Reference\n\n",
     (
-        "This page is auto-generated from Pydantic models in each plugin's "
-        "`config_schema.py`.\n\n"
+        "This page is auto-generated from PANTHER's Pydantic models. First come the "
+        "general sections of a configuration file, then the options of each plugin, "
+        "from its `config_schema.py`. A plugin's model also takes the fields of the "
+        "general model it is based on: those of `ServiceConfig` for a service, and "
+        "of `NetworkEnvironmentConfig` or `ExecutionEnvironmentConfig` for an "
+        "environment. The options of the Ivy tester are on "
+        "[its own page](../panther/plugins/services/testers/panther_ivy/README.md)."
+        "\n\n"
     ),
 ]
+
+for section, module in GENERAL_SECTIONS.items():
+    lines.append(f"## {section}\n\n")
+    lines += directive(f"panther.config.core.models.{module}")
 
 for config_file in config_files:
     # Skip __pycache__, panther_ivy submodule, venvs, build dirs
@@ -53,11 +95,7 @@ for config_file in config_files:
         title = module
 
     lines.append(f"## {title}\n\n")
-    lines.append(f"::: {module}\n")
-    lines.append("    options:\n")
-    lines.append("      show_source: false\n")
-    lines.append("      skip_local_inventory: true\n")
-    lines.append("      show_root_heading: false\n\n")
+    lines += directive(module)
 
 with mkdocs_gen_files.open("reference/config_schema.md", "w") as f:
     f.writelines(lines)

@@ -142,6 +142,7 @@ def _group_plugins(manifests, plugin_root: Path) -> Dict[str, Dict[str, list]]:
                 "supported_protocols": manifest.supported_protocols or [],
                 "tags": manifest.tags or [],
                 "has_docs": _has_readme(plugin_dir) or _has_docstring(manifest),
+                "has_readme": _has_readme(plugin_dir),
                 "development_status": _determine_dev_status(manifest),
             }
         )
@@ -186,6 +187,7 @@ def _group_protocols(protocol_plugins, plugin_root: Path) -> Dict[str, list]:
                 "tags": metadata.get("tags", []),
                 "has_docs": bool(plugin_dir and _has_readme(plugin_dir))
                 or bool(metadata.get("description")),
+                "has_readme": _has_readme(plugin_dir),
                 "development_status": (
                     "ok" if metadata.get("description") else "unknown"
                 ),
@@ -296,9 +298,11 @@ def _output_markdown(grouped, missing_docs):
                 )
 
                 path_display = f"`{plugin['path']}`"
-                desc = plugin.get("description", "")
-                if len(desc) > 60:
-                    desc = desc[:57] + "..."
+                # The build leads a link to a README to its page, and one to an
+                # __init__.py to the package's page in the code reference
+                docs = "README.md" if plugin["has_readme"] else "__init__.py"
+                name = f"[{plugin['name']}]({plugin['path']}/{docs})"
+                desc = plugin.get("description", "").strip()
                 caps = ", ".join(plugin.get("capabilities", [])[:4])
                 if len(plugin.get("capabilities", [])) > 4:
                     caps += ", ..."
@@ -309,11 +313,10 @@ def _output_markdown(grouped, missing_docs):
                     desc_suffix = f" (versions: {', '.join(versions[:3])})"
                     if len(versions) > 3:
                         desc_suffix = desc_suffix[:-1] + ", ...)"
-                    if len(desc + desc_suffix) <= 80:
-                        desc += desc_suffix
+                    desc += desc_suffix
 
                 print(
-                    f"| {plugin['name']} | {plugin['version']} | {path_display} "
+                    f"| {name} | {plugin['version']} | {path_display} "
                     f"| {desc} | {caps} | {doc_icon} | {status_label} |"
                 )
             print()

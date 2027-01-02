@@ -1,11 +1,12 @@
 """The generated documentation shows each CLI example on its own line.
 
 Two pages show a command's docstring. The CLI reference renders click's help
-through mkdocs-click, which drops the lines that hold only click's no-rewrap
-marker and emits the rest as Markdown. The API pages render each command's
-callback through griffe and mkdocstrings, with the extensions mkdocs.yml
-lists. Markdown keeps line breaks only inside a code block, so an example line
-stays on a line of its own only when it is a line of a ``<pre>`` block.
+through mkdocs-click, from a copy of the command whose help texts are turned
+into Markdown, without the lines that hold only click's no-rewrap marker. The
+API pages render each command's callback through griffe and mkdocstrings, with
+the extensions mkdocs.yml lists. Markdown keeps line breaks only inside a code
+block, so an example line stays on a line of its own only when it is a line of
+a ``<pre>`` block.
 
 These tests render both pages' Markdown with Python-Markdown and read each
 command's example lines, a ``panther`` command or the ``#`` comment above one,
@@ -179,11 +180,11 @@ def _render_sections(docstring):
     )
 
 
-def test_mkdocs_lists_the_marker_extension():
+def test_mkdocs_lists_the_docstring_extension():
     """The mkdocstrings options load the extension that drops click's marker lines."""
     assert (
-        "panther/tools/docs_gen/mkdocs/griffe_click_markers.py"
-        ":ClickMarkerLinesExtension"
+        "panther/tools/docs_gen/mkdocs/griffe_docstring_markdown.py"
+        ":DocstringMarkdownExtension"
     ) in _mkdocs_in_repo_extensions()
 
 
@@ -224,6 +225,18 @@ def test_only_the_ivy_group_has_an_examples_section(api_docstrings):
     expected = [("ivy",)] if ("ivy",) in api_docstrings else []
 
     assert with_examples == expected
+
+
+def test_the_copy_for_the_page_leaves_the_help_of_panther_as_it_is():
+    """``panther --help`` keeps click's markers; only the page's copy loses them."""
+    from panther.tools.docs_gen.mkdocs import cli_for_docs
+
+    for (path, command), (_, copied) in zip(
+        _command_paths(cli), _command_paths(cli_for_docs.cli)
+    ):
+        assert copied is not command, path
+        assert "\b" not in (copied.help or ""), path
+    assert "\b" in cli.commands["create"].commands["plugin"].help
 
 
 def test_the_walk_reads_example_lines():

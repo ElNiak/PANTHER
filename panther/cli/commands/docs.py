@@ -403,7 +403,10 @@ def _publish_ivy_page(
     name with ``.md``, and has no option to write it elsewhere. It is therefore
     given a copy outside the checkout: the ``.md`` files that panther_ivy
     tracks beside some of its sources stay as they are, and no new file
-    appears there.
+    appears there. The copy is prepared for the converter, see ``ivy_pages``.
+
+    A source that holds nothing but its ``#lang`` line gets no page. One whose
+    page links to the source itself is published beside that page.
 
     A copy that cannot be made, a non-zero exit, or a missing page is a
     failed conversion. It publishes nothing and gives one warning that names
@@ -420,17 +423,24 @@ def _publish_ivy_page(
         project_root: The directory the converter runs in, and the one the
             warning's paths are relative to.
     """
+    from panther.tools.docs_gen.ivy_pages import finish_ivy_page, prepare_ivy_source
     from panther.tools.docs_gen.link_rewriting import (
         copy_md_rewriting_links,
         escape_autorefs,
     )
 
     try:
+        # latin-1 gives each byte back as it was, whatever the source's encoding
+        prepared = prepare_ivy_source(ivy_file.read_bytes().decode("latin-1"))
         copy.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(ivy_file, copy)
+        copy.write_bytes(prepared.encode("latin-1"))
     except OSError as exc:
         reason = f"it could not be copied: {exc}"
     else:
+        if not prepared:
+            # A page stored beside the source would be as empty
+            dest_md.unlink(missing_ok=True)
+            return
         result = run_command(
             [sys.executable, "-c", _IVY_TO_MD_CHILD, str(converter), str(copy)],
             cwd=project_root,
@@ -440,14 +450,17 @@ def _publish_ivy_page(
             copy_md_rewriting_links(
                 page,
                 dest_md,
+                linked_from=ivy_file,
                 on_fallback=lambda _: warning_message(
                     f"The page converted from {ivy_file.relative_to(project_root)} is "
                     "not valid UTF-8 and is read as Windows-1252; check it for wrong "
                     "characters"
                 ),
             )
-            text = dest_md.read_text(encoding="utf-8")
-            dest_md.write_text(escape_autorefs(text), encoding="utf-8")
+            text = escape_autorefs(dest_md.read_text(encoding="utf-8"))
+            dest_md.write_text(finish_ivy_page(text), encoding="utf-8")
+            if f"]({ivy_file.name})" in text:
+                shutil.copy2(ivy_file, dest_md.with_name(ivy_file.name))
             return
         if result != 0:
             reason = f"the converter exited with code {result}"
@@ -466,6 +479,47 @@ def _publish_ivy_page(
     )
 
 
+def _is_page_of_gone_ivy_source(md_file: Path) -> bool:
+    """Say whether a Markdown file is what is left of a deleted Ivy model.
+
+    panther_ivy stores, beside many of its protocol models, the page that its
+    converter once made of them. The build makes each of those pages anew, but
+    for a model that is gone the stored page would be published as if somebody
+    had written it. Such a page opens with a code block, because the model
+    opened with code; a page written by hand opens with a heading or a sentence.
+
+    Args:
+        md_file: A Markdown file of the checkout.
+
+    Returns:
+        True for a file below panther_ivy's ``protocol-testing/`` that opens
+        with a code block and has no ``.ivy`` file of its name beside it.
+    """
+    return (
+        {"panther_ivy", "protocol-testing"} <= set(md_file.parts)
+        and not md_file.with_suffix(".ivy").exists()
+        and md_file.read_bytes().lstrip().startswith(b"```")
+    )
+
+
+def _copy_pictures(source: Path, text: str, page: Path) -> None:
+    """Copy the pictures a page shows to the same place beside the page.
+
+    Args:
+        source: The Markdown file the page is made from.
+        text: The page's Markdown.
+        page: Where the page is published.
+    """
+    from panther.tools.docs_gen.link_rewriting import picture_targets
+
+    for target in picture_targets(text):
+        picture = source.parent / target
+        if picture.is_file():
+            copy = page.parent / target
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(picture, copy)
+
+
 def _build_documentation(project_root: Path) -> int:
     """Build full documentation pipeline.
 
@@ -482,18 +536,11 @@ def _build_documentation(project_root: Path) -> int:
         copy_md_rewriting_links,
         escape_autorefs,
     )
+    from panther.tools.docs_gen.page_sources import TOP_PAGES
 
-    # Static build_dict — maps root-level markdown to generated-docs locations
+    # Root-level markdown, and the inventory, with their generated-docs locations
     build_dict = {
-        "INSTALL.md": f"{GENERATED_DOCS_DIR}/INSTALL.md",
-        "QUICK_START.md": f"{GENERATED_DOCS_DIR}/QUICK_START.md",
-        "workflow.md": f"{GENERATED_DOCS_DIR}/workflow.md",
-        "panther/plugins/plugins_inventory.md": (
-            f"{GENERATED_DOCS_DIR}/plugins_inventory.md"
-        ),
-        "CONTRIBUTING.md": f"{GENERATED_DOCS_DIR}/contributing.md",
-        "CHANGELOG.md": f"{GENERATED_DOCS_DIR}/changelog.md",
-        "LICENSE.md": f"{GENERATED_DOCS_DIR}/license.md",
+        source: f"{GENERATED_DOCS_DIR}/{page}" for source, page in TOP_PAGES.items()
     }
 
     info_message("Building documentation...")
@@ -543,17 +590,14 @@ def _build_documentation(project_root: Path) -> int:
 
     # Copy flat docs with link rewriting
     info_message("Copying documentation files...")
-    named = set()
 
     def warn_of_fallback(source: Path) -> None:
-        """Name a file once, even one with a flat and a hierarchy copy."""
-        if source not in named:
-            named.add(source)
-            warning_message(
-                f"{source.relative_to(project_root)} is not valid UTF-8 and is read "
-                "as Windows-1252; check its page for wrong characters, or save the "
-                "file as UTF-8"
-            )
+        """Name a file that was not read as UTF-8."""
+        warning_message(
+            f"{source.relative_to(project_root)} is not valid UTF-8 and is read "
+            "as Windows-1252; check its page for wrong characters, or save the "
+            "file as UTF-8"
+        )
 
     for source, destination in build_dict.items():
         source_path = project_root / source
@@ -569,6 +613,13 @@ def _build_documentation(project_root: Path) -> int:
                 project_root=project_root,
                 on_fallback=warn_of_fallback,
             )
+            if source == "INSTALL.md":
+                # Else a search for "install" shows the page on installing Ivy
+                # first. Set in the copy: GitHub would show it above the text.
+                page = dest_path.read_text(encoding="utf-8")
+                dest_path.write_text(
+                    f"---\nsearch:\n  boost: 2\n---\n\n{page}", encoding="utf-8"
+                )
         else:
             warning_message(f"Source file {source} not found")
 
@@ -598,7 +649,18 @@ def _build_documentation(project_root: Path) -> int:
         if md_file.is_file():
             if any(part in _skip_dirs for part in md_file.parts):
                 continue
+            if md_file.relative_to(project_root).as_posix() in TOP_PAGES:
+                continue  # Its page is at the top of the site
+            if md_file.name in ("CLAUDE.md", "PROJECT.md"):
+                continue  # For a coding agent and its tools, not for a reader
             if md_file.name == "README.md" and (md_file.parent / "index.md").exists():
+                continue
+            if _is_page_of_gone_ivy_source(md_file):
+                click.echo(
+                    f"Leaving out {md_file.relative_to(project_root)}: it opens with "
+                    "code and has no .ivy file beside it, so it is taken for the old "
+                    "page of a deleted model"
+                )
                 continue
             relative_path = md_file.relative_to(panther_src_dir)
             dest_path = panther_docs_dir / relative_path
@@ -606,7 +668,13 @@ def _build_documentation(project_root: Path) -> int:
             copy_md_rewriting_links(md_file, dest_path, on_fallback=warn_of_fallback)
             if "panther_ivy" in md_file.parts:
                 text = dest_path.read_text(encoding="utf-8")
-                dest_path.write_text(escape_autorefs(text), encoding="utf-8")
+                page = escape_autorefs(text)
+                if relative_path.parts[-3:] == ("panther_ivy", "doc", "index.md"):
+                    # Else the browser tab and the search call it "Home", like
+                    # the site's own first page
+                    page = page.replace("\ntitle: Home\n", "\ntitle: Ivy Manual\n", 1)
+                dest_path.write_text(page, encoding="utf-8")
+                _copy_pictures(md_file, text, dest_path)
 
     # Convert .ivy files to .md
     ivy_setup = (

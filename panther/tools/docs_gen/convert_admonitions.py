@@ -141,6 +141,7 @@ _GITHUB_OPEN = re.compile(
     r"^>\s*\[!(?P<type>NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*$",
     re.IGNORECASE,
 )
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _GITHUB_TITLE = re.compile(r'^>\s*"(?P<title>[^"]*)"\s*$')
 _GITHUB_BODY = re.compile(r"^>(?P<content>.*)$")
 
@@ -149,9 +150,16 @@ def _github_to_mkdocs(text: str) -> str:
     lines = text.split("\n")
     result: list[str] = []
     i = 0
+    fence = ""
 
     while i < len(lines):
-        m = _GITHUB_OPEN.match(lines[i])
+        # A callout in a code block is an example of the syntax
+        run = _FENCE.match(lines[i])
+        if fence:
+            fence = "" if run and run[1].startswith(fence) else fence
+        elif run:
+            fence = run[1]
+        m = None if fence else _GITHUB_OPEN.match(lines[i])
         if not m:
             result.append(lines[i])
             i += 1

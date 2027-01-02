@@ -22,7 +22,8 @@ def check_docstring_coverage(
         threshold: Minimum ratio of files with docstrings (0.0 to 1.0).
 
     Returns:
-        Tuple of (passed: bool, ratio: float, missing: list[str])
+        tuple[bool, float, list[str]]: Whether the check passed, the ratio of files
+        with a docstring, and the paths of the files without one.
     """
     root = Path(package_dir)
     init_files = sorted(root.rglob("__init__.py"))
